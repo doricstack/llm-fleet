@@ -37,10 +37,24 @@ export const CUSTOM_PREFIX = "custom:";
 export type PaneKeys = {
   tipsEnabled: boolean;
   tips: string[];
+  /**
+   * The terminal multiplexer's bindings, drawn under their own label.
+   *
+   * The pane lives in a terminal, and on the machines that run tmux the keys
+   * that split, zoom and move between panes are the ones a person wants beside
+   * the pane's own. They are kept apart from `tips` because they belong to the
+   * terminal rather than to this pane or the prompt, and a person who wants
+   * only one of the two lists should not have to take both.
+   */
+  tmuxTips: string[];
   close: string;
   collapse: string;
   expand: string;
 };
+
+/** The label over the terminal bindings, and over the pane's own rows. */
+export const TMUX_HEADING = "tmux";
+export const PANE_HEADING = "This pane";
 
 /**
  * The packaged default, which is the schema's own, for a reading carrying none.
@@ -57,6 +71,16 @@ export const DEFAULT_KEYS: PaneKeys = {
     "Option+Delete, or Ctrl+W, deletes the previous word.",
     "Escape twice clears the draft; Ctrl+_ and Ctrl+Y undo and redo.",
     "/diff reviews the changes in this session.",
+  ],
+  // The tmux set, packaged so a machine that runs tmux gets the bindings that
+  // split and move panes without anyone having to write them into a config.
+  tmuxTips: [
+    "Prefix is Ctrl-a. Ctrl-a ? lists every binding; Ctrl-a h opens the cheatsheet.",
+    "Ctrl-a | splits side by side; Ctrl-a - splits top and bottom.",
+    "Ctrl-arrow moves between panes; Ctrl-a z zooms the pane.",
+    "Ctrl-a c starts a new window; Ctrl-a 1..9 switches windows; Ctrl-a x closes a pane.",
+    "Ctrl-a d detaches; Ctrl-a L resets the layout; Ctrl-a X restarts the pane.",
+    "Ctrl-a [ scrolls back (q quits); in scroll mode v then y copies.",
   ],
   close: "x",
   collapse: "c",
@@ -2612,15 +2636,25 @@ function keyGroup(options: PaneOptions): Group {
     keyRow(keys.expand, "open every section"),
     keyRow("1-9", "fold one section, by its place in the pane"),
   ];
-  const tips = keys.tipsEnabled
-    ? keys.tips.map((tip) => ({ title: tip, meta: [], slot: [] }))
-    : [];
-  const rows = [...bindings, ...tips];
+  const tipRows = (list: string[]): Row[] => list.map((tip) => ({ title: tip, meta: [], slot: [] }));
+  const tips = keys.tipsEnabled ? tipRows(keys.tips ?? []) : [];
+  const tmux = keys.tipsEnabled ? tipRows(keys.tmuxTips ?? []) : [];
+  // One section, two parts: this pane's own keys with the prompt tips, and the
+  // terminal's bindings. Each part is named by a sub-heading over its first row
+  // rather than by a section of its own, so the picker stays one line shorter.
+  const part = (heading: string, list: Row[]): Row[] =>
+    list.length === 0 ? [] : [{ ...list[0], heading }, ...list.slice(1)];
+  const rows = [...part(PANE_HEADING, [...bindings, ...tips]), ...part(TMUX_HEADING, tmux)];
   const summary: Slot[] = [{ text: bindings.length + " keys" }];
   if (!keys.tipsEnabled) {
     summary.push({ text: "  tips off", dim: true });
-  } else if (tips.length) {
-    summary.push({ text: "  " + tips.length + " tips", dim: true });
+  } else {
+    if (tips.length) {
+      summary.push({ text: "  " + tips.length + " tips", dim: true });
+    }
+    if (tmux.length) {
+      summary.push({ text: "  " + tmux.length + " tmux", dim: true });
+    }
   }
   // A section with no rows at all is not a reading: the pane's own keys are
   // always there to be listed, so an empty list would mean this build draws no

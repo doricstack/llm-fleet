@@ -141,8 +141,8 @@ class SnapshotCase(unittest.TestCase):
         # default, so a value invented here would be one it could not tell from
         # a person's own choice.
         self.assertEqual(pane["keys"],
-                         {"tipsEnabled": True, "tips": [], "close": None,
-                          "collapse": None, "expand": None})
+                         {"tipsEnabled": True, "tips": [], "tmuxTips": [],
+                          "close": None, "collapse": None, "expand": None})
         # The measurements travel as their own block for the same reason: the
         # surface takes the width from them, and a pane drawing at its own
         # numbers is one whose declared settings nobody honours.
@@ -352,10 +352,12 @@ class SnapshotCase(unittest.TestCase):
         # describing the packaged bindings over a configuration that changed
         # them, which is a pane telling a person the wrong key.
         config = self.config({"keys": {"tipsEnabled": False, "tips": [],
+                                       "tmuxTips": ["Ctrl-a | splits side by side."],
                                        "close": "q", "collapse": "z", "expand": "a"}})
         keys = snapshot.read_snapshot(config, now=1_700_000_000.0)["pane"]["keys"]
-        self.assertEqual(keys, {"tipsEnabled": False, "tips": [], "close": "q",
-                                "collapse": "z", "expand": "a"})
+        self.assertEqual(keys, {"tipsEnabled": False, "tips": [],
+                                "tmuxTips": ["Ctrl-a | splits side by side."],
+                                "close": "q", "collapse": "z", "expand": "a"})
 
     def test_a_reader_is_handed_only_what_its_own_signature_takes(self):
         # A reader with no clock in its work, or none of it reading the filesystem

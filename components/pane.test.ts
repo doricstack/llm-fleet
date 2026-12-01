@@ -12,7 +12,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DEFAULT_KEYS, HIDE_PREFIX, SHOW_ALL_PREFIX, allErrors, paneFrom, prUrl, replyKey,
+import { DEFAULT_KEYS, HIDE_PREFIX, PANE_HEADING, SHOW_ALL_PREFIX, TMUX_HEADING, allErrors,
+         paneFrom, prUrl, replyKey,
          replyText, sectionFolded, shortCommand, unreadableSources,
          worktreeNextStep, worktreeOwnerNote, type PaneOptions }
   from "../plugins/llm-fleet/components/pane.ts";
@@ -1206,7 +1207,8 @@ test("the keys section always lists the bindings the pane draws", () => {
   const found = group(pane, "Keys");
   assert.equal(found.state, "ready");
   assert.equal(found.rows.length >= 4, true);
-  assert.deepEqual(found.summary, [{ text: "4 keys" }, { text: "  5 tips", dim: true }]);
+  assert.deepEqual(found.summary, [{ text: "4 keys" }, { text: "  5 tips", dim: true },
+                                   { text: "  6 tmux", dim: true }]);
   const values = texts(pane);
   assert.equal(values.some((value) => value.includes("No keys in the configured sources")), false);
   for (const does of ["close this pane", "fold every section", "open every section"]) {
@@ -1545,6 +1547,24 @@ test("the keys the pane lists are the keys its own controls carry", () => {
   assert.deepEqual((pane.controls ?? []).map((item) => item.hotkey), ["q", "z", "a"]);
   const listed = group(pane, "Keys").rows.map((row) => row.title);
   assert.deepEqual(listed, ["q", "z", "a", "1-9", "one tip"]);
+});
+
+test("the keys section is one section in two labelled parts", () => {
+  // The pane's own controls and the prompt tips are one part, the terminal's
+  // bindings another. Each part is named by a label over its first row, so the
+  // pane keeps one keys section and the section picker stays one line shorter.
+  const found = group(paneFrom(snapshot(), options()), "Keys");
+  assert.deepEqual(found.rows.map((row) => row.heading).filter((name) => name !== undefined),
+                   [PANE_HEADING, TMUX_HEADING]);
+  assert.equal(found.rows[0]?.heading, PANE_HEADING);
+  assert.equal(found.rows[4 + DEFAULT_KEYS.tips.length]?.heading, TMUX_HEADING);
+});
+
+test("a person's own tmux list stands where the packaged one would", () => {
+  const own = options({ keys: { ...DEFAULT_KEYS, tmuxTips: ["Ctrl-a | splits"] } });
+  const listed = group(paneFrom(snapshot(), own), "Keys").rows.map((row) => row.title);
+  assert.equal(listed.includes("Ctrl-a | splits"), true);
+  assert.equal(listed.some((title) => title.includes("Prefix is Ctrl-a")), false);
 });
 
 test("tips turned off leaves the bindings standing", () => {

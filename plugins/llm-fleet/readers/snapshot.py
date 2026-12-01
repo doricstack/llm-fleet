@@ -137,6 +137,10 @@ def pane_document(config: Mapping[str, Any]) -> dict[str, Any]:
         "keys": {
             "tipsEnabled": bool(keys.get("tipsEnabled", True)),
             "tips": [str(tip) for tip in (keys.get("tips") or [])],
+            # The terminal's bindings, drawn under their own label in the keys
+            # section. Sent as the configuration wrote them, so a machine with
+            # no tmux can carry an empty list and draw the pane's own rows only.
+            "tmuxTips": [str(tip) for tip in (keys.get("tmuxTips") or [])],
             "close": keys.get("close"),
             "collapse": keys.get("collapse"),
             "expand": keys.get("expand"),

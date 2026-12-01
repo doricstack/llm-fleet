@@ -147,6 +147,12 @@ function keysFrom(value: unknown): PaneKeys {
     tips: Array.isArray(body.tips)
       ? body.tips.filter((tip) => typeof tip === "string")
       : DEFAULT_KEYS.tips,
+    // The terminal bindings follow the same rule as the tips: a list the
+    // document does not carry is not a person who turned them off, and the
+    // packaged set stands; an empty list is a person who did.
+    tmuxTips: Array.isArray(body.tmuxTips)
+      ? body.tmuxTips.filter((tip) => typeof tip === "string")
+      : DEFAULT_KEYS.tmuxTips,
     close: keyFrom(body.close, DEFAULT_KEYS.close),
     collapse: keyFrom(body.collapse, DEFAULT_KEYS.collapse),
     expand: keyFrom(body.expand, DEFAULT_KEYS.expand),

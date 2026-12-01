@@ -162,6 +162,16 @@ export type Row = {
    */
   project?: { root: string; count: number; last: boolean };
   /**
+   * A sub-heading drawn above this row, inside its section.
+   *
+   * A section whose rows fall into named parts says so here rather than in the
+   * section list: one section, divided by a label over the first row of each
+   * part, keeps the pane's own order and picker unchanged. The label is drawn
+   * once, above the row that carries it, in the section heading's own tone and
+   * in bold, with no rail of its own; the row under it is drawn as any other.
+   */
+  heading?: string;
+  /**
    * What a press on the title does, when it does anything: the title is then a
    * control, every cell of it, so a person presses the thing they read.
    */
@@ -615,6 +625,20 @@ function renderProject(project: { root: string; count: number }, width: number,
     ...drawn,
     text({ color: "claude", bold: true }, label),
     text({ dimColor: true }, count),
+  ]);
+}
+
+/**
+ * A label over part of a section's rows, drawn inside the section.
+ *
+ * It stands in the same tone a section's own heading uses, and in bold to tell
+ * the two apart, so it reads as the name of what follows rather than as one
+ * more item of it or as a section of its own. It takes no rail: the rows under
+ * it keep the section's rail.
+ */
+function renderSubheading(heading: string, width: number): Node {
+  return box({ flexDirection: "row", gap: 1 }, [
+    text({ color: "subtle", bold: true }, fit(heading, Math.max(8, width - 12))),
   ]);
 }
 
@@ -1162,7 +1186,15 @@ export function renderGroup(given: Group, width: number, narrowAt: number,
     // rail holds each root, and the root's rail runs on when another project
     // follows it.
     const drawn: Node[] = [];
+    let heading: string | undefined;
     group.rows.forEach((row, index) => {
+      // The sub-heading is drawn once, over the first row of its part. A row
+      // that repeats the label its predecessor carried is inside that part
+      // already, and printing the label again would cut the section in two.
+      if (row.heading !== undefined && row.heading !== heading) {
+        drawn.push(renderSubheading(row.heading, inner));
+        heading = row.heading;
+      }
       const project = row.project;
       const newProject = project !== undefined
         && (index === 0 || group.rows[index - 1]?.project?.root !== project.root);
