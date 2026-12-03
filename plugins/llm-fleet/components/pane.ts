@@ -2925,7 +2925,10 @@ function pacerGroup(document: Pacer | undefined, options: PaneOptions): Group | 
   // names above them are theirs. The switch's own settings follow, then what
   // waits and what went wrong.
   const rows: Row[] = [pacerHeaderRow(),
-                       ...document.slots.map((slot) => pacerSlotRow(slot, options.now))];
+                       ...document.slots
+                         .filter((slot) => document.slotCount === null
+                           || slot.slot < document.slotCount || slot.busy)
+                         .map((slot) => pacerSlotRow(slot, options.now))];
   const settings = pacerSettingsRow(document);
   if (settings !== null) {
     // An off the environment holds says why: no press here or on the band's
@@ -2964,8 +2967,21 @@ function pacerGroup(document: Pacer | undefined, options: PaneOptions): Group | 
   if (document.enabled === false) {
     summary.push({ text: "off" });
   } else {
-    const busy = document.slots.filter((slot) => slot.busy).length;
-    summary.push({ text: busy + " of " + (document.slotCount ?? document.slots.length) + " busy" });
+    // Pacer lists the slot files on disk, which can outnumber the pool after
+    // `config set slots` shrinks it. Only a slot in the pool is counted, since
+    // one above it is a file no run can be given; the heading names how many
+    // are above it so a held one drawn below is not read as spare capacity.
+    const pool = document.slotCount;
+    const held = document.slots.filter((slot) => slot.busy);
+    const busy = pool === null
+      ? held.length
+      : held.filter((slot) => slot.slot < pool).length;
+    summary.push({ text: busy + " of " + (pool ?? document.slots.length) + " busy" });
+    const above = pool === null
+      ? 0 : document.slots.filter((slot) => slot.slot >= pool).length;
+    if (above > 0) {
+      summary.push({ text: "  +" + above + " above the pool", dim: true });
+    }
     if (waiting !== null) {
       summary.push({ text: "  " + (waiting.length === 0 ? "none" : waiting.length) + " waiting",
                      dim: waiting.length === 0 });

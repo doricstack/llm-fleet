@@ -330,8 +330,18 @@ def parse_status(document: Any, limit: int, *, reason_limit: int) -> dict[str, A
     # A slot dropped or never listed would be counted as free in "N of M busy".
     if len(slots) != len(listed):
         return _empty("failed", "the status has a slot the pane cannot read")
-    if len(slots) != count:
-        return _empty("failed", "the status lists {0} of {1} slots".format(len(slots), count))
+    numbers = [slot["slot"] for slot in slots]
+    # A number repeated would draw one slot twice, and one past any machine's
+    # slots is not a slot at all.
+    if len(set(numbers)) != len(numbers) or any(number >= MAX_SLOTS for number in numbers):
+        return _empty("failed", "the status has a slot the pane cannot read")
+    # Pacer lists every slot file on disk, and `config set slots` can shrink
+    # the pool while runs still hold the slots above it (pacer's own
+    # slot_numbers). A listing longer than the pool is that real state, so it
+    # is read and drawn; a pool slot missing from it would be counted as free.
+    inside = sum(1 for number in numbers if number < count)
+    if inside < count:
+        return _empty("failed", "the status lists {0} of {1} slots".format(inside, count))
     source = document.get("source")
     if not isinstance(source, str):
         source = None

@@ -518,6 +518,34 @@ test("the pacer section draws its slots as columns, then its settings", () => {
   assert.deepEqual(section.summary?.map((cell) => cell.text), ["1 of 4 busy"]);
 });
 
+test("a free slot file above the pool is left out, and the heading names the files", () => {
+  // Pacer reports every slot file on disk after `config set slots` shrinks the
+  // pool. A free file above the pool is no capacity and draws no row; the
+  // heading says how many exist. A run that still holds one is drawn, since
+  // it is real work, and the heading keeps it out of the pool's busy figure.
+  const slots = [
+    { slot: 0, busy: true, pid: 1, repo: "run-a", project: "a", startedAt: NOW - 60 },
+    { slot: 1, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 2, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 3, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 4, busy: true, pid: 2, repo: "run-b", project: "b", startedAt: NOW - 60 },
+    { slot: 5, busy: false, pid: null, repo: null, startedAt: null },
+  ];
+  const section = group(pacerPane(pacerReading({ slots })), "Pacer");
+  assert.deepEqual(section.summary?.map((cell) => cell.text),
+                   ["1 of 4 busy", "  +2 above the pool"]);
+  assert.equal(section.rows.some((row) => row.title === "Slot 5"), true);
+  assert.equal(section.rows.some((row) => row.title === "Slot 6"), false);
+  const above = section.rows.find((row) => row.title === "Slot 5");
+  assert.equal(above?.state, "working");
+  // A pool slot keeps its ordinary row, with no note added.
+  const inPool = section.rows.find((row) => row.title === "Slot 2");
+  assert.deepEqual(inPool?.meta, []);
+  // With no files above the pool, the heading says nothing about them.
+  const plain = group(pacerPane(pacerReading()), "Pacer");
+  assert.deepEqual(plain.summary?.map((cell) => cell.text), ["1 of 4 busy"]);
+});
+
 test("a slot draws pacer's own name when it sends one", () => {
   const section = group(pacerPane(pacerReading({ slots: [
     { slot: 0, busy: true, pid: 1, repo: "long-run", name: "Long (reserved)",

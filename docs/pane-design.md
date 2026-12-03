@@ -218,6 +218,12 @@ columns stay in place across reads. Hover shows the reason and how long the
 condition has persisted. Healthy slots and recently finished runs keep their
 ordinary labels, as do slots whose watchdog did not answer.
 
+Pacer reports every slot file on disk, and a pool shrunk with `config set
+slots` leaves the higher ones behind. A free file above the pool draws no row,
+because no new run can be given it; the heading counts every file above the
+pool (`+N above the pool`), and none of them is counted in the busy figure. A run that still holds
+one is drawn in its own row.
+
 A pull request row draws a small dot per check at its right, in the check's
 color, capped to the room the row has: failing checks are kept first, then
 pending ones, and every check left out is counted as `+N` beside the dots. The

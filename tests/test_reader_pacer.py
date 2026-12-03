@@ -180,6 +180,50 @@ class ReadyTests(PacerCase):
                                               "startedAt": None})
         self.assertEqual(sum(1 for slot in result["slots"] if slot["busy"]), 1)
 
+    def test_slots_beyond_the_configured_pool_are_read_as_pacer_reports_them(self):
+        # `config set slots` can shrink the pool while the files for the higher
+        # slots remain, and pacer reports every file it finds. That is real
+        # state, so the section reads it instead of failing whole.
+        listed = [{"slot": 0, "busy": True, "holder": HOLDER}]
+        listed += [{"slot": number, "busy": False, "holder": None} for number in range(1, 8)]
+        self.given(status=status(slots=listed))
+        result = self.read()
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(result["slotCount"], 4)
+        self.assertEqual(len(result["slots"]), 8)
+        self.assertEqual(result["errors"], [])
+
+    def test_a_listing_shorter_than_the_pool_is_refused(self):
+        # A pool slot missing from the listing would be counted as free in
+        # "N of M busy", so it fails by name instead.
+        self.given(status=status(slots=[{"slot": 0, "busy": True, "holder": HOLDER}]))
+        result = self.read()
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["errors"][0]["reason"], "the status lists 1 of 4 slots")
+
+    def test_a_pool_slot_missing_behind_a_higher_file_is_refused(self):
+        # Length alone cannot tell a shrink from a hole: four files plus one
+        # above the pool still lists a pool with a slot missing, and the pane
+        # would draw the hole as free.
+        listed = [{"slot": number, "busy": False, "holder": None}
+                  for number in (0, 1, 2, 4, 5)]
+        self.given(status=status(slots=listed))
+        result = self.read()
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["errors"][0]["reason"], "the status lists 3 of 4 slots")
+
+    def test_a_repeated_slot_number_is_refused(self):
+        # The same slot drawn twice would count its run twice in "N of M busy".
+        listed = [{"slot": 0, "busy": True, "holder": HOLDER},
+                  {"slot": 0, "busy": True, "holder": HOLDER},
+                  {"slot": 1, "busy": False, "holder": None},
+                  {"slot": 2, "busy": False, "holder": None},
+                  {"slot": 3, "busy": False, "holder": None}]
+        self.given(status=status(slots=listed))
+        result = self.read()
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["errors"][0]["reason"], "the status has a slot the pane cannot read")
+
     def test_the_switch_is_read_with_where_its_answer_came_from(self):
         self.given(status=status(enabled=False, source="file", reason="switched off"))
         result = self.read()
