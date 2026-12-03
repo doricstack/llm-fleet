@@ -104,6 +104,19 @@ fi
 plan_header() { echo "--- plan ---"; }
 no_tests() { echo "  - nothing affected -> no tests to run"; }
 
+host_kit=0
+host_note() {
+  if [ -n "${HOST_CLI:-}" ]; then
+    host_kit=1
+  else
+    echo "  - $1 runs through the host's test kit; not run (set HOST_CLI for make test-pane)"
+  fi
+}
+all_host_suites() {
+  host_note plugins/llm-fleet
+  host_note plugins/secret-shield
+}
+
 # --- where reports go ---------------------------------------------------------
 # A gate that reads reports names a folder. Every TypeScript suite is told it
 # through the environment rather than an argument, because a TypeScript suite is
@@ -131,13 +144,17 @@ reports_note() {
 if [ "$tier" = "ci" ]; then
   echo "=== test-impact (tier=ci) ==="
   echo "  - the whole suite, including the isolated export round trip"
+  all_host_suites
   # A gate that reads reports named a folder above; every suite the whole run
   # starts writes into it, so a full run is one a receipt can count.
   reports_note
   plan_header
   echo "  \$ make test-ci"
+  if [ "$host_kit" -eq 1 ]; then echo "  \$ make test-pane"; fi
   [ "$dry_run" -eq 1 ] && exit 0
-  exec make test-ci
+  make test-ci
+  if [ "$host_kit" -eq 1 ]; then make test-pane; fi
+  exit 0
 fi
 
 # --- a tree with no history -----------------------------------------------------
@@ -176,9 +193,8 @@ if [ "$no_history" -eq 1 ]; then
     echo "  \$ $python scripts/typescript-suite.py --suite $suite"
   done
   echo "  \$ make doc-format"
-  # The host's test kit cannot run outside a session, so those suites are named
-  # as covered by CI here exactly as the ordinary plan names them.
-  echo "  - plugins/llm-fleet runs through the host's test kit; CI covers it (make test-pane)"
+  all_host_suites
+  if [ "$host_kit" -eq 1 ]; then echo "  \$ make test-pane"; fi
   [ "$dry_run" -eq 1 ] && exit 0
   make test-report
   for suite in components/*.test.ts config/*.test.ts; do
@@ -186,6 +202,7 @@ if [ "$no_history" -eq 1 ]; then
     "$python" scripts/typescript-suite.py --suite "$suite"
   done
   make doc-format
+  if [ "$host_kit" -eq 1 ]; then make test-pane; fi
   echo "test-impact: the whole suite passed; this tree carries no history to select from."
   exit 0
 fi
@@ -355,9 +372,10 @@ fi
 # Named rather than left out: these suites run under the host's own test kit,
 # which plain node cannot load, and a selection that drops what it cannot run
 # without saying so is the failure this file exists to fix.
-if has '^plugins/llm-fleet/'; then
-  echo "  - plugins/llm-fleet runs through the host's test kit; CI covers it (make test-pane)"
-fi
+for plugin in plugins/llm-fleet plugins/secret-shield; do
+  if has "^$plugin/"; then host_note "$plugin"; fi
+done
+if [ "$host_kit" -eq 1 ]; then add "make test-pane"; fi
 while IFS= read -r note; do
   [ -n "$note" ] && echo "  - documentation no test reads: $note"
 done <<EOF

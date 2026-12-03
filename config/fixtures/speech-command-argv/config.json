@@ -1,0 +1,8 @@
+{
+  "speech": {
+    "command": [
+      "./$XDG_DATA_HOME/synth",
+      "--fast"
+    ]
+  }
+}

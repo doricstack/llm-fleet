@@ -23,7 +23,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 
-from .runtime import (CACHE_BYTES, ReaderFailure, child_environment, printable, read_bounded_json,
+from .runtime import (CACHE_BYTES, ReaderFailure, child_environment, clean_name, read_bounded_json,
                       resolve_command, run_json, write_private_json)
 
 # GitHub's own vocabulary for a check rollup. A state this reader does not
@@ -107,7 +107,7 @@ def _check_name(check: Mapping[str, Any]) -> str:
     for key in ("name", "context"):
         value = check.get(key)
         if isinstance(value, str) and value:
-            return printable(value)
+            return value
     return ""
 
 
@@ -161,7 +161,7 @@ def check_runs(rollup: Any, limit: int) -> tuple[list[dict[str, str]], int]:
         named.setdefault(run["name"], []).append((run, when))
     # Checks are told apart by the whole name; only the label drawn is cut.
     runs = unnamed + [_standing(named[name]) for name in sorted(named)]
-    runs = [{"name": run["name"][:CHECK_NAME_LENGTH], "state": run["state"]} for run in runs]
+    runs = [{"name": clean_name(run["name"], CHECK_NAME_LENGTH), "state": run["state"]} for run in runs]
     if len(runs) <= limit:
         return runs, 0
     order = sorted(range(len(runs)), key=lambda index: -SEVERITY[runs[index]["state"]])
@@ -170,7 +170,7 @@ def check_runs(rollup: Any, limit: int) -> tuple[list[dict[str, str]], int]:
 
 
 def pull_requests(repository: str, rows: Any, check_limit: int = 12,
-                  mine: bool = False) -> list[dict[str, Any]]:
+                  mine: bool = False, *, name_limit: int) -> list[dict[str, Any]]:
     """One row per open pull request, with nothing invented for a missing field.
 
     `mine` says this repository was found through the person's own search rather
@@ -180,6 +180,7 @@ def pull_requests(repository: str, rows: Any, check_limit: int = 12,
     if not isinstance(rows, list):
         return []
     collected = []
+    display = clean_name(repository, name_limit)
     for row in rows:
         if not isinstance(row, Mapping):
             continue
@@ -187,11 +188,12 @@ def pull_requests(repository: str, rows: Any, check_limit: int = 12,
         runs, more = check_runs(row.get("statusCheckRollup"), check_limit)
         collected.append({
             "repo": repository,
+            **({"repo_display": display} if display != repository else {}),
             "mine": mine,
             "number": row.get("number") if isinstance(row.get("number"), int) else None,
-            "title": printable(row.get("title") or ""),
-            "branch": printable(row.get("headRefName") or ""),
-            "head": printable(head)[:HEAD_LENGTH] if isinstance(head, str) else "",
+            "title": clean_name(row.get("title"), name_limit),
+            "branch": clean_name(row.get("headRefName"), name_limit),
+            "head": clean_name(head, HEAD_LENGTH),
             "is_draft": row.get("isDraft") is True,
             "checks": checks_state(row.get("statusCheckRollup")),
             "check_runs": runs,
@@ -258,9 +260,11 @@ def read_prs(config: Mapping[str, Any], *, environ: Mapping[str, str] | None = N
         return result
     child = child_environment(config["runtime"]["childEnvironment"], environment)
     timeout = float(config["timeouts"]["commandSeconds"])
+    max_bytes = int(config["limits"]["commandOutputBytes"])
     ttl = float(config["cache"]["prSeconds"])
     limit = int(source["limit"])
     check_limit = int(source["checkRunLimit"])
+    name_limit = int(config["limits"]["nameCharacters"])
     path = _cache_path(config)
     cached = _read_cache(path)
     kept: dict[str, Any] = {}
@@ -282,7 +286,7 @@ def read_prs(config: Mapping[str, Any], *, environ: Mapping[str, str] | None = N
             argv = [*resolved, "search", "prs", "--author=@me", "--state=open",
                     "--limit", str(limit), "--json", "repository"]
             try:
-                found = _searched(run_json(argv, child, timeout))
+                found = _searched(run_json(argv, child, timeout, max_bytes))
                 kept[MINE_KEY] = {"at": clock, "repos": found}
             except ReaderFailure as failure:
                 errors.append({"source": "prs:" + MINE, "reason": str(failure)})
@@ -294,7 +298,7 @@ def read_prs(config: Mapping[str, Any], *, environ: Mapping[str, str] | None = N
     mine_of = {key: mine for key, _repository, mine in reads}
     for key, repository, mine in reads:
         entry = cached.get(key)
-        if fresh(entry, "prs"):
+        if fresh(entry, "prs") and entry.get("nameCharacters") == name_limit:
             kept[key] = entry
             rows.extend(entry["prs"])
             continue
@@ -307,7 +311,7 @@ def read_prs(config: Mapping[str, Any], *, environ: Mapping[str, str] | None = N
         if mine:
             argv.extend(["--author", MINE])
         try:
-            return key, repository, run_json(argv, child, timeout), None
+            return key, repository, run_json(argv, child, timeout, max_bytes), None
         except ReaderFailure as failure:
             return key, repository, None, str(failure)
 
@@ -319,8 +323,8 @@ def read_prs(config: Mapping[str, Any], *, environ: Mapping[str, str] | None = N
                 errors.append({"source": "prs:" + repository, "reason": failure})
                 continue
             collected = pull_requests(repository, document, check_limit,
-                                      mine_of.get(key, False))
-            kept[key] = {"at": clock, "prs": collected}
+                                      mine_of.get(key, False), name_limit=name_limit)
+            kept[key] = {"at": clock, "prs": collected, "nameCharacters": name_limit}
             rows.extend(collected)
     if _write_cache(path, kept) is False and (rows or errors):
         errors.append({"source": "prs", "reason": "cache was not written"})

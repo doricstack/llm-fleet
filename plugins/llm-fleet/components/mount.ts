@@ -84,7 +84,7 @@ function pressedInline(button: unknown, box: unknown): Primitives["Button"] {
     const label = typeof props.label === "string" ? props.label : "";
     const children = props.children ?? [];
     const drawn = make({ ...props, children });
-    return wrap({ width: cellsOf(children, label) + 2, flexShrink: 0, children: [drawn] });
+    return wrap({ width: cellsOf(children, label) + 2, minWidth: 0, flexShrink: 1, children: [drawn] });
   }) as Primitives["Button"];
 }
 

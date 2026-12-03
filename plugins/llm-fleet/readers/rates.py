@@ -14,7 +14,7 @@ and what it says is kept under the state folder with the time it was read:
 Nothing about the person is sent: the request is a plain GET of a public page,
 carrying no key, no cookie, and nothing read from a session.
 
-A page that lists more than one rate for a model (peak and off-peak hours) is
+Prompt-length tiers have separate entries. A model with peak and off-peak hours is
 drawn at the higher of each, so a cost is never stated below what it may be.
 One process refreshes at a time; another that finds the lock reads what is kept.
 """
@@ -22,6 +22,7 @@ One process refreshes at a time; another that finds the lock reads what is kept.
 from __future__ import annotations
 
 import argparse
+from datetime import date, datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ if __package__ in (None, ""):
     import plugin_root  # noqa: F401  (puts the plugin root on the import path)
 
 from config.loader import ConfigError, load_config
-from readers import rate_cards
+from readers import gemini_rates, rate_cards
 from readers.rate_cards import RateError, number
 from readers.runtime import CACHE_BYTES, child_environment, read_bounded_json, write_private_json
 
@@ -51,7 +52,9 @@ LOCK_STALE_SECONDS = 120
 FIELDS = ("input", "cacheRead", "output")
 # The price maps each field lays over.
 MAPS = {"input": "inputPricePerMTok", "cacheRead": "cacheReadPricePerMTok",
-        "output": "outputPricePerMTok"}
+        "output": "outputPricePerMTok", "write5m": "cacheWrite5mPricePerMTok",
+        "write1h": "cacheWrite1hPricePerMTok", "write30m": "cacheWrite30mPricePerMTok",
+        "write12h": "cacheWrite12hPricePerMTok"}
 AGENT = "llm-fleet rate-card reader"
 
 Fetcher = Callable[[str, float, int], str]
@@ -105,11 +108,16 @@ def card(generation: str, spec: Any) -> dict[str, str]:
     if not words[1].startswith("https://"):
         raise RateError("a card's page must be an https address")
     parts = {"parser": words[0], "url": words[1], "model": generation, "host": ""}
+    model_override = None
     for word in words[2:]:
         key, _, value = word.partition("=")
         if key not in ("model", "host") or not value:
             raise RateError("the card holds {0}, which is not model= or host=".format(word))
         parts[key] = value
+        if key == "model":
+            model_override = value
+    if parts["parser"] == "openai":
+        parts["model"] = rate_cards.openai_model(generation, model_override)
     if parts["parser"] == "openrouter" and not parts["host"]:
         raise RateError("an OpenRouter card must name its host")
     return parts
@@ -117,6 +125,8 @@ def card(generation: str, spec: Any) -> dict[str, str]:
 
 def ceiling(found: list[dict[str, float]]) -> dict[str, float]:
     """The highest of each rate a page lists for one model."""
+    if len(found) == 1:
+        return found[0].copy()
     return {field: max(number(rate[field]) for rate in found) for field in FIELDS}
 
 
@@ -126,6 +136,13 @@ def kept_rate(entry: Any) -> tuple[dict[str, float], float] | None:
         return None
     try:
         rates = {field: number(entry["rates"][field]) for field in FIELDS}
+        # Older caches and providers without cache-write prices have neither field.
+        if "write5m" in entry["rates"] or "write1h" in entry["rates"]:
+            for field in ("write5m", "write1h"):
+                rates[field] = number(entry["rates"][field])
+        if "write30m" in entry["rates"] or "write12h" in entry["rates"]:
+            for field in ("write30m", "write12h"):
+                rates[field] = number(entry["rates"][field])
         checked = number(entry.get("checkedAt"))
     except (RateError, KeyError):
         return None
@@ -234,18 +251,42 @@ def _folder(config: Mapping[str, Any]) -> Path | None:
     return Path(state) / RECORDS if state else None
 
 
-def _kept(folder: Path) -> tuple[dict[str, tuple[dict[str, float], float]],
-                                 dict[str, tuple[float, str]]]:
-    """The rates kept and the failed tries kept, each entry checked; damage reads as absent."""
+# Keep the published periods alongside the selected rate so a read can cross
+# an effective date even when the next network refresh is still hours away.
+CachedCard = tuple[dict[str, float], float, list[dict] | None, dict[str, str] | None]
+
+
+def _kept(folder: Path, cards: Mapping[str, Any]) -> tuple[dict[str, CachedCard],
+                                                                     dict[str, tuple[float, str]]]:
+    """The valid cached cards at the requested time and the failed attempts."""
     document = read_bounded_json(folder / CACHE_NAME, CACHE_BYTES)
     document = document if isinstance(document, dict) else {}
-    rates: dict[str, tuple[dict[str, float], float]] = {}
+    rates: dict[str, CachedCard] = {}
     tries: dict[str, tuple[float, str]] = {}
     if isinstance(document.get("cards"), dict):
         for generation, entry in document["cards"].items():
             found = kept_rate(entry)
-            if found is not None:
-                rates[generation] = found
+            if found is None:
+                continue
+            card_spec = cards.get(generation, {})
+            # A legacy Anthropic tier record retained whichever row appeared first.
+            if (card_spec.get("parser") == "anthropic" and card_spec["model"] in rate_cards.ANTHROPIC_TIERS
+                    and "write5m" not in found[0]):
+                continue
+            schedule = entry.get("schedule")
+            rate, checked = found
+            binding = entry.get("source")
+            if card_spec and (binding is not None or card_spec.get("parser") in ("gemini", "openai")):
+                if binding != card_spec:
+                    continue
+            if card_spec.get("parser") == "gemini":
+                try:
+                    gemini_rates.validated(schedule, generation)
+                except RateError:
+                    continue
+            if card_spec.get("parser") == "openai" and "write30m" not in rate:
+                continue
+            rates[generation] = (rate, checked, schedule, binding)
     if isinstance(document.get("tries"), dict):
         for generation, entry in document["tries"].items():
             tried = kept_try(entry)
@@ -283,8 +324,19 @@ def due(config: Mapping[str, Any], now: float) -> bool:
     if not source.get("enabled") or folder is None or _lock_held_elsewhere(folder):
         return False
     cards, _ = _cards(source)
-    rates, tries = _kept(folder)
+    rates, tries = _kept(folder, cards)
     return bool(_due(cards, rates, tries, source, now))
+
+
+def _refresh_report(urls: list[str], invalid: Mapping[str, str],
+                    failed: list[str]) -> dict[str, Any]:
+    if invalid:
+        reasons = [f"{key}: {reason.removeprefix(key + ': ')}" for key, reason in invalid.items()]
+        return {"state": "failed", "reason": "; ".join(reasons), "fetched": urls,
+                "failed": sorted(set(failed).union(invalid))}
+    if urls:
+        return {"state": "ready", "fetched": urls, "failed": sorted(failed)}
+    return {"state": "fresh", "fetched": []}
 
 
 def refresh(config: Mapping[str, Any], now: float, fetcher: Fetcher = fetch) -> dict[str, Any]:
@@ -299,10 +351,10 @@ def refresh(config: Mapping[str, Any], now: float, fetcher: Fetcher = fetch) -> 
         return {"state": "disabled", "fetched": []}
     if folder is None:
         return {"state": "unavailable", "reason": "no state folder", "fetched": []}
-    cards, _ = _cards(source)
-    rates, tries = _kept(folder)
+    cards, invalid = _cards(source)
+    rates, tries = _kept(folder, cards)
     if not _due(cards, rates, tries, source, now):
-        return {"state": "fresh", "fetched": []}
+        return _refresh_report([], invalid, [])
     lock = folder / LOCK_NAME
     token = "{0}-{1}".format(os.getpid(), uuid.uuid4().hex)
     try:
@@ -316,10 +368,10 @@ def refresh(config: Mapping[str, Any], now: float, fetcher: Fetcher = fetch) -> 
     # for it has already read the pages this one would fetch.
     keep_lock = False
     try:
-        rates, tries = _kept(folder)
+        rates, tries = _kept(folder, cards)
         wanted = _due(cards, rates, tries, source, now)
         if not wanted:
-            return {"state": "fresh", "fetched": []}
+            return _refresh_report([], invalid, [])
         urls = sorted({cards[generation]["url"] for generation in wanted})
         pages = fetch_all(urls, fetcher, float(config["timeouts"]["rateCardSeconds"]),
                           int(config["limits"]["rateCardBytes"]))
@@ -330,8 +382,17 @@ def refresh(config: Mapping[str, Any], now: float, fetcher: Fetcher = fetch) -> 
             try:
                 if isinstance(page, RateError):
                     raise page
-                found = rate_cards.parse(parts["parser"], page, parts["model"], parts["host"])
-                rates[generation] = (ceiling(found), now)
+                schedule = None
+                if parts["parser"] == "gemini":
+                    schedule = gemini_rates.schedule(page, parts["model"])
+                    # The cache also carries a scalar row for older readers.
+                    # This reader always selects from the complete schedule.
+                    rate = gemini_rates.validated(schedule, generation)[0][2]
+                else:
+                    found = rate_cards.parse(parts["parser"], page, parts["model"], parts["host"],
+                                             generation=generation)
+                    rate = ceiling(found)
+                rates[generation] = (rate, now, schedule, parts)
                 tries.pop(generation, None)
             except RateError as exc:
                 tries[generation] = (now, str(exc))
@@ -341,8 +402,10 @@ def refresh(config: Mapping[str, Any], now: float, fetcher: Fetcher = fetch) -> 
                 tries[generation] = (now, "the page could not be read ({0})".format(
                     type(exc).__name__))
         document = {
-            "cards": {generation: {"rates": rate, "checkedAt": checked}
-                      for generation, (rate, checked) in rates.items()},
+            "cards": {generation: {"rates": rate, "checkedAt": checked,
+                                   **({"schedule": schedule} if schedule is not None else {}),
+                                   **({"source": binding} if binding is not None else {})}
+                      for generation, (rate, checked, schedule, binding) in rates.items()},
             "tries": {generation: {"at": at, "reason": reason}
                       for generation, (at, reason) in tries.items()},
         }
@@ -358,8 +421,26 @@ def refresh(config: Mapping[str, Any], now: float, fetcher: Fetcher = fetch) -> 
     finally:
         if not keep_lock:
             release_lock(lock, token)
-    return {"state": "ready", "fetched": urls,
-            "failed": sorted(generation for generation in cards if generation in tries)}
+    return _refresh_report(urls, invalid, [generation for generation in cards if generation in tries])
+
+
+def request_rate(prices: Mapping[str, Any], generation: str, timestamp: float | None) -> dict[str, float] | None:
+    """Select the published schedule at the request instant. Flat rates have no schedule."""
+    periods = prices.get("pricePeriods", {})
+    if generation not in periods:
+        return None
+    schedule = periods[generation]
+    if timestamp is None:
+        if not (isinstance(schedule, list) and len(schedule) == 1 and isinstance(schedule[0], dict)
+                and schedule[0].get("from") is None and schedule[0].get("through") is None):
+            raise RateError(f"{generation}: dated prices require a request timestamp")
+        day = date.min
+    else:
+        try:
+            day = datetime.fromtimestamp(timestamp, timezone.utc).date()
+        except (ValueError, OSError, OverflowError, TypeError) as exc:
+            raise RateError(f"{generation}: invalid request timestamp") from exc
+    return gemini_rates.select(schedule, day, generation)
 
 
 def priced(config: Mapping[str, Any], now: float) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -373,7 +454,10 @@ def priced(config: Mapping[str, Any], now: float) -> tuple[dict[str, Any], dict[
     source = config["sources"]["rates"]
     prices: dict[str, Any] = dict(agents)
     for name in MAPS.values():
-        prices[name] = dict(agents[name])
+        if name in agents:
+            prices[name] = dict(agents[name])
+    prices["rateCardSpecs"] = source.get("cards", {})
+    prices["pricePeriods"] = dict(agents.get("pricePeriods", {}))
     cards, wrong = _cards(source)
     info: dict[str, dict[str, Any]] = {
         generation: {"state": "table", "checkedAt": None, "reason": reason}
@@ -384,24 +468,38 @@ def priced(config: Mapping[str, Any], now: float) -> tuple[dict[str, Any], dict[
                   else "no state folder to keep fetched rates in")
         for generation in list(cards) + list(wrong):
             info[generation] = {"state": "table", "checkedAt": None, "reason": reason}
-        prices["rateCards"] = info
-        return prices, info
-    rates, tries = _kept(folder)
-    max_age = float(source["maxAgeSeconds"])
-    for generation in cards:
-        reason = tries[generation][1] if generation in tries else None
-        if generation in rates:
-            rate, checked = rates[generation]
-            for field, name in MAPS.items():
-                prices[name][generation] = rate[field]
-            entry: dict[str, Any] = {"state": "live" if now - checked < max_age else "cached",
-                                     "checkedAt": checked}
-            if reason:
-                entry["reason"] = reason
-        else:
-            entry = {"state": "table", "checkedAt": None,
-                     "reason": reason or "the card has not been read yet"}
-        info[generation] = entry
+    else:
+        rates, tries = _kept(folder, cards)
+        max_age = float(source["maxAgeSeconds"])
+        for generation in cards:
+            reason = tries[generation][1] if generation in tries else None
+            if generation in rates:
+                rate, checked, schedule, _ = rates[generation]
+                if cards[generation]["parser"] == "gemini":
+                    prices["pricePeriods"][generation] = schedule
+                else:
+                    prices["pricePeriods"].pop(generation, None)
+                for field, value in rate.items():
+                    prices.setdefault(MAPS[field], {})[generation] = value
+                entry: dict[str, Any] = {"state": "live" if now - checked < max_age else "cached",
+                                         "checkedAt": checked}
+                if reason:
+                    entry["reason"] = reason
+            else:
+                entry = {"state": "table", "checkedAt": None,
+                         "reason": reason or "the card has not been read yet"}
+            info[generation] = entry
+    for generation in prices["pricePeriods"]:
+        try:
+            rate = request_rate(prices, generation, now)
+        except RateError as exc:
+            for field in FIELDS:
+                prices[MAPS[field]].pop(generation, None)
+            entry = info.setdefault(generation, {"checkedAt": None})
+            entry.update(state="unpriced", reason=str(exc))
+            continue
+        for field, value in rate.items():
+            prices[MAPS[field]][generation] = value
     prices["rateCards"] = info
     return prices, info
 

@@ -10,8 +10,9 @@ import contextlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
+import signal
 import subprocess
 import stat
 import sys
@@ -30,8 +31,7 @@ from readers import alerts, jobs
 
 NOW = 1_700_000_000.0
 
-STUB = """#!{python}
-import json, os, sys, time
+STUB = """import json, os, sys, time
 args = sys.argv[1:]
 out = args[args.index("--out") + 1]
 voice = args[args.index("--voice") + 1]
@@ -45,6 +45,13 @@ if mode == "hang":
     time.sleep(30)
 if mode == "empty":
     open(out, "wb").close()
+    sys.exit(0)
+if mode == "oversized":
+    with open(out, "wb") as wav:
+        wav.truncate(16 * 1024 * 1024 + 1)
+    sys.exit(0)
+if mode == "link":
+    os.symlink({mode!r}, out)
     sys.exit(0)
 with open(out, "wb") as wav:
     wav.write(b"RIFF....WAVE")
@@ -64,7 +71,7 @@ HANG_MS = 1_000
 def make_link(case, link, target):
     """Make `link` point at `target`, or skip the case where this platform will not."""
     try:
-        sandbox.symlink(target, link)
+        sandbox.symlink(target, link, target_is_directory=target.is_dir())
     except (OSError, NotImplementedError) as refused:
         case.skipTest("this platform will not create a link here: {0}".format(refused))
 
@@ -86,22 +93,72 @@ class AlertsCase(unittest.TestCase):
         self.temp = self.root / "temp"
         self.temp.mkdir()
         self.mode = self.root / "mode"
-        self.mode.write_text("ok")
+        self.mode.write_bytes(b"ok")
         self.record = self.root / "record.json"
-        self.synth = self.root / "synth"
-        self.synth.write_text(STUB.format(python=sys.executable, mode=str(self.mode),
-                                          record=str(self.record)))
-        self.synth.chmod(self.synth.stat().st_mode | stat.S_IXUSR)
+        self.synth = self.root / "synth.py"
+        self.synth.write_bytes(STUB.format(mode=str(self.mode), record=str(self.record)).encode())
         self.environ = {"HOME": str(self.root), "PATH": os.environ.get("PATH", ""),
                         "ANTHROPIC_TEST_TOKEN": "x", "OPENAI_API_KEY": "x", "KEPT": "1"}
+        if os.name == "nt":
+            self.environ["SystemRoot"] = os.environ["SystemRoot"]
+            self.environ["PATHEXT"] = ".EXE;.CMD;.BAT"
+
+    def await_path(self, path, seconds=3):
+        deadline = time.monotonic() + seconds
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return path.exists()
+
+    @contextlib.contextmanager
+    def child_script(self, name, code, *args):
+        stub = self.root / name
+        stub.write_bytes(code.encode())
+        process = subprocess.Popen([sys.executable, str(stub), *args])
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+
+    def write_background_synthesizer(self, child, *, detach, hang):
+        child.write_bytes((
+            "from pathlib import Path\n"
+            "import os, stat, subprocess, sys, time\n"
+            "root = Path(__file__).parent\n"
+            "out = Path(sys.argv[sys.argv.index('--out') + 1])\n"
+            "deadline = time.monotonic() + 8\n"
+            "if sys.argv[1] == 'descendant':\n"
+            "    if {detach}:\n"
+            "        os.setsid()\n"
+            "    mode = stat.S_IMODE(out.parent.stat().st_mode)\n"
+            "    (root / 'record.json').write_bytes((str(mode) + '\\n' + str(out)).encode())\n"
+            "    while time.monotonic() < deadline:\n"
+            "        if (root / 'release').exists():\n"
+            "            try:\n"
+            "                out.write_bytes(b'late')\n"
+            "            except FileNotFoundError:\n"
+            "                (root / 'late').write_bytes(b'blocked')\n"
+            "            else:\n"
+            "                (root / 'late').write_bytes(b'wrote')\n"
+            "            break\n"
+            "        time.sleep(0.02)\n"
+            "else:\n"
+            "    out.write_bytes(b'original')\n"
+            "    subprocess.Popen([sys.executable, __file__, 'descendant', *sys.argv[1:]])\n"
+            "    while not (root / 'record.json').exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.02)\n"
+            "    if {hang}:\n"
+            "        time.sleep(8)\n"
+        ).format(detach=detach, hang=hang).encode())
 
     def config(self, synthesis_ms=SYNTHESIS_MS, **speech):
         body = {"stateDir": str(self.state),
-                "speech": {"enabled": True, "command": str(self.synth),
+                "speech": {"enabled": True, "command": [sys.executable, str(self.synth)],
                            "tempDirectory": str(self.temp), **speech},
                 "timeouts": {"synthesisMs": synthesis_ms}}
         path = self.root / "config.json"
-        path.write_text(json.dumps(body))
+        path.write_bytes(json.dumps(body).encode())
         return load_config(str(path), environ=self.environ)
 
     def run_main(self, *argv):
@@ -758,30 +815,315 @@ class VoicesTests(AlertsCase):
         self.assertIn("af_sky", document["voices"]["female"])
 
     def test_each_reason_speech_cannot_run_is_named(self):
-        cases = [({"enabled": False}, "speech.enabled"),
-                 ({"command": None}, "speech.command"),
-                 ({"command": str(self.root / "missing")}, "speech.command")]
+        cases = [({"command": None}, "speech.command"),
+                 ({"command": [str(self.root / "missing")]}, "speech.command")]
         for speech, named in cases:
             document = alerts.voices_document(self.config(**speech))
             self.assertEqual(document["state"], "unavailable", speech)
             self.assertIn(named, document["reason"], speech)
 
+    def test_a_bare_synthesizer_is_found_on_the_child_path(self):
+        python = Path(sys.executable).resolve()
+        self.environ["PATH"] = str(python.parent)
+        self.config(command=[python.name, str(self.synth)])
+        code, out = self.run_main("voices")
+        self.assertEqual((code, json.loads(out)["state"]), (0, "ready"))
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.record.read_text())["text"], ["hello"])
+
+    def test_speech_ignores_child_path_entries_relative_to_the_session(self):
+        rogue = self.root / "rogue"
+        rogue.mkdir()
+        planted = rogue / "synth.cmd"
+        planted.write_bytes(b"@echo off\r\n")
+        planted.chmod(0o700)
+        self.environ["PATH"] = "rogue"
+        self.config(command=[planted.name])
+        completed = subprocess.run(
+            [sys.executable, alerts.__file__, "--config", str(self.root / "config.json"), "voices"],
+            cwd=self.root, env=self.environ, capture_output=True, text=True, check=False,
+            timeout=10)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        document = json.loads(completed.stdout)
+        self.assertEqual(document["state"], "unavailable")
+        self.assertIn("speech.command", document["reason"])
+
+    def test_an_executable_path_uses_the_config_directory_and_expands_variables(self):
+        for executable in ("./tools/synth", "$HOME/tools/synth"):
+            with self.subTest(executable=executable):
+                config = self.config(command=[executable, "--fixed"])
+                self.assertEqual(config["speech"]["command"],
+                                 [str(self.root / "tools" / "synth"), "--fixed"])
+
+    def test_main_expands_the_configured_executable_using_the_supplied_environment(self):
+        self.environ["XDG_DATA_HOME"] = str(self.root)
+        command = self.root / "expansion-probe.cmd"
+        command.write_bytes(b"@echo off\r\n")
+        command.chmod(0o700)
+        self.config(command=["$XDG_DATA_HOME/" + command.name])
+        code, out = self.run_main("voices")
+        self.assertEqual((code, json.loads(out)["state"]), (0, "ready"), out)
+
+    def test_a_directory_is_not_a_synthesizer(self):
+        self.config(command=[str(self.temp)])
+        code, out = self.run_main("voices")
+        self.assertEqual((code, json.loads(out)["state"]), (0, "unavailable"))
+
+    def test_synthesis_gives_children_no_output_pipes_to_hold(self):
+        recorder = self.root / "descriptor_probe.py"
+        recorder.write_bytes((
+            "import json, os, stat, sys\n"
+            "out = sys.argv[sys.argv.index('--out') + 1]\n"
+            "with open(out, 'w') as record:\n"
+            "    json.dump([stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1, 2)], record)\n"
+        ).encode("utf-8"))
+        self.config(command=[sys.executable, str(recorder)])
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 0, out)
+        path = Path(json.loads(out)["file"])
+        self.assertEqual(json.loads(path.read_text()), [False, False, False])
+
+    def test_an_embedded_nul_gets_a_normal_json_reply(self):
+        for command, line in (([sys.executable, "bad\0arg"], "hello"),
+                              ([str(self.synth) + "\0"], "hello"),
+                              ([sys.executable], "bad\0line"),
+                              ([sys.executable], "a" * 401 + "\0")):
+            with self.subTest(command=command, line=line):
+                self.config(command=command)
+                code, out = self.run_main("speak", "--voice", "af_sky", "--", line)
+                document = json.loads(out)
+                self.assertEqual(code, 1)
+                self.assertIsNone(document["file"])
+                self.assertIn("NUL", document["reason"])
+
+    def test_voices_report_the_whole_speak_bound(self):
+        self.config(synthesis_ms=1234)
+        code, out = self.run_main("voices")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out).get("speakMs"), 64_434)
+
+    @unittest.skipUnless(os.name == "nt", "Windows executable lookup uses PATHEXT")
+    def test_bare_windows_lookup_uses_only_child_pathext(self):
+        python = Path(sys.executable).resolve()
+        self.environ.update(PATH=str(python.parent), PATHEXT=".CMD")
+        self.config(command=[python.stem, str(self.synth)])
+        self.assertEqual(json.loads(self.run_main("voices")[1])["state"], "unavailable")
+        self.environ["PATHEXT"] = ".EXE"
+        self.assertEqual(json.loads(self.run_main("voices")[1])["state"], "ready")
+        self.environ.pop("PATHEXT")
+        self.assertEqual(json.loads(self.run_main("voices")[1])["state"], "unavailable")
+
+    def test_speech_switched_off_is_its_own_state_named_by_the_configuration(self):
+        document = alerts.voices_document(self.config(enabled=False))
+        self.assertEqual(document["state"], "off")
+        self.assertIn("speech.enabled", document["reason"])
+        # A synthesizer that is missing is a fault, not the person's switch.
+        for speech in ({"command": None}, {"command": [str(self.root / "missing")]}):
+            self.assertEqual(alerts.voices_document(self.config(**speech))["state"],
+                             "unavailable", speech)
+
     @unittest.skipIf(os.name == "nt", "Windows has no execute bit to withhold")
     def test_a_command_that_is_not_executable_is_unavailable(self):
         self.synth.chmod(0o644)
-        document = alerts.voices_document(self.config())
+        document = alerts.voices_document(self.config(command=[str(self.synth)]))
         self.assertEqual(document["state"], "unavailable")
+        self.assertIn("speech.command", document["reason"])
 
 
-@unittest.skipIf(os.name == "nt", "the stub synthesizer is a script run through its shebang")
+class SynthesisCommandTests(unittest.TestCase):
+    """How a synthesizer is started: its argv, its stdin, and the batch wrapper.
+
+    The Windows-only run below proves a real batch file; these cases prove the
+    line built for it and the paths it refuses on every platform.
+    """
+
+    TEXT = 'deploy & echo pwned %PATH% "q" ^x'
+
+    @staticmethod
+    def system_directory():
+        return r"C:\Windows\System32"
+
+    def test_a_batch_file_is_started_through_the_command_shell_with_the_text_on_stdin(self):
+        argv, stdin = alerts.synthesis_command(
+            [r"C:\Tools & Co\synth.cmd", "--fast"], PureWindowsPath(r"C:\temp ^ dir\out.wav"),
+            "af_sky", self.TEXT, platform="win32", system_directory=self.system_directory)
+        self.assertEqual(
+            argv, r'"C:\Windows\System32\cmd.exe" /d /v:off /s /c '
+            r'""C:\Tools & Co\synth.cmd" "--fast" --out "C:\temp ^ dir\out.wav" --voice af_sky"')
+        self.assertEqual(stdin, self.TEXT)
+        # The text never reaches the line the shell reparses.
+        self.assertNotIn("pwned", argv)
+        self.assertNotIn("^x", argv)
+
+    def test_a_plain_command_takes_the_text_after_a_double_dash(self):
+        argv, stdin = alerts.synthesis_command(
+            ["/usr/bin/synth", "--fast"], PurePosixPath("/tmp/out.wav"), "af_sky", self.TEXT,
+            platform="darwin")
+        self.assertEqual(argv, ["/usr/bin/synth", "--fast", "--out", "/tmp/out.wav",
+                                "--voice", "af_sky", "--", self.TEXT])
+        self.assertIsNone(stdin)
+
+    def test_batch_detection_ignores_trailing_dots_and_spaces(self):
+        for name in ("synth.CMD.", "synth.bat "):
+            with self.subTest(name=name):
+                argv, stdin = alerts.synthesis_command(
+                    [name], PureWindowsPath(r"C:\temp\out.wav"), "af_sky", self.TEXT,
+                    platform="win32", system_directory=self.system_directory)
+                self.assertIsInstance(argv, str)
+                self.assertEqual(stdin, self.TEXT)
+
+    def test_windows_batch_stream_suffix_still_routes_speech_to_stdin(self):
+        argv, stdin = alerts.synthesis_command(
+            [r"C:\Tools\synth.cmd::$DATA"], PureWindowsPath(r"C:\temp\out.wav"),
+            "af_sky", self.TEXT, platform="win32", system_directory=self.system_directory)
+        self.assertIsInstance(argv, str)
+        self.assertIn(r"C:\Tools\synth.cmd::$DATA", argv)
+        self.assertNotIn(self.TEXT, argv)
+        self.assertEqual(stdin, self.TEXT)
+
+    def test_a_program_is_never_judged_by_its_name(self):
+        for platform in ("linux", "darwin", "win32"):
+            for command in (["/bin/sh", "synth.sh"], ["cmd.exe"], ["pwsh"],
+                            ["/bin/sh", "-c"], ["python", "synth.cmd::$DATA"]):
+                with self.subTest(platform=platform, command=command):
+                    try:
+                        result = alerts.synthesis_command(
+                            command, "out.wav", "af_sky", self.TEXT, platform=platform)
+                    except alerts.SynthesisRefused as error:
+                        self.fail(str(error))
+                    self.assertEqual(result, (
+                        [*command, "--out", "out.wav", "--voice", "af_sky", "--", self.TEXT], None))
+
+    def test_a_path_the_shell_would_read_is_refused_by_name(self):
+        for command, out in ((["/tmp/a%b.cmd"], "/tmp/out.wav"),
+                             (["/tmp/a.cmd"], '/tmp/o"ut.wav'),
+                             (['/tmp/a"b.cmd'], "/tmp/out.wav")):
+            with self.assertRaises(alerts.SynthesisRefused) as refused:
+                alerts.synthesis_command(command, Path(out), "af_sky", "hello",
+                                         platform="win32", system_directory=self.system_directory)
+            self.assertIn("speech.command", str(refused.exception))
+            self.assertTrue("%" in str(refused.exception) or "quote" in str(refused.exception))
+
+    def test_batch_rejects_expansion_and_line_breaks_even_in_fixed_arguments(self):
+        for character in ("!", "\r", "\n"):
+            with self.subTest(character=character):
+                with self.assertRaisesRegex(alerts.SynthesisRefused, "speech.command"):
+                    alerts.synthesis_command(
+                        ["synth.cmd", "arg" + character], PureWindowsPath("out.wav"),
+                        "af_sky", self.TEXT, platform="win32", system_directory=self.system_directory)
+
+    def test_the_batch_shell_comes_from_the_system_directory_not_the_environment(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        driver = root / "shell.py"
+        driver.write_bytes((
+            "import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from readers.alerts import synthesis_command\n"
+            "print(json.dumps(synthesis_command(['synth.cmd'], 'out.wav', 'af_sky', 'hello',\n"
+            "      platform='win32', system_directory=lambda: r'C:\\Trusted System')))\n"
+        ).encode())
+        environment = dict(os.environ, COMSPEC=r"D:\hostile.exe", SystemRoot=r"D:\hostile")
+        result = subprocess.run([sys.executable, str(driver), str(paths.PLUGIN)],
+                                env=environment, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        argv, text = json.loads(result.stdout)
+        self.assertTrue(argv.startswith(r'"C:\Trusted System\cmd.exe" /d /v:off /s /c '))
+        self.assertEqual(text, "hello")
+
+    def test_a_failed_system_directory_lookup_names_its_reason(self):
+        def unavailable():
+            raise OSError("system directory unavailable")
+        with self.assertRaisesRegex(alerts.SynthesisRefused,
+                                    "speech.command.*system directory unavailable"):
+            alerts.synthesis_command(["synth.cmd"], "out.wav", "af_sky", self.TEXT,
+                                     platform="win32", system_directory=unavailable)
+
+    def test_a_nul_in_the_system_directory_is_refused(self):
+        with self.assertRaisesRegex(alerts.SynthesisRefused, "NUL.*speech.command"):
+            alerts.synthesis_command(["synth.cmd"], "out.wav", "af_sky", self.TEXT,
+                                     platform="win32", system_directory=lambda: "system\0directory")
+
+    def test_synthesis_command_rejects_a_voice_with_argument_syntax(self):
+        for command, platform in ((["synth.cmd"], "win32"), (["synth"], "linux")):
+            for voice in ("", "two words", "bad&voice", "af_sky\n", "a" * 65):
+                with self.subTest(platform=platform, voice=voice):
+                    with self.assertRaisesRegex(alerts.SynthesisRefused, "voice"):
+                        alerts.synthesis_command(
+                            command, "out.wav", voice, self.TEXT,
+                            platform=platform, system_directory=self.system_directory)
+
+    def test_a_batch_file_is_ready_by_its_extension_on_windows(self):
+        root = Path(tempfile.mkdtemp(prefix="fleet-synth-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        batch = root / "synth.cmd"
+        batch.write_bytes(b"@echo off\n")
+        # No execute bit is set: on Windows a batch file is chosen by its name.
+        self.assertTrue(alerts.synthesizer_ready([str(batch)], platform="win32"))
+        self.assertEqual(alerts.synthesizer_ready([str(batch)], platform="darwin"),
+                         os.access(str(batch), os.X_OK))
+        self.assertFalse(alerts.synthesizer_ready([str(root / "missing.cmd")],
+                                                  platform="win32"))
+
+
+@unittest.skipUnless(os.name == "nt", "a .cmd is run by the Windows command shell")
+class BatchSynthesisTests(AlertsCase):
+    """A real batch file, through the whole entry: its argv and the text on stdin."""
+
+    TEXT = 'deploy & echo pwned %PATH% "q" ^x'
+
+    def test_batch_timeout_is_bounded_with_a_grandchild_holding_descriptors(self):
+        child = self.root / "sleep.py"
+        child.write_bytes(b"import time\ntime.sleep(5)\n")
+        batch = self.root / "synth.cmd"
+        batch.write_bytes(('@echo off\r\n"{0}" "{1}"\r\n'.format(
+            sys.executable, child)).encode("utf-8"))
+        self.config(synthesis_ms=HANG_MS, command=[str(batch)])
+        started = time.monotonic()
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 1, out)
+        self.assertIn("took longer", json.loads(out)["reason"])
+        self.assertLess(time.monotonic() - started, 4)
+
+    def test_the_text_reaches_a_batch_synthesizer_verbatim_with_no_side_effect(self):
+        recorder = self.root / "record.py"
+        recorder.write_bytes((
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "out = args[args.index('--out') + 1]\n"
+            "with open({record!r}, 'w') as record:\n"
+            "    json.dump({{'args': args, 'stdin': sys.stdin.buffer.read().decode('utf-8')}}, record)\n"
+            "open(out, 'wb').write(b'RIFF....WAVE')\n").format(record=str(self.record))
+            .encode("utf-8"))
+        tools = self.root / "synth & tools"
+        tools.mkdir()
+        target = self.root / "temp ^ dir"
+        target.mkdir()
+        batch = tools / "synth.cmd"
+        batch.write_bytes(('@echo off\r\n"{0}" "{1}" %*\r\n'.format(
+            sys.executable, recorder)).encode("utf-8"))
+        self.environ["PATH"] = str(tools)
+        self.config(command=[batch.name], tempDirectory=str(target))
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", self.TEXT)
+        spoken = json.loads(out)
+        self.assertEqual(code, 0, out)
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(record["stdin"], self.TEXT)
+        self.assertIn("--out", record["args"])
+        self.assertEqual(Path(spoken["file"]).parent.parent, target)
+        self.assertIn("synth.wav", " ".join(record["args"]))
+        self.assertNotIn(self.TEXT, record["args"])
+
+
 class SpeakTests(AlertsCase):
     def test_a_line_is_written_to_a_file_in_the_temporary_directory(self):
         code, out = self.run_main("speak", "--voice", "af_sky", "--", "Hey, build is waiting on you.")
         spoken = json.loads(out)
         self.assertEqual(code, 0)
         path = Path(spoken["file"])
-        self.assertEqual(path.parent.resolve(), self.temp.resolve())
-        self.assertTrue(alerts.SPOKEN_FILE.fullmatch(path.name))
+        self.assertEqual(path.parent.parent.resolve(), self.temp.resolve())
+        self.assertEqual(path.name, "clip.wav")
         record = json.loads(self.record.read_text())
         self.assertEqual(record["voice"], "af_sky")
         self.assertEqual(record["text"], ["Hey, build is waiting on you."])
@@ -791,20 +1133,32 @@ class SpeakTests(AlertsCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(self.record.read_text())["text"], ["--help me"])
 
+    def test_line_whitespace_collapses_before_the_character_limit(self):
+        text = " \n\t" + "hello\t \nworld " * 100
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", text)
+        self.assertEqual(code, 0, out)
+        actual, = json.loads(self.record.read_bytes())["text"]
+        self.assertEqual(actual, " ".join(text.split())[:400])
+        self.assertEqual(len(actual), 400)
+
     def test_the_synthesizer_never_inherits_a_provider_credential(self):
+        if os.name == "nt":
+            self.environ["OpenAI_Api_Key"] = "x"
+            self.environ["anthropic_Extra_Token"] = "x"
         code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
         # A run that did not finish says why, rather than as a missing record.
         self.assertEqual(code, 0, out)
-        names = json.loads(self.record.read_text())["env"]
+        names = [name.upper() for name in json.loads(self.record.read_text())["env"]]
         self.assertNotIn("ANTHROPIC_TEST_TOKEN", names)
         self.assertNotIn("OPENAI_API_KEY", names)
+        self.assertNotIn("ANTHROPIC_EXTRA_TOKEN", names)
         self.assertIn("KEPT", names)
 
     def test_each_failure_leaves_no_file_and_names_its_reason(self):
         for mode, reason in (("fail", "exited 3"), ("empty", "wrote nothing"),
-                             ("hang", "longer than")):
+                             ("oversized", "16 MiB"), ("hang", "longer than")):
             self.config(synthesis_ms=HANG_MS if mode == "hang" else SYNTHESIS_MS)
-            self.mode.write_text(mode)
+            self.mode.write_bytes(mode.encode())
             code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
             spoken = json.loads(out)
             self.assertEqual((code, spoken["file"]), (1, None), mode)
@@ -835,7 +1189,19 @@ class SpeakTests(AlertsCase):
     def test_nothing_to_say_runs_nothing(self):
         code, out = self.run_main("speak", "--voice", "af_sky", "--", "   ")
         self.assertEqual((code, json.loads(out)["reason"]), (1, "nothing to say"))
+        self.assertFalse(self.record.exists())
+        self.assertEqual(list(self.temp.iterdir()), [])
 
+
+    def test_speak_while_another_session_holds_the_voice_too_long_leaves_no_file(self):
+        alerts.voice_path(self.state).parent.mkdir(parents=True, exist_ok=True)
+        alerts.voice_path(self.state).write_bytes(json.dumps({"until": NOW + 300}).encode())
+        spoken = alerts.speak(self.config(), "af_sky", "Build waits on you.", self.environ,
+                              state_dir=self.state, clock=lambda: NOW,
+                              sleep=lambda seconds: None, wait_seconds=0)
+        self.assertIsNone(spoken["file"])
+        self.assertEqual(spoken["reason"], "another session is still speaking")
+        self.assertEqual(list(self.temp.iterdir()), [])
 
 class VoiceHoldTests(AlertsCase):
     """One voice at a time on the machine: a clip waits for the one playing."""
@@ -852,6 +1218,36 @@ class VoiceHoldTests(AlertsCase):
             slept.append(seconds)
             moment[0] += seconds
         return now, sleep, slept
+
+    def test_a_voice_lock_held_by_a_stopped_process_gives_up_within_the_wait(self):
+        ready = self.root / "locked"
+        release = self.root / "unlock"
+        with self.child_script("lock.py", (
+            "from pathlib import Path\n"
+            "import sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from readers import alerts\n"
+            "with alerts.exclusive(Path(sys.argv[2])):\n"
+            "    Path(sys.argv[3]).touch()\n"
+            "    for _ in range(200):\n"
+            "        if Path(sys.argv[4]).exists():\n"
+            "            break\n"
+            "        time.sleep(.02)\n"
+        ), str(paths.PLUGIN), str(self.state / alerts.LOCKS / alerts.VOICE_LOCK),
+                str(ready), str(release)) as holder:
+            self.assertTrue(self.await_path(ready))
+            if os.name != "nt":
+                holder.send_signal(signal.SIGSTOP)
+            now, sleep, slept = self.clock(NOW)
+            try:
+                self.assertFalse(alerts.hold_voice(self.state, 1.0, now, sleep, wait_seconds=0.5))
+                self.assertAlmostEqual(sum(slept), 0.5, places=4)
+                self.assertFalse(alerts.voice_path(self.state).exists())
+                self.assertFalse(release.exists())
+            finally:
+                release.touch()
+                if os.name != "nt":
+                    holder.send_signal(signal.SIGCONT)
 
     def test_a_clip_takes_the_voice_for_its_own_length(self):
         now, sleep, slept = self.clock(NOW)
@@ -874,7 +1270,7 @@ class VoiceHoldTests(AlertsCase):
         # Each session is its own process, so the turn has to hold across
         # processes with the real clock, not only inside one helper.
         runner = self.root / "voice-runner.py"
-        runner.write_text(
+        runner.write_bytes(
             "import json, os, sys, time\n"
             "sys.path.insert(0, {plugin!r})\n"
             "from pathlib import Path\n"
@@ -890,7 +1286,7 @@ class VoiceHoldTests(AlertsCase):
             # The last reading is the one taken inside the lock as the voice
             # was taken: the clip's start, free of any delay after the return.
             "print(json.dumps({{'held': held, 'start': read[-1]}}))\n".format(
-                plugin=str(paths.PLUGIN)))
+                plugin=str(paths.PLUGIN)).encode())
         clip = 0.4 + alerts.VOICE_MARGIN_SECONDS
         for index in range(3):
             if alerts.voice_path(self.state).exists():
@@ -900,7 +1296,7 @@ class VoiceHoldTests(AlertsCase):
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                       for _ in range(3)]
             time.sleep(0.05)
-            go.write_text("go")
+            go.write_bytes(b"go")
             turns = []
             for racer in racers:
                 out, err = racer.communicate(timeout=60)
@@ -919,7 +1315,7 @@ class VoiceHoldTests(AlertsCase):
         now, sleep, _ = self.clock(NOW)
         (self.state / alerts.LOCKS).mkdir(parents=True)
         target = self.root / "elsewhere"
-        target.write_text("kept")
+        target.write_bytes(b"kept")
         make_link(self, self.state / alerts.LOCKS / alerts.VOICE_LOCK, target)
         # Refused by name before any open, as Windows needs, not only by the open.
         with self.assertRaisesRegex(OSError, "is a link"):
@@ -939,25 +1335,31 @@ class VoiceHoldTests(AlertsCase):
         alerts.voice_path(self.state).parent.mkdir(parents=True, exist_ok=True)
         for broken in ["not json", json.dumps({"until": "soon"}),
                        json.dumps({"until": NOW + 10_000})]:
-            alerts.voice_path(self.state).write_text(broken)
+            alerts.voice_path(self.state).write_bytes(broken.encode())
             self.assertTrue(alerts.hold_voice(self.state, 1.0, now, sleep, wait_seconds=5),
                             broken)
 
     def test_a_clip_is_measured_from_its_own_samples(self):
-        path = self.temp / "fleet-speak-measured.wav"
-        with wave.open(str(path), "wb") as clip:
+        data = io.BytesIO()
+        with wave.open(data, "wb") as clip:
             clip.setnchannels(1)
             clip.setsampwidth(2)
             clip.setframerate(24000)
             clip.writeframes(b"\x00\x00" * 36000)
-        self.assertAlmostEqual(alerts.clip_seconds(path, "anything"), 1.5)
-        # A file that is not a readable clip is timed by its words instead.
-        bogus = self.temp / "fleet-speak-bogus.wav"
-        bogus.write_bytes(b"RIFF....WAVE")
-        guessed = alerts.clip_seconds(bogus, "one two three four five six seven eight nine ten")
-        self.assertGreaterEqual(guessed, 3.0)
+        source = self.root / "sample.wav"
+        source.write_bytes(data.getvalue())
+        stub = self.root / "sample.py"
+        stub.write_bytes((
+            "from pathlib import Path\nimport shutil, sys\n"
+            "shutil.copyfile(Path(__file__).with_suffix('.wav'), sys.argv[sys.argv.index('--out')+1])\n"
+        ).encode())
+        self.config(command=[sys.executable, str(stub)])
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "different timing")
+        clip = json.loads(out)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(clip["seconds"], 1.5)
+        self.assertEqual(Path(clip["file"]).read_bytes(), source.read_bytes())
 
-    @unittest.skipIf(os.name == "nt", "the stub synthesizer is a script run through its shebang")
     def test_speak_reports_the_clip_length_and_holds_the_voice_for_it(self):
         code, out = self.run_main("speak", "--voice", "af_sky", "--", "Build waits on you.")
         spoken = json.loads(out)
@@ -965,41 +1367,343 @@ class VoiceHoldTests(AlertsCase):
         self.assertGreater(spoken["seconds"], 0)
         self.assertTrue(alerts.voice_path(self.state).exists())
 
-    @unittest.skipIf(os.name == "nt", "the stub synthesizer is a script run through its shebang")
-    def test_speak_while_another_session_holds_the_voice_too_long_leaves_no_file(self):
-        alerts.voice_path(self.state).parent.mkdir(parents=True, exist_ok=True)
-        alerts.voice_path(self.state).write_text(json.dumps({"until": NOW + 300}))
-        spoken = alerts.speak(self.config(), "af_sky", "Build waits on you.", self.environ,
-                              state_dir=self.state, clock=lambda: NOW,
-                              sleep=lambda seconds: None, wait_seconds=0)
-        self.assertIsNone(spoken["file"])
-        self.assertEqual(spoken["reason"], "another session is still speaking")
-        self.assertEqual(list(self.temp.glob("fleet-speak-*.wav")), [])
+class ClipDirectoryTests(AlertsCase):
+    def test_each_call_has_its_own_owner_only_directory(self):
+        paths = []
+        for _ in range(2):
+            result = alerts.speak(self.config(), "af_sky", "hello", self.environ,
+                                  clock=lambda: NOW, wait_seconds=0)
+            self.assertIsNotNone(result["file"], result)
+            clip = Path(result["file"])
+            paths.append(clip)
+            self.assertEqual(clip.name, "clip.wav")
+            self.assertEqual(clip.parent.parent.resolve(), self.temp.resolve())
+            self.assertTrue(clip.parent.name.startswith("fleet-speak-"))
+            self.assert_owner_only(clip.parent)
+            self.assert_owner_only(clip)
+            self.assertEqual((clip.parent / "synth.wav").read_bytes(), clip.read_bytes())
+            alerts.voice_path(self.state).unlink()
+        self.assertNotEqual(paths[0].parent, paths[1].parent)
 
+    def test_every_refusal_leaves_the_temporary_directory_empty(self):
+        for speech, voice, line in (({"enabled": False}, "af_sky", "hello"),
+                                    ({"command": None}, "af_sky", "hello"),
+                                    ({"command": [sys.executable, "bad\0arg"]}, "af_sky", "hello"),
+                                    ({}, "not_listed", "hello"), ({}, "af_sky", "  ")):
+            with self.subTest(speech=speech, voice=voice, line=line):
+                self.config(**speech)
+                code, out = self.run_main("speak", "--voice", voice, "--", line)
+                self.assertEqual((code, json.loads(out)["file"]), (1, None))
+                self.assertEqual(list(self.temp.iterdir()), [])
+                self.assertFalse(self.record.exists())
+
+    def test_a_directory_that_cannot_be_removed_is_named_in_the_reply(self):
+        self.mode.write_bytes(b"fail")
+        attempts = []
+        def denied(path):
+            attempts.append(path)
+            raise PermissionError("cleanup denied")
+
+        config = self.config()
+        try:
+            reply = alerts.speak(config, "af_sky", "hello", self.environ,
+                                 remove=denied, sleep=lambda _: None)
+        except TypeError as error:
+            self.fail(str(error))
+        self.assertEqual(len(attempts), 5)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertIsNone(reply["file"])
+        self.assertIn(str(attempts[0]), reply["reason"])
+        self.assertIn("cleanup denied", reply["reason"])
+        self.assertIn("exited 3", reply["reason"])
+
+    def test_a_synthesizer_link_is_refused_even_when_its_target_is_a_regular_file(self):
+        probe = self.temp / "probe"
+        make_link(self, probe, self.mode)
+        probe.unlink()
+        self.mode.write_bytes(b"link")
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        reply = json.loads(out)
+        self.assertEqual((code, reply["file"]), (1, None))
+        self.assertIn("regular file", reply["reason"])
+        self.assertEqual(list(self.temp.iterdir()), [])
+        self.assertEqual(self.mode.read_bytes(), b"link")
+
+    def test_a_writer_left_running_cannot_change_the_clip_handed_back(self):
+        with self.subTest(platform=sys.platform):
+            original = self.root / "writer.py"
+            self.write_background_synthesizer(original, detach=False, hang=False)
+            self.config(command=[sys.executable, str(original)])
+            code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+            self.assertEqual(code, 0, out)
+            clip = Path(json.loads(out)["file"])
+            self.assertEqual(clip.read_bytes(), b"original")
+            (self.root / "release").touch()
+            if os.name != "nt":
+                self.assertTrue(self.await_path(self.root / "late"))
+                self.assertEqual((clip.parent / "synth.wav").read_bytes(), b"late")
+            self.assertEqual(clip.read_bytes(), b"original")
 
 class DiscardTests(AlertsCase):
-    def test_a_file_speak_wrote_is_removed(self):
-        target = self.temp / "fleet-speak-abc123.wav"
-        target.write_bytes(b"x")
-        self.assertEqual(self.run_main("discard", str(target))[0], 0)
-        self.assertFalse(target.exists())
+    def test_a_clip_speak_handed_back_is_removed_with_its_directory(self):
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 0, out)
+        clip = Path(json.loads(out)["file"])
+        self.assertEqual(self.run_main("discard", str(clip))[0], 0)
+        self.assertFalse(clip.parent.exists())
+        self.assertEqual(list(self.temp.iterdir()), [])
 
-    def test_anything_else_is_refused_and_kept(self):
-        outside = self.root / "fleet-speak-abc123.wav"
-        wrong_name = self.temp / "notes.wav"
-        for path in (outside, wrong_name):
-            path.write_bytes(b"x")
-            self.assertEqual(self.run_main("discard", str(path))[0], 2, path)
-            self.assertTrue(path.exists(), path)
+    def test_a_path_outside_a_call_directory_is_refused(self):
+        for parent in (self.root, self.temp, self.temp / "other",
+                       self.temp / "fleet-speak-a" / "fleet-speak-b"):
+            with self.subTest(parent=parent):
+                parent.mkdir(parents=True, exist_ok=True)
+                candidate = parent / "clip.wav"
+                candidate.write_bytes(b"keep")
+                self.assertEqual(self.run_main("discard", str(candidate))[0], 2)
+                self.assertEqual(candidate.read_bytes(), b"keep")
+        self.assertEqual(self.run_main("discard", str(self.temp))[0], 2)
+        self.assertTrue(self.temp.is_dir())
 
-    @unittest.skipIf(os.name == "nt", "creating a symbolic link needs a privilege on Windows")
-    def test_a_link_is_refused_and_its_target_kept(self):
-        kept = self.root / "kept.txt"
-        kept.write_text("kept")
-        link = self.temp / "fleet-speak-abc123.wav"
-        link.symlink_to(kept)
-        self.assertEqual(self.run_main("discard", str(link))[0], 2)
-        self.assertTrue(kept.exists())
+    def test_a_linked_call_directory_is_refused(self):
+        kept = self.root / "kept"
+        kept.mkdir()
+        (kept / "clip.wav").write_bytes(b"keep")
+        link = self.temp / "fleet-speak-linked"
+        if os.name == "nt":
+            shell = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+            result = subprocess.run([str(shell), "/d", "/c", "mklink", "/J", str(link), str(kept)],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            make_link(self, link, kept)
+        self.assertEqual(self.run_main("discard", str(link / "clip.wav"))[0], 2)
+        self.assertEqual((kept / "clip.wav").read_bytes(), b"keep")
+
+
+@unittest.skipIf(os.name == "nt", "POSIX process groups are required")
+class PosixContainmentTests(AlertsCase):
+    def test_synthesis_timeout_removes_the_private_directory_even_with_an_output_directory(self):
+        child = self.root / "undiscardable_output.py"
+        child.write_bytes(
+            b"import os, sys, time\n"
+            b"os.mkdir(sys.argv[sys.argv.index('--out') + 1])\n"
+            b"time.sleep(8)\n")
+        self.config(synthesis_ms=3000, command=[sys.executable, str(child)])
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 1, out)
+        self.assertIn("took longer", json.loads(out)["reason"])
+        self.assertEqual(list(self.temp.iterdir()), [])
+
+    def test_synthesis_timeout_stops_a_descendant_before_it_can_recreate_the_clip(self):
+        child = self.root / "synth_tree.py"
+        self.write_background_synthesizer(child, detach=False, hang=True)
+        self.config(synthesis_ms=3000, command=[sys.executable, str(child)])
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual((code, json.loads(out)["file"]), (1, None), out)
+        reason = json.loads(out)["reason"]
+        self.assertIn("took longer", reason)
+        self.assertNotIn("could not be stopped", reason)
+        self.assertTrue(self.record.exists())
+        (self.root / "release").touch()
+        deadline = time.monotonic() + 0.5
+        while not (self.root / "late").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse((self.root / "late").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups are required")
+    def test_the_callers_process_group_survives_a_synthesis_timeout(self):
+        child = self.root / "synth_group.py"
+        child.write_bytes((
+            "import json, os, time\n"
+            "from pathlib import Path\n"
+            "Path({record!r}).write_bytes(json.dumps([os.getpid(), os.getpgrp()]).encode())\n"
+            "time.sleep(8)\n"
+        ).format(record=str(self.record)).encode())
+        caller = os.getpgrp()
+        self.config(synthesis_ms=3000, command=[sys.executable, str(child)])
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 1, out)
+        self.assertIn("took longer", json.loads(out)["reason"])
+        pid, group = json.loads(self.record.read_bytes())
+        self.assertEqual(pid, group)
+        self.assertNotEqual(group, caller)
+        self.assertEqual(os.getpgrp(), caller)
+
+    @unittest.skipIf(os.name == "nt", "POSIX group signaling is required")
+    def test_synthesis_reports_could_not_be_stopped_after_signal_or_wait_failure(self):
+        child = self.root / "synth_unstopped.py"
+        release = self.root / "release"
+        child.write_bytes((
+            "from pathlib import Path\n"
+            "import time\n"
+            "release = Path({release!r})\n"
+            "deadline = time.monotonic() + 12\n"
+            "while not release.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+        ).format(release=str(release)).encode())
+
+        def denied(pid, sig):
+            raise PermissionError("the group refused this signal")
+
+        config = self.config(synthesis_ms=HANG_MS, command=[sys.executable, str(child)])
+        for signal_group in (denied, lambda pid, sig: None):
+            with self.subTest(signal_group=signal_group):
+                release.unlink(missing_ok=True)
+                start = time.monotonic()
+                try:
+                    result = alerts.speak(config, "af_sky", "hello", self.environ,
+                                          signal_group=signal_group)
+                    self.assertIsNone(result["file"])
+                    self.assertIn("took longer", result["reason"])
+                    self.assertIn("could not be stopped", result["reason"])
+                    self.assertLess(time.monotonic() - start, HANG_MS / 1000 + 6)
+                    self.assertEqual(list(self.temp.iterdir()), [])
+                finally:
+                    release.touch()
+
+    def test_the_stop_works_where_the_platform_has_no_process_group(self):
+        # Windows has no os.killpg. The child takes the attribute away, starts a
+        # sleeper in its own session, and stops it through the leader alone.
+        source = "\n".join((
+            "import os, subprocess, sys",
+            "sys.path.insert(0, sys.argv[1])",
+            "if hasattr(os, 'killpg'):",
+            "    del os.killpg",
+            "from readers import alerts",
+            "figure = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],",
+            "                          start_new_session=True)",
+            "stopped = alerts._stop_synthesizer(figure, None)",
+            "print(stopped, figure.poll() is not None)",
+        ))
+        completed = subprocess.run([sys.executable, "-I", "-c", source, str(paths.PLUGIN)],
+                                   capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.split(), ["True", "True"])
+
+@unittest.skipUnless(os.name == "nt", "Windows Job Objects are required")
+class WindowsContainmentTests(AlertsCase):
+    TREE = """from pathlib import Path
+import os, subprocess, sys, time
+root = Path(__file__).parent
+if len(sys.argv) > 1 and sys.argv[1] == 'descendant':
+    (root / 'descendant').write_bytes(str(os.getpid()).encode())
+    time.sleep(20)
+else:
+    out = Path(sys.argv[sys.argv.index('--out') + 1])
+    out.write_bytes(b'original')
+    mode = (root / 'mode').read_bytes()
+    try:
+        subprocess.Popen([sys.executable, __file__, 'descendant'],
+                         creationflags=0x01000000 if mode == b'breakaway' else 0)
+    except OSError as error:
+        (root / 'breakaway').write_bytes(str(error.winerror).encode())
+        if mode != b'breakaway':
+            raise
+    else:
+        until = time.monotonic() + 5
+        while not (root / 'descendant').exists() and time.monotonic() < until:
+            time.sleep(.02)
+    (root / 'leader').write_bytes(str(os.getpid()).encode())
+    if mode == b'hang':
+        time.sleep(20)
+"""
+
+    def tree_config(self, mode, synthesis_ms=SYNTHESIS_MS):
+        stub = self.root / "tree.py"
+        stub.write_bytes(self.TREE.encode())
+        self.mode.write_bytes(mode)
+        return self.config(synthesis_ms=synthesis_ms, command=[sys.executable, str(stub)])
+
+    def assert_process_ended(self, pid):
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            self.assertEqual(ctypes.get_last_error(), 87, pid)
+            return
+        try:
+            self.assertEqual(kernel.WaitForSingleObject(handle, 3000), 0, pid)
+        finally:
+            kernel.CloseHandle(handle)
+
+    def assert_tree_ended(self):
+        for name in ("leader", "descendant"):
+            path = self.root / name
+            self.assertTrue(path.is_file(), name)
+            self.assert_process_ended(int(path.read_bytes()))
+
+    def test_the_system_directory_holds_cmd_exe(self):
+        directory = Path(alerts._get_system_directory())
+        self.assertTrue(directory.is_absolute())
+        self.assertTrue((directory / "cmd.exe").is_file())
+
+    def test_a_timeout_ends_every_descendant(self):
+        self.tree_config(b"hang", synthesis_ms=3000)
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 1, out)
+        self.assertIn("took longer", json.loads(out)["reason"])
+        self.assertNotIn("could not be stopped", json.loads(out)["reason"])
+        self.assert_tree_ended()
+
+    def test_a_descendant_cannot_break_away(self):
+        self.tree_config(b"breakaway")
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.root / "breakaway").read_bytes(), b"5")
+        self.assertFalse((self.root / "descendant").exists())
+
+    def test_a_bystander_process_survives_a_timeout(self):
+        with self.child_script("bystander.py", "import time; time.sleep(20)") as bystander:
+            self.tree_config(b"hang", synthesis_ms=3000)
+            code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+            self.assertEqual(code, 1, out)
+            self.assertIn("took longer", json.loads(out)["reason"])
+            self.assertIsNone(bystander.poll())
+
+    def test_a_descendant_left_after_success_is_ended(self):
+        self.tree_config(b"ok")
+        code, out = self.run_main("speak", "--voice", "af_sky", "--", "hello")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(Path(json.loads(out)["file"]).read_bytes(), b"original")
+        self.assert_tree_ended()
+
+    def test_killing_the_helper_ends_the_synthesizer_tree(self):
+        self.tree_config(b"hang")
+        helper = subprocess.Popen([sys.executable, alerts.__file__, "--config",
+                                   str(self.root / "config.json"), "speak", "--voice",
+                                   "af_sky", "--", "hello"], env=self.environ)
+        try:
+            self.assertTrue(self.await_path(self.root / "leader", seconds=8))
+            self.assertIsNone(helper.poll())
+        finally:
+            if helper.poll() is None:
+                helper.kill()
+            helper.wait(timeout=5)
+        self.assert_tree_ended()
+
+    def test_a_job_that_cannot_be_joined_refuses_and_leaves_nothing_running(self):
+        pids = []
+        def deny_join(job, pid):
+            pids.append(pid)
+            raise PermissionError("job refused")
+
+        config = self.tree_config(b"ok")
+        reply = alerts.speak(config, "af_sky", "hello", self.environ, join_job=deny_join)
+        self.assertIsNone(reply["file"])
+        self.assertIn("could not be contained", reply["reason"])
+        self.assertEqual(len(pids), 1)
+        self.assert_process_ended(pids[0])
+        self.assertFalse((self.root / "leader").exists())
+        self.assertEqual(list(self.temp.iterdir()), [])
 
 
 class QuestionTests(AlertsCase):
@@ -1052,7 +1756,7 @@ class QuestionTests(AlertsCase):
 
     def link(self, target, link):
         try:
-            sandbox.symlink(target, link)
+            sandbox.symlink(target, link, target_is_directory=target.is_dir())
         except (OSError, NotImplementedError, AttributeError):
             self.skipTest("this platform does not allow creating a symbolic link here")
 

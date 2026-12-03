@@ -1,8 +1,10 @@
 # Case-insensitive Python regular expressions; scan paths AND UTF-8 contents.
 # Shapes only. No real owner identifiers or credential values belong here.
-# Local home usernames, including Windows homes.
-/(?:Users|home)/[A-Za-z0-9._-]+(?:/|\b)
-[A-Z]:[\\/]Users[\\/][A-Za-z0-9._-]+
+# Local home usernames, including Windows homes. A home directory's first
+# segment is never dot-leading: a path under a dot directory below home, such
+# as a state folder, is not a user's name.
+/(?:Users|home)/[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/|\b)
+[A-Z]:[\\/]Users[\\/][A-Za-z0-9_-][A-Za-z0-9._-]*
 # Personal provider homes, custom route homes, and workstation hostnames.
 # A provider home is a personal directory. The engine's own manifest directory
 # shares the prefix and is not one, so the reserved name is named here.
@@ -18,8 +20,10 @@
 # An environment file's shape. The engine's call that reads one variable, the
 # dollar sign, the env noun, and its get method with an opening parenthesis,
 # shares the shape and is not a file, so that one call is named here; the same
-# noun naming anything else is not.
-(?:(?<!\$)|(?!\.env\.get\())\.(?:env(?:\.[A-Za-z0-9_-]+)+|netrc|npmrc|pypirc)\b
+# noun naming anything else is not. Node's own process environment accessor
+# shares the shape and is code, never a file, so a process-prefixed noun is
+# not one either.
+(?<!process)(?:(?<!\$)|(?!\.env\.get\())\.(?:env(?:\.[A-Za-z0-9_-]+)+|netrc|npmrc|pypirc)\b
 [/\\](?:auth|credentials)\.json\b
 # Key formats and credential-bearing URLs. These are patterns, not credentials.
 sk-(?:proj-|ant-|live_)[A-Za-z0-9_-]{12,}

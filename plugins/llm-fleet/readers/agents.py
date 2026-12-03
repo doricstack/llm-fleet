@@ -34,6 +34,7 @@ that leaves one out is a smaller number than the session spent.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import cache
 import json
 import math
 import os
@@ -43,6 +44,9 @@ import stat
 import time
 from typing import Any, Mapping
 
+from config.loader import base_generation, card_parser, load_schema, required_prompt_threshold
+from . import rates as provider_rates
+from .rate_cards import RateError, prompt_threshold_rule
 from .runtime import cut, read_bounded_json, valid_job_id
 
 STATE_READY = "ready"
@@ -159,10 +163,34 @@ def names_this_model(name: str, key: str) -> bool:
     start = name.find(key)
     while start >= 0:
         rest = name[start + len(key):]
-        if not rest or MODEL_DATE.match(rest):
+        starts_component = start == 0 or not name[start - 1].isalnum()
+        if starts_component and (not rest or MODEL_DATE.match(rest)):
             return True
         start = name.find(key, start + 1)
     return False
+
+
+def price_families(prices: Mapping[str, Any]) -> list[str]:
+    """Include configured cards even before their first successful refresh."""
+    keys: set[str] = set()
+    for field in ("inputPricePerMTok", "pricePeriods", "rateCardSpecs"):
+        table = prices.get(field)
+        if isinstance(table, Mapping):
+            keys.update(table)
+    # A card's tier row can identify its base even before refresh. The row
+    # itself is a pricing key and cannot identify a separate transcript model.
+    thresholds = prices.get("longPromptThresholdTokens", {})
+    specs = prices.get("rateCardSpecs") or {}
+    for key in keys.copy():
+        base = base_generation(key)
+        if base == key:
+            continue
+        parser = card_parser(specs.get(key, ""))
+        if (key == f"{base}-over-{thresholds.get(base)}"
+                or parser in prompt_threshold_rule()["thresholdsByParser"]):
+            keys.discard(key)
+            keys.add(base)
+    return list(keys)
 
 
 def family_of(model: str | None, families: list[str]) -> str:
@@ -200,8 +228,9 @@ def _seconds(stamp: Any) -> float | None:
     if not isinstance(stamp, str):
         return None
     try:
-        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (OSError, ValueError, OverflowError):
         return None
 
 
@@ -231,32 +260,134 @@ def _usage(message: Mapping[str, Any]) -> dict[str, int] | None:
             "output": _count(counts["output_tokens"])}
 
 
-def estimate(usage: Mapping[str, int], family: str,
-             prices: Mapping[str, Any]) -> float | None:
-    """One response's cost at the configured rates, or None where a rate is missing."""
-    rates = []
-    for key in ("inputPricePerMTok", "outputPricePerMTok", "cacheReadPricePerMTok"):
-        table = prices[key]
-        rate = table.get(family, table.get("other"))
+def price_key(family: str, prompt_tokens: int, prices: Mapping[str, Any]) -> str:
+    """The rate row for one request, counting all input and excluding output."""
+    threshold = prices.get("longPromptThresholdTokens", {}).get(family)
+    required = required_prompt_threshold(prompt_threshold_rule(), _card_specs(prices), family)
+    if required is not None and threshold != required:
+        raise RateError(f"{prompt_threshold_rule()['field']}.{family} must be {required}")
+    if threshold is not None and prompt_tokens > threshold:
+        return f"{family}-over-{threshold}"
+    return family
+
+
+@cache
+def _starter_cards() -> Mapping[str, str]:
+    return next(field["default"] for field in load_schema()["fields"]
+                if field["path"] == "sources.rates.cards")
+
+
+def _card_specs(prices: Mapping[str, Any]) -> Mapping[str, str]:
+    specs = prices.get("rateCardSpecs")
+    return _starter_cards() if specs is None else specs
+
+
+def write_provider(prices: Mapping[str, Any], family: str, model: str | None = None) -> str:
+    cards = _card_specs(prices)
+    parser = card_parser(cards.get(family, ""))
+    if parser:
+        return parser
+    base = base_generation(family)
+    threshold = prices.get("longPromptThresholdTokens", {}).get(base)
+    tier = f"{base}-over-{threshold}"
+    if threshold is not None and family in (base, tier):
+        sibling = tier if family == base else base
+        sibling_parser = card_parser(cards.get(sibling, ""))
+        if sibling_parser in ("openai", "anthropic"):
+            return sibling_parser
+    return "anthropic" if is_claude(model) else ""
+
+
+def write_lifetime(provider: str, transcript_lifetime: str) -> str:
+    if provider == "openai":
+        return {"5m": "30m", "1h": "12h"}[transcript_lifetime]
+    return transcript_lifetime
+
+
+def long_write_tokens(split: Any, written: int, provider: str) -> int:
+    """Read the provider's long-lived writes from the host's lifetime counts."""
+    if split is None:
+        if written and provider != "anthropic":
+            raise RateError("cache write lifetime is missing")
+        return 0
+    if not isinstance(split, Mapping):
+        raise RateError("cache write lifetime split is malformed")
+    buckets = {"ephemeral_5m_input_tokens": "short", "ephemeral_1h_input_tokens": "long"}
+    if provider == "openai":
+        buckets.update(ephemeral_30m_input_tokens="short", ephemeral_12h_input_tokens="long")
+    counts = {}
+    for key, count in split.items():
+        if not _is_count(count):
+            raise RateError(f"invalid cache write count for {key}")
+        bucket = buckets.get(key)
+        if bucket is None:
+            if count:
+                raise RateError(f"unpublished cache write lifetime {key}")
+            continue
+        if bucket in counts:
+            raise RateError(f"duplicate cache write lifetime {key}")
+        counts[bucket] = count
+    total = sum(counts.values())
+    if total > written or (total != written and (provider != "anthropic" or "short" in counts)):
+        raise RateError("cache write lifetime counts disagree with the total writes")
+    return counts.get("long", 0)
+
+
+def cache_write_rate(prices: Mapping[str, Any], family: str, lifetime: str,
+                     input_rate: float, provider: str) -> float | None:
+    """Price the host's short or long write bucket at the provider's lifetime."""
+    lifetime = write_lifetime(provider, lifetime)
+    table = prices.get(f"cacheWrite{lifetime}PricePerMTok", {})
+    if family in table:
+        value = table[family]
+    elif provider == "anthropic":
+        multiplier = prices.get(f"cacheWrite{lifetime}Multiplier")
+        if isinstance(multiplier, bool) or not isinstance(multiplier, (int, float)):
+            return None
+        value = input_rate * multiplier
+    else:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def request_price_key(usage: Mapping[str, int], family: str, prices: Mapping[str, Any]) -> str:
+    prompt_tokens = usage["input"] + usage["cacheWrite5m"] + usage["cacheWrite1h"] + usage["cacheRead"]
+    return price_key(family, prompt_tokens, prices)
+
+
+def estimate_at_key(usage: Mapping[str, int], family: str, prices: Mapping[str, Any],
+                    stamp: float | None, provider: str) -> float | None:
+    period = provider_rates.request_rate(prices, family, stamp)
+    total = 0.0
+    for field in ("input", "output", "cacheRead"):
+        rate = (period[field] if period is not None else
+                prices[provider_rates.MAPS[field]].get(family))
         if isinstance(rate, bool) or not isinstance(rate, (int, float)):
             return None
-        rates.append(float(rate))
-    rate_in, rate_out, rate_read = rates
-    total = (usage["input"] * rate_in
-             + usage["cacheWrite5m"] * rate_in * float(prices["cacheWrite5mMultiplier"])
-             + usage["cacheWrite1h"] * rate_in * float(prices["cacheWrite1hMultiplier"])
-             + usage["cacheRead"] * rate_read
-             + usage["output"] * rate_out)
+        if field == "input":
+            input_rate = rate
+        total += usage[field] * rate
+    for lifetime in ("5m", "1h"):
+        written = usage["cacheWrite" + lifetime]
+        if written:
+            rate = cache_write_rate(prices, family, lifetime, input_rate, provider)
+            if rate is None:
+                label = write_lifetime(provider, lifetime)
+                raise RateError(f"no published {label} cache write price for {family}")
+            total += written * rate
     return total / 1_000_000
 
 
 def is_claude(model: str | None) -> bool:
     """True for a model the host prices from its own table."""
-    return "claude" in str(model or "").lower()
+    return re.search(r"(?:^|[./:])claude-[^/]+$", model or "", re.IGNORECASE) is not None
 
 
 def cost_figures(turns: int, priced: bool, cost: float, host_cost: float | None,
-                 covers: bool, host_guessed: bool = False) -> dict[str, Any]:
+                 covers: bool, host_guessed: bool = False,
+                 worker_rates_only: bool = False) -> dict[str, Any]:
     """The cost a session's figures draw, and the word for where it came from.
 
     The host records what a session cost when it ends, and that figure counts
@@ -266,12 +397,14 @@ def cost_figures(turns: int, priced: bool, cost: float, host_cost: float | None,
     each figure counts part of the spend. A turn no configured rate prices
     leaves the total unpriced rather than drawn without it.
 
-    `host_guessed` says the host could not price the session's model and the
-    model is not Claude: the host's figure is then its own table applied to
-    another vendor's model, which on a DeepSeek session read about eighty-eight
-    times the bill, so a full estimate at the model's own rates stands instead.
+    A complete estimate takes precedence when the host flags an unknown cost
+    for a non-Claude model. A DeepSeek worker uses its own rates exclusively.
     """
     estimated = round(cost, 4) if turns and priced else None
+    if worker_rates_only:
+        # A DeepSeek worker's host records its own prices even when it says
+        # it recognized the model. That number cannot bound the worker's bill.
+        return {} if estimated is None else {"costUsd": estimated, "costSource": "estimate"}
     if covers:
         return {"costUsd": round(float(host_cost), 4), "costSource": "host"}
     if host_guessed and estimated is not None:
@@ -304,13 +437,14 @@ class Folded:
     """
 
     __slots__ = ("figures", "spend", "stamps", "estimate", "priced", "hostCost", "covers",
-                 "hostUnknown", "models")
+                 "hostUnknown", "models", "workerRatesOnly")
 
     def __init__(self, figures: dict[str, Any], spend: list[tuple[float | None, float | None]],
                  stamps: list[float], estimate: float = 0.0, priced: bool = True,
                  hostCost: float | None = None, covers: bool = False,
                  hostUnknown: bool = False,
-                 models: dict[str, dict[str, Any]] | None = None) -> None:
+                 models: dict[str, dict[str, Any]] | None = None,
+                 workerRatesOnly: bool = False) -> None:
         self.figures = figures
         self.spend = spend
         self.stamps = stamps
@@ -319,18 +453,22 @@ class Folded:
         self.hostCost = hostCost
         self.covers = covers
         self.hostUnknown = hostUnknown
+        self.workerRatesOnly = workerRatesOnly
         self.models = {} if models is None else models
 
 
 def add_model_turn(models: dict[str, dict[str, Any]], model: str | None,
-                   spent: float | None) -> None:
+                   spent: float | None, rate_key: str, reason: str | None = None) -> None:
     """Count one priced turn against the model that ran it.
 
     A session can change model between turns, and a subagent can run another
     model than its session, so each turn is kept under its own model's name. A
     turn no rate prices leaves that model's cost unknown rather than short.
     """
-    entry = models.setdefault(model or "", {"turns": 0, "costUsd": 0.0})
+    entry = models.setdefault(model or "", {"turns": 0, "costUsd": 0.0, "rateKeys": set()})
+    entry["rateKeys"].add(rate_key)
+    if reason:
+        entry.setdefault("reasons", set()).add(reason)
     entry["turns"] += 1
     if spent is None or entry["costUsd"] is None:
         entry["costUsd"] = None
@@ -341,7 +479,10 @@ def add_model_turn(models: dict[str, dict[str, Any]], model: str | None,
 def merge_models(into: dict[str, dict[str, Any]], more: Mapping[str, Mapping[str, Any]]) -> None:
     """Add one transcript's per-model counts to another's."""
     for name, entry in more.items():
-        target = into.setdefault(name, {"turns": 0, "costUsd": 0.0})
+        target = into.setdefault(name, {"turns": 0, "costUsd": 0.0, "rateKeys": set()})
+        target["rateKeys"].update(entry["rateKeys"])
+        if entry.get("reasons"):
+            target.setdefault("reasons", set()).update(entry["reasons"])
         target["turns"] += entry["turns"]
         if target["costUsd"] is None or entry["costUsd"] is None:
             target["costUsd"] = None
@@ -360,8 +501,7 @@ def host_guessed(host_unknown: bool, models: Mapping[str, Any]) -> bool:
 
 
 def model_split(models: Mapping[str, Mapping[str, Any]],
-                accounts: Mapping[str, Any] | None,
-                families: list[str]) -> list[dict[str, Any]]:
+                accounts: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     """Each model the session ran, with its turns, its cost, and where its rate came from.
 
     Dearest first, an unpriced model last. A turn whose record names no model
@@ -373,9 +513,9 @@ def model_split(models: Mapping[str, Mapping[str, Any]],
                                "costUsd": None if entry["costUsd"] is None
                                else round(entry["costUsd"], 4)}
         if isinstance(accounts, Mapping) and name:
-            family = family_of(name, families)
-            if family in accounts:
-                row["rates"] = dict(accounts[family])
+            sources = [accounts.get(key) for key in entry["rateKeys"]]
+            if sources and sources[0] is not None and all(item == sources[0] for item in sources):
+                row["rates"] = dict(sources[0])
         split.append(row)
     split.sort(key=lambda row: (row["costUsd"] is None, -(row["costUsd"] or 0.0)))
     return split
@@ -412,7 +552,7 @@ def fold(data: bytes, prices: Mapping[str, Any], limit: int, whole: bool = True,
     """
     spend: list[tuple[float | None, float | None]] = []
     stamps: list[float] = []
-    families = list(prices["inputPricePerMTok"].keys())
+    families = price_families(prices)
     # A window belongs to the family a model belongs to, not to one generation
     # of it, so the window map's own keys answer for it.
     windows = list(prices["contextWindowTokens"].keys())
@@ -433,6 +573,7 @@ def fold(data: bytes, prices: Mapping[str, Any], limit: int, whole: bool = True,
     host_start = None
     host_partial = False
     host_unknown = False
+    worker_rates_only = False
     host_cost = None
     host_cost_at = -1
     last_usage_at = -1
@@ -458,7 +599,13 @@ def fold(data: bytes, prices: Mapping[str, Any], limit: int, whole: bool = True,
         if kind == "cost-state":
             spent = record.get("totalCostUSD")
             if isinstance(spent, (int, float)) and not isinstance(spent, bool) and spent >= 0:
-                host_cost, host_cost_at = float(spent), index
+                try:
+                    host_cost = float(spent)
+                except OverflowError:
+                    # A figure past the range a float holds is money this layer
+                    # cannot draw; the record is ignored, never a crash.
+                    continue
+                host_cost_at = index
                 started = record.get("startTime")
                 host_start = started / 1000 if isinstance(started, (int, float)) \
                     and not isinstance(started, bool) else None
@@ -486,8 +633,9 @@ def fold(data: bytes, prices: Mapping[str, Any], limit: int, whole: bool = True,
             stamps.append(stamp)
         if isinstance(record.get("effort"), str):
             effort = cut(record["effort"], 16)
-        if isinstance(message.get("model"), str):
-            model = cut(message["model"], WORDS)
+        model = cut(message.get("model"), WORDS)
+        if model and re.search(r"(?:^|[/.:_-])deepseek(?:$|[/.:_-])", model, re.IGNORECASE):
+            worker_rates_only = True
         identifier = message.get("id")
         named = isinstance(identifier, str)
         if named and identifier in seen:
@@ -518,8 +666,24 @@ def fold(data: bytes, prices: Mapping[str, Any], limit: int, whole: bool = True,
             if record.get("isSidechain") is not True:
                 context = usage
                 context_model = model
-            spent = estimate(usage, family_of(model, families), prices)
-            add_model_turn(models, model, spent)
+            rate_key = family_of(model, families)
+            reason = None
+            try:
+                rate_key = request_price_key(usage, rate_key, prices)
+                if not model:
+                    # A turn that names no model cannot be priced, and it must
+                    # not fall back to another turn's model.
+                    spent = None
+                else:
+                    written = usage["cacheWrite5m"] + usage["cacheWrite1h"]
+                    provider = write_provider(prices, rate_key, model)
+                    long_lived = long_write_tokens(message["usage"].get("cache_creation"), written, provider)
+                    usage["cacheWrite5m"], usage["cacheWrite1h"] = written - long_lived, long_lived
+                    spent = estimate_at_key(usage, rate_key, prices, stamp, provider)
+            except RateError as exc:
+                reason = str(exc)
+                spent = None
+            add_model_turn(models, model, spent, rate_key, reason)
         spend.append((stamp, spent))
         if spent is None:
             priced = False
@@ -548,8 +712,9 @@ def fold(data: bytes, prices: Mapping[str, Any], limit: int, whole: bool = True,
               and not host_partial and host_start is not None
               and (first_usage is None or host_start <= first_usage + 1))
     guessed = host_guessed(host_unknown, models)
-    figures.update(cost_figures(turns, priced, cost, host_cost, covers, guessed))
-    return Folded(figures, spend, stamps, cost, priced, host_cost, covers, host_unknown, models)
+    figures.update(cost_figures(turns, priced, cost, host_cost, covers, guessed, worker_rates_only))
+    return Folded(figures, spend, stamps, cost, priced, host_cost, covers, host_unknown,
+                  models, worker_rates_only)
 
 
 def subagent_files(transcript: Path) -> list[Path]:
@@ -567,15 +732,27 @@ def subagent_files(transcript: Path) -> list[Path]:
     is a name the caller draws rather than a file quietly passed over.
     """
     folder = transcript.parent / transcript.stem / "subagents"
+    # The session folder is a segment of the path, so a link or a file there
+    # would be followed into somewhere else: refuse either rather than read it.
+    try:
+        info = os.lstat(folder.parent)
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError("the session path is not a folder")
     try:
         info = os.lstat(folder)
     except FileNotFoundError:
         return []
     if not stat.S_ISDIR(info.st_mode):
         raise OSError("the subagents path is not a folder")
-    with os.scandir(folder) as entries:
-        return sorted(Path(entry.path) for entry in entries
-                      if entry.name.endswith(".jsonl"))
+    try:
+        with os.scandir(folder) as entries:
+            return sorted(Path(entry.path) for entry in entries
+                          if entry.name.endswith(".jsonl"))
+    except FileNotFoundError:
+        # The folder was listed and then removed; it holds no transcript now.
+        return []
 
 
 def subagent_count(count: int) -> str:
@@ -602,7 +779,7 @@ def read_subagents(transcript: Path, bound: int, prices: Mapping[str, Any], limi
     totals = {"input": 0, "cacheWrite": 0, "cacheRead": 0, "output": 0}
     result: dict[str, Any] = {"turns": 0, "tokens": totals, "damaged": 0, "cost": 0.0,
                               "priced": True, "spend": [], "unreadable": 0, "cut": 0,
-                              "over": 0, "models": {}}
+                              "over": 0, "models": {}, "workerRatesOnly": False}
     try:
         listed = subagent_files(transcript)
     except OSError:
@@ -625,6 +802,7 @@ def read_subagents(transcript: Path, bound: int, prices: Mapping[str, Any], limi
         result["damaged"] += folded.figures["damagedRecords"]
         result["cost"] += folded.estimate
         result["priced"] = result["priced"] and folded.priced
+        result["workerRatesOnly"] = result["workerRatesOnly"] or folded.workerRatesOnly
         for key, value in folded.figures["tokens"].items():
             totals[key] += value
         result["spend"].extend(folded.spend)
@@ -786,8 +964,9 @@ def read_agent(home: Path, session_id: Any, job_id: Any,
     """
     clock = float(now) if now is not None else time.time()
     limits = config["limits"]
-    limit = int(limits["questionCharacters"])
-    steps = read_steps(home, job_id, int(limits["jobStateBytes"]), limit)
+    limit = int(limits["nameCharacters"])
+    steps = read_steps(home, job_id, int(limits["jobStateBytes"]),
+                       int(limits["questionCharacters"]))
     document: dict[str, Any] = {"steps": steps, "spend_series": None, "timeline": None}
     path = transcript_of(home, session_id)
     if path is None:
@@ -799,7 +978,7 @@ def read_agent(home: Path, session_id: Any, job_id: Any,
     except OSError as error:
         document.update({"state": STATE_FAILED, "reason": type(error).__name__})
         return document
-    prices = config["sources"]["agents"]
+    prices = dict(config["sources"]["agents"], rateCardSpecs=config["sources"]["rates"]["cards"])
     # One set of identifiers for every transcript this session wrote, so a
     # response the host wrote into two of them is priced once.
     seen: set[str] = set()
@@ -842,25 +1021,29 @@ def read_agent(home: Path, session_id: Any, job_id: Any,
     figures.pop("costSource", None)
     models = dict(folded.models)
     merge_models(models, extra["models"])
-    figures.update(cost_figures(figures["turns"], priced,
-                                folded.estimate + extra["cost"], folded.hostCost,
-                                folded.covers, host_guessed(folded.hostUnknown, models)))
+    guessed = host_guessed(folded.hostUnknown, models)
+    refusal = any(entry.get("reasons") for entry in models.values())
+    worker_rates_only = folded.workerRatesOnly or extra["workerRatesOnly"]
+    if not refusal or (folded.covers and not guessed):
+        figures.update(cost_figures(figures["turns"], priced,
+                                    folded.estimate + extra["cost"], folded.hostCost,
+                                    folded.covers, guessed, worker_rates_only))
     # Where each model's rates came from, when live rates were laid over the
     # table for this read: its card read now, a card kept from before, or the
     # shipped table, with the reason a card was not used.
     accounts = prices.get("rateCards")
-    families = list(prices["inputPricePerMTok"].keys())
-    figures["models"] = model_split(models, accounts, families)
-    if isinstance(accounts, Mapping) and figures.get("model"):
-        family = family_of(figures["model"], families)
-        if family in accounts:
-            figures["rates"] = dict(accounts[family])
+    figures["models"] = model_split(models, accounts)
+    for row in figures["models"]:
+        if row["model"] == figures.get("model") and "rates" in row:
+            figures["rates"] = row["rates"]
+            break
     document.update(figures)
     history = config["history"]
     document["spend_series"] = spend_series(folded, history, clock, truncated, gaps > 0)
     document["timeline"] = timeline(folded.stamps, history, clock)
     document["lowerBound"] = truncated or gaps > 0
-    reasons: list[str] = []
+    reasons = [f"{model or 'unnamed model'}: {reason}"
+               for model, entry in models.items() for reason in sorted(entry.get("reasons", ()))]
     if truncated:
         # The first turn of a tail is not the session's first turn.
         document["firstActivity"] = None

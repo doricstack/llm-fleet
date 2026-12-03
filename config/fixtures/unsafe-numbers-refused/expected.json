@@ -2,6 +2,8 @@
   "errors": [
     {"code": "E_CONFIG_VALUE", "path": "pane.minimumColumns"},
     {"code": "E_CONFIG_VALUE", "path": "sources.agents.inputPricePerMTok.mythos-1"},
+    {"code": "E_CONFIG_VALUE", "path": "sources.agents.pricePeriods.example"},
+    {"code": "E_CONFIG_VALUE", "path": "sources.agents.pricePeriods.overlap"},
     {"code": "E_CONFIG_VALUE", "path": "sources.rates.maxAgeSeconds"}
   ]
 }

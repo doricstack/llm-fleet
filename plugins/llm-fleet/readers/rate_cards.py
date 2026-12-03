@@ -5,6 +5,8 @@ the rates it lists for one model, in US dollars per million tokens:
 
     {"input": <uncached input>, "cacheRead": <cache hit>, "output": <output>}
 
+The Anthropic card lists write5m and write1h. OpenAI lists write30m and write12h.
+
 A page can list more than one rate for a model (DeepSeek prices peak and
 off-peak hours apart), so a parser returns a list. Nothing is ever inferred: a
 model the page does not list, a column that moved, a cell holding two prices or
@@ -16,11 +18,15 @@ Vendor JavaScript is never evaluated: the Kimi page is read as literal text.
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
+from functools import lru_cache
 from html.parser import HTMLParser
 import json
 import math
 import re
 from typing import Any, Callable
+
+from config.loader import load_schema
 
 
 # The bounds a page's tables are read within, so a hostile or broken page
@@ -61,7 +67,7 @@ def dollars(text: str) -> list[float]:
 
 
 def label(text: str) -> str:
-    return re.sub(r"[^a-z]", "", text.lower())
+    return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
 class Document(HTMLParser):
@@ -168,12 +174,16 @@ def columns(header: list[str], titles: dict[str, str]) -> dict[str, int]:
     return found
 
 
-def anthropic(source: str, model: str) -> list[dict[str, float]]:
-    """The Markdown pricing page; a row's name, "Claude Opus 5.5", is generation "opus-5-5".
+ANTHROPIC_TIERS = {
+    "haiku-5-5": "Claude Haiku 5.5 (for prompts up to 100,000 tokens)",
+    "haiku-5-5-over-100000": "Claude Haiku 5.5 (for prompts over 100,000 tokens)",
+}
 
-    A model priced in tiers by prompt length (Haiku 5.5) lists its base tier
-    first, and the first row of a generation is the one read.
-    """
+
+def anthropic(source: str, model: str) -> list[dict[str, float]]:
+    """Read one named generation or prompt tier from the standard pricing table."""
+    tier = ANTHROPIC_TIERS.get(model)
+    result = None
     header: list[str] | None = None
     for line in source.splitlines():
         if not line.lstrip().startswith("|"):
@@ -185,18 +195,105 @@ def anthropic(source: str, model: str) -> list[dict[str, float]]:
             continue
         if set("".join(cells)) <= set(":- "):
             continue
-        if "model" not in label(header[0]) or not any("Claude" in cell for cell in cells[:1]):
+        if not cells[0].startswith("Claude ") or header[0] != "Model":
             continue
-        name = re.sub(r"\(.*", "", cells[0]).strip()
+        if "Base input tokens" not in header and "Cache hits and refreshes" not in header:
+            continue
+        # Retired and limited-availability models carry a Markdown link after their name.
+        name = cells[0].partition(" ([")[0]
         generation = re.sub(r"[\s.]+", "-", name.lower().removeprefix("claude ").strip())
-        if generation != model:
+        matches = cells[0] == tier if tier else generation == model
+        if not matches:
             continue
+        if result is not None:
+            raise RateError(f"{model} appears twice on the card")
         where = columns(header, {"input": "Base input tokens",
-                                 "cacheRead": "Cache hits and refreshes",
-                                 "output": "Output tokens"})
-        return [{field: one_price(re.sub(r"<sup>.*?</sup>", "", cells[index]))
-                 for field, index in where.items()}]
-    raise RateError("{0} is not on the card".format(model))
+                                 "write5m": "5m cache writes", "write1h": "1h cache writes",
+                                 "cacheRead": "Cache hits and refreshes", "output": "Output tokens"})
+        if len(cells) != len(header):
+            raise RateError(f"{model} price row changed shape")
+        try:
+            result = {field: one_price(re.sub(r"<sup>.*?</sup>", "", cells[index]))
+                      for field, index in where.items()}
+        except RateError as exc:
+            raise RateError(f"{model}: {exc}") from exc
+    if result is None:
+        description = f"{model}: {tier}" if tier else model
+        raise RateError(f"{description} is not on the card")
+    return [result]
+
+
+OPENAI_FIELDS = {"input": "input", "output": "output", "cacheRead": "cached input",
+                 "write30m": "30m write", "write12h": "12h write"}
+
+
+# Read on first use: loading this module only defines things.
+@lru_cache(maxsize=None)
+def prompt_threshold_rule() -> dict[str, Any]:
+    return next(rule for rule in load_schema()["rules"] if rule["rule"] == "cardPromptThreshold")
+
+
+def openai_threshold() -> int:
+    return prompt_threshold_rule()["thresholdsByParser"]["openai"]
+
+
+def openai_long_suffix() -> str:
+    return f"-over-{openai_threshold()}"
+
+
+def openai_model(generation: str, model_override: str | None = None) -> str:
+    """The page names a base model. A context tier belongs to the generation key."""
+    if re.search(r"-over-[0-9]+$", generation) and not generation.endswith(openai_long_suffix()):
+        raise RateError(f"{generation}: the OpenAI long context tier starts above {openai_threshold()} tokens")
+    if model_override is None:
+        return generation.removesuffix(openai_long_suffix())
+    if re.search(r"-over-[0-9]+$", model_override):
+        raise RateError(f"{generation}: model={model_override} must name the base model")
+    return model_override
+
+
+def openai(source: str, generation: str, model_override: str | None = None) -> list[dict[str, float]]:
+    """Read the first table under Standard pricing data, with both context tiers."""
+    model = openai_model(generation, model_override)
+    lines = source.splitlines()
+    starts = [index for index, line in enumerate(lines) if line.strip() == "### Standard pricing data"]
+    if len(starts) != 1:
+        raise RateError(f"{model}: expected one Standard pricing data table")
+    table = iter(lines[starts[0] + 1:])
+    first = next((line.strip() for line in table if line.strip()), "")
+    header = [cell.strip() for cell in first.strip("|").split("|")]
+    expected = ["Model"]
+    for tier in ("Short", "Long"):
+        expected.extend(f"{tier} context {title}" for title in OPENAI_FIELDS.values())
+    for index, title in enumerate(expected):
+        if index >= len(header) or header[index] != title:
+            raise RateError(f"{model}: the {title} column moved")
+    if len(header) != len(expected):
+        raise RateError(f"{model}: the Standard pricing columns changed shape")
+
+    tier = "Long" if generation.endswith(openai_long_suffix()) else "Short"
+    prices = None
+    for line in table:
+        if not line.lstrip().startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if cells[0].removesuffix(" (<272K context length)") != model:
+            continue
+        if prices is not None:
+            raise RateError(f"{model} appears twice on the card")
+        if len(cells) != len(expected):
+            raise RateError(f"{model} price row changed shape")
+        prices = {}
+        for field, title in OPENAI_FIELDS.items():
+            column = f"{tier} context {title}"
+            value = cells[header.index(column)]
+            amount = re.fullmatch(r"\$\s*([0-9]+(?:\.[0-9]+)?)", value)
+            if amount is None:
+                raise RateError(f"{model}: {column} has no unambiguous dollar price")
+            prices[field] = number(amount[1])
+    if prices is None:
+        raise RateError(f"{model} is not on the card")
+    return [prices]
 
 
 def deepseek(source: str, model: str) -> list[dict[str, float]]:
@@ -304,18 +401,31 @@ def openrouter(source: str, model: str, host: str) -> list[dict[str, float]]:
     return [{field: round(value, 6) for field, value in rate.items()} for rate in rates]
 
 
+def gemini(source: str, model: str, applied_on: date | None = None) -> list[dict[str, float]]:
+    from readers import gemini_rates
+
+    periods = gemini_rates.schedule(source, model)
+    day = applied_on if applied_on is not None else datetime.now(timezone.utc).date()
+    return [gemini_rates.select(periods, day, model)]
+
+
 PARSERS: dict[str, Callable[..., list[dict[str, float]]]] = {
     "anthropic": anthropic, "deepseek": deepseek, "kimi": kimi, "mimo": mimo,
-    "openrouter": openrouter,
+    "openai": openai, "openrouter": openrouter, "gemini": gemini,
 }
 
 
-def parse(parser: str, source: str, model: str, host: str = "") -> list[dict[str, float]]:
+def parse(parser: str, source: str, model: str, host: str = "", *,
+          generation: str | None = None, applied_on: date | None = None) -> list[dict[str, float]]:
     """The rates a page lists for a model, through the named parser."""
     read = PARSERS.get(parser)
     if read is None:
         raise RateError("no parser is named {0}".format(parser))
+    if parser == "gemini":
+        return gemini(source, model, applied_on)
     text = clean(source)
+    if parser == "openai" and generation is not None:
+        return openai(text, generation, model)
     if parser == "openrouter":
         return openrouter(text, model, host)
     return read(text, model)

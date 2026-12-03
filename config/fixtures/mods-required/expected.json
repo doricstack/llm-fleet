@@ -1,7 +1,7 @@
 {
   "errors": [
     {
-      "code": "E_CONFIG_REQUIRED",
+      "code": "E_CONFIG_VALUE",
       "path": "mods.secretShield.minimumLengths"
     }
   ]

@@ -14,6 +14,7 @@
 
 import type { Primitives } from "./host.js";
 import { renderPane, type Group, type Pane } from "./layout.js";
+import { DEFAULT_NAME_CHARACTERS, mask } from "./mask.js";
 import { mount } from "./mount.js";
 import { recolor, THEME } from "./palette.js";
 import { CLOSE, DEFAULT_KEYS, paneFrom, type PaneOptions } from "./pane.js";
@@ -54,15 +55,17 @@ export type SurfaceInput = {
 /** A pane holding one group and one sentence, which is all a reader needs here. */
 function notice(state: Group["state"], text: string, input: SurfaceInput,
                 primitives: Primitives, messageLines?: string[]) {
+  const visible = (value: string): string => mask(value, DEFAULT_NAME_CHARACTERS).text;
+  const message = visible(text);
   const group: Group = {
     name: "the fleet",
     title: "llm-fleet",
     summary: [],
     rows: [],
     state,
-    emptyText: text,
-    failure: text,
-    ...(messageLines === undefined ? {} : { messageLines }),
+    emptyText: message,
+    failure: message,
+    ...(messageLines === undefined ? {} : { messageLines: messageLines.map(visible) }),
   };
   // The close control is drawn while the machine is read too: a pane that can
   // only be closed once a reading lands is a pane the person waits on.

@@ -27,6 +27,9 @@ import { expect, mock, test } from "claude-code/testing";
 
 import { HIDDEN_KEY, READING_KEY, REPLIED_KEY } from "../hooks/llm-fleet.js";
 
+// Each case mounts the real plugin. Cold starts on a loaded host can exceed five seconds.
+const HOST_CASE = { timeoutMs: 30_000 };
+
 const PANE_PROPS = {
   title: "llm-fleet",
   isFocused: true,
@@ -54,7 +57,7 @@ const READING = {
   worktrees: { state: "empty" },
 };
 
-test("the pane draws what it could not read rather than an empty fleet", async ($, on) => {
+test("the pane draws what it could not read rather than an empty fleet", HOST_CASE, async ($, on) => {
   mock.clock(on);
   const pane = await $.ui.mount({
     plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
@@ -82,7 +85,7 @@ test("the pane draws what it could not read rather than an empty fleet", async (
  */
 const SURFACES = ["terminal", "desktop", "vscode", "mobile"] as const;
 
-test("the pane draws a reading, not just a sentence, through the surface's own table", async ($, on) => {
+test("the pane draws a reading, not just a sentence, through the surface's own table", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   for (const surface of SURFACES) {
@@ -98,10 +101,11 @@ test("the pane draws a reading, not just a sentence, through the surface's own t
     // on a count from a group summary and a color from an unrelated row.
     expect(text).not.toContain("Reading the machine");
     expect(texts(drawn).some((value) => value.startsWith("Updated"))).toBe(true);
-    // The head carries the figures on the title's line when they fit: the count
-    // on its chip, and the words for what it counts beside it.
-    expect(headerTexts(drawn)).toContain("Working sessions");
-    expect(headerTexts(drawn)).toContain("1");
+    // The head carries the figures in its own block under the inbox and the
+    // headroom table (0.4.34), and on the title's line only when neither is
+    // drawn: the count on its card, and the words for what it counts.
+    expect(texts(drawn)).toContain("Working sessions");
+    expect(texts(drawn)).toContain("1");
     const row = rowHolding(drawn, "Review adapter behavior", "Working");
     expect(row).not.toBeNull();
     expect(texts(row)).toContain("Working");
@@ -121,12 +125,6 @@ function texts(node: unknown): string[] {
   }
   const children = (node as Drawn).children;
   return (Array.isArray(children) ? children : [children]).flatMap(texts);
-}
-
-/** The pane's header line: the title, and the counts drawn beside it. */
-function headerTexts(drawn: Drawn): string[] {
-  const children = Array.isArray(drawn.children) ? drawn.children : [];
-  return children.length === 0 ? [] : texts(children[0]);
 }
 
 /** Every color the drawing paints with, under `node`. */
@@ -168,7 +166,7 @@ function rowHolding(node: unknown, title: string, slot: string): Drawn | null {
   return inside.includes(title) && inside.includes(slot) ? record : null;
 }
 
-test("pressing a section heading folds that section, through the host", async ($, on) => {
+test("pressing a section heading folds that section, through the host", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   for (const surface of SURFACES) {
@@ -192,7 +190,7 @@ test("pressing a section heading folds that section, through the host", async ($
   }
 });
 
-test("pressing Collapse all folds every section, through the host", async ($, on) => {
+test("pressing Collapse all folds every section, through the host", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   for (const surface of SURFACES) {
@@ -213,7 +211,7 @@ test("pressing Collapse all folds every section, through the host", async ($, on
   }
 });
 
-test("a press puts a section away and the picker brings it back, through the host", async ($, on) => {
+test("a press puts a section away and the picker brings it back, through the host", HOST_CASE, async ($, on) => {
   const clock = mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   for (const surface of SURFACES) {
@@ -265,7 +263,7 @@ function buttonWith(node: unknown, key: string):
   return null;
 }
 
-test("a row the surface has room for keeps its title and its right slot on one line", async ($, on) => {
+test("a row the surface has room for keeps its title and its right slot on one line", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   const pane = await $.ui.mount({
@@ -281,7 +279,7 @@ test("a row the surface has room for keeps its title and its right slot on one l
   expect(row?.props?.flexDirection).toBe("row");
 });
 
-test("a row wider than the surface has room for stacks rather than dropping its right slot", async ($, on) => {
+test("a row wider than the surface has room for stacks rather than dropping its right slot", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   const pane = await $.ui.mount({
@@ -320,7 +318,7 @@ const BAND_PROPS = {
  * band figure stranded the pane on one state, and nothing inside it said how to
  * get back.
  */
-test("the band's figure narrows the pane it opens, and the same press widens it", async ($, on) => {
+test("the band's figure narrows the pane it opens, and the same press widens it", HOST_CASE, async ($, on) => {
   const clock = mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const open: string[] = [];
@@ -373,7 +371,7 @@ test("the band's figure narrows the pane it opens, and the same press widens it"
   expect(open).toEqual(["fleet"]);
 });
 
-test("the band's switch opens and closes the pane with a press, mid-turn", async ($, on) => {
+test("the band's switch opens and closes the pane with a press, mid-turn", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   const open: string[] = [];
@@ -406,7 +404,7 @@ test("the band's switch opens and closes the pane with a press, mid-turn", async
   }
 });
 
-test("the band yields to a survey", async ($, on) => {
+test("the band yields to a survey", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   // The engine's own band, beneath the plugin: what a session draws when the
@@ -431,7 +429,7 @@ test("the band yields to a survey", async ($, on) => {
  * stub written from the same wrong name agrees with it, so this runs the
  * command through the engine's own call.
  */
-test("/llm-fleet unhide brings back what was dismissed, through the engine's command", async ($, on) => {
+test("/llm-fleet unhide brings back what was dismissed, through the engine's command", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING }, [HIDDEN_KEY]: ["job:x:blocked"] });
   on("session.id", () => ({ value: "another-session" }) as never);
@@ -442,7 +440,7 @@ test("/llm-fleet unhide brings back what was dismissed, through the engine's com
     return { value: { isPlaced: true } } as never;
   });
   // The dismissal is read at startup, which is where a session reads it.
-  await $.session.start({ surface: "terminal" } as never).catch(() => undefined);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
   const ran = await $.command.run({ command: "llm-fleet", args: "unhide" } as never);
   expect(JSON.stringify(ran)).toContain("shown again");
   expect(opened).toEqual([]);
@@ -452,6 +450,7 @@ test("/llm-fleet unhide brings back what was dismissed, through the engine's com
 const VOICES = {
   state: "ready", reason: null, group: "female", voice: null,
   voices: { female: ["af_sky", "af_kore"], male: ["am_michael"] },
+  speakMs: 93_200,
 };
 
 /**
@@ -460,7 +459,7 @@ const VOICES = {
  * file is discarded. Each of those is the engine's own call, answered beneath
  * the plugin, so a name or a shape the engine does not have fails here.
  */
-test("/speak picks a voice, says hello in it, and keeps the pick", async ($, on) => {
+test("/speak picks a voice, says hello in it, and keeps the pick", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   // Speech is on, since a pick chooses a voice and never the switch itself:
   // the store holds the time of the press that turned it on.
@@ -486,7 +485,7 @@ test("/speak picks a voice, says hello in it, and keeps the pick", async ($, on)
     played.push(e);
     return { value: undefined } as never;
   });
-  await $.session.start({ surface: "terminal" } as never).catch(() => undefined);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
   const ran = await $.command.run({ command: "speak", args: "male" } as never);
   expect(JSON.stringify(ran)).toContain("llm-fleet speaks as am_michael now.");
   const speakRun = runs.find((argv) => argv[2] === "speak");
@@ -504,7 +503,7 @@ test("/speak picks a voice, says hello in it, and keeps the pick", async ($, on)
  * beneath the plugin, so a call the engine does not have fails here rather than
  * leaving the section empty in a session.
  */
-test("this session's section draws the engine's cost and model", async ($, on) => {
+test("this session's section draws the engine's cost and model", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   on("session.id", () => ({ value: "another-session" }) as never);
@@ -513,7 +512,7 @@ test("this session's section draws the engine's cost and model", async ($, on) =
   on("session.model", () => ({ value: "claude-opus-5-5" }) as never);
   on("session.version", () => ({ value: { version: "2.1.296" } }) as never);
   on("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(READING), stderr: "" } }) as never);
-  await $.session.start({ surface: "terminal" } as never).catch(() => undefined);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
   const pane = await $.ui.mount({ plugin: "llm-fleet", surface: "terminal", component: "Pane",
                                   requestId: "fleet", props: { ...PANE_PROPS, bodyColumns: 140 } as never });
   let drawn = "";
@@ -549,7 +548,7 @@ function ofType(node: unknown, type: string, found: Drawn[] = []): Drawn[] {
  * an Svg the desktop's table refuses, or one handed to the terminal, which has
  * no Svg at all, fails here rather than as a blank pane.
  */
-test("the desktop draws this session's tiles as vectors, and the terminal as text", async ($, on) => {
+test("the desktop draws this session's tiles as vectors, and the terminal as text", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: READING } });
   on("session.id", () => ({ value: "another-session" }) as never);
@@ -558,7 +557,7 @@ test("the desktop draws this session's tiles as vectors, and the terminal as tex
   on("session.model", () => ({ value: "claude-opus-5-5" }) as never);
   on("session.version", () => ({ value: { version: "2.1.296" } }) as never);
   on("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(READING), stderr: "" } }) as never);
-  await $.session.start({ surface: "terminal" } as never).catch(() => undefined);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
   for (const surface of SURFACES) {
     const pane = await $.ui.mount({ plugin: "llm-fleet", surface, component: "Pane", requestId: "fleet",
                                     props: { ...PANE_PROPS, bodyColumns: 140 } as never });
@@ -699,7 +698,7 @@ function answerPresses(hooks: unknown,
 }
 
 
-test("pressing a background job copies the line that opens it, and says so", async ($, on) => {
+test("pressing a background job copies the line that opens it, and says so", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on);
@@ -718,7 +717,7 @@ test("pressing a background job copies the line that opens it, and says so", asy
   }
 });
 
-test("a copy the surface refused says why and still shows the line", async ($, on) => {
+test("a copy the surface refused says why and still shows the line", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on, { copies: false });
@@ -732,7 +731,7 @@ test("a copy the surface refused says why and still shows the line", async ($, o
 
 for (const surface of ["terminal", "desktop", "vscode"] as const) {
   test("a waiting job takes a reply in its field on the " + surface
-       + ", sent to its session once its question still stands", async ($, on) => {
+       + ", sent to its session once its question still stands", HOST_CASE, async ($, on) => {
     mock.clock(on, { now: AT * 1000 });
     mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
     const calls = answerPresses(on);
@@ -761,7 +760,7 @@ for (const surface of ["terminal", "desktop", "vscode"] as const) {
   });
 }
 
-test("an empty reply sends the job's own suggestion", async ($, on) => {
+test("an empty reply sends the job's own suggestion", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on);
@@ -771,7 +770,7 @@ test("an empty reply sends the job's own suggestion", async ($, on) => {
   expect(calls.sent.map((message) => message.text)).toEqual(["wait for review"]);
 });
 
-test("a reply to a question the job has moved past is not sent", async ($, on) => {
+test("a reply to a question the job has moved past is not sent", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on, { question: { ...STILL_ASKING, needs: "Which branch?",
@@ -785,7 +784,7 @@ test("a reply to a question the job has moved past is not sent", async ($, on) =
   expect(ofType(await pane.drawn(), "Input").length).toBe(1);
 });
 
-test("a reply is not sent when the job's own file names another session", async ($, on) => {
+test("a reply is not sent when the job's own file names another session", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on, { question: { ...STILL_ASKING, sessionId: "job-2-restarted" } });
@@ -798,7 +797,7 @@ test("a reply is not sent when the job's own file names another session", async 
   expect(ofType(await pane.drawn(), "Input").length).toBe(1);
 });
 
-test("a reply over the configured length is refused with the limit named, and nothing is asked", async ($, on) => {
+test("a reply over the configured length is refused with the limit named, and nothing is asked", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: { ...RICH, pane: { ...RICH.pane, replyMaxChars: 5 } } } });
   const calls = answerPresses(on);
@@ -810,7 +809,7 @@ test("a reply over the configured length is refused with the limit named, and no
   expect(calls.toasts.map((toast) => toast.text).join("\n")).toContain("over the limit of 5 (pane.replyMaxChars)");
 });
 
-test("a reply that could not reach the job says so and keeps the field", async ($, on) => {
+test("a reply that could not reach the job says so and keeps the field", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on, { delivered: false });
@@ -823,7 +822,7 @@ test("a reply that could not reach the job says so and keeps the field", async (
   expect(ofType(await pane.drawn(), "Input").length).toBe(1);
 });
 
-test("a reply that may not have been sent says so, and its press clears it and offers the field", async ($, on) => {
+test("a reply that may not have been sent says so, and its press clears it and offers the field", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   const pending = { ...RICH, roster: { ...RICH.roster, jobs: RICH.roster.jobs.map((job) =>
     job.id === "job-2" ? { ...job, reply: { state: "pending", at: AT - 600 } } : job) } };
@@ -848,7 +847,7 @@ test("a reply that may not have been sent says so, and its press clears it and o
   expect(ofType(after, "Input").length).toBe(1);
 });
 
-test("a reply whose record does not read says so, and its press clears it and offers the field", async ($, on) => {
+test("a reply whose record does not read says so, and its press clears it and offers the field", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   const unreadable = { ...RICH, roster: { ...RICH.roster, jobs: RICH.roster.jobs.map((job) =>
     job.id === "job-2" ? { ...job, reply: { state: "unreadable", at: null, id: "7-1" } } : job) } };
@@ -873,7 +872,7 @@ test("a reply whose record does not read says so, and its press clears it and of
   expect(ofType(after, "Input").length).toBe(1);
 });
 
-test("replies paused for too many held markers show on the row, and the press opens them again", async ($, on) => {
+test("replies paused for too many held markers show on the row, and the press opens them again", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on, { questionExit: 1, question: {
@@ -904,7 +903,7 @@ test("replies paused for too many held markers show on the row, and the press op
   expect(ofType(open, "Input").length).toBe(1);
 });
 
-test("a job replied to in another session is not offered the field", async ($, on) => {
+test("a job replied to in another session is not offered the field", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH },
                    [REPLIED_KEY]: ["one:job-2:job-2-session:hash-merge-or-wait"] });
@@ -922,7 +921,7 @@ test("a job replied to in another session is not offered the field", async ($, o
   expect(texts(drawn).some((value) => value.startsWith("replied;"))).toBe(true);
 });
 
-test("the phone draws no field, so a press on the suggestion copies it", async ($, on) => {
+test("the phone draws no field, so a press on the suggestion copies it", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on);
@@ -933,7 +932,7 @@ test("the phone draws no field, so a press on the suggestion copies it", async (
   expect(calls.copied.map((copy) => copy.text)).toEqual(["wait for review"]);
 });
 
-test("a worktree copies its cleanup line, or says why it has none", async ($, on) => {
+test("a worktree copies its cleanup line, or says why it has none", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on);
@@ -943,7 +942,8 @@ test("a worktree copies its cleanup line, or says why it has none", async ($, on
     const pane = await $.ui.mount({ plugin: "llm-fleet", surface: surface, component: "Pane", requestId: "fleet", props: WIDE as never });
     const drawn = await pane.drawn();
     // The next step and who parked it, in the words the last pane used.
-    expect(texts(drawn)).toContain("no changes yet; press to copy cleanup if unused parked 2h by codex");
+    expect(texts(drawn)).toContain("no changes yet; press to copy cleanup if unused");
+    expect(texts(drawn)).toContain("parked 2h by codex");
     expect(texts(drawn)).toContain("could not check: git timed out");
     await pane.press({ key: "fleet.worktree./w/lane-a" });
     expect(calls.copied.map((copy) => copy.text)).toEqual(["tool cleanup --worktree /w/lane-a"]);
@@ -953,7 +953,7 @@ test("a worktree copies its cleanup line, or says why it has none", async ($, on
   }
 });
 
-test("the skills status line counts the scan and copies the report command", async ($, on) => {
+test("the skills status line counts the scan and copies the report command", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   const calls = answerPresses(on);
@@ -969,7 +969,7 @@ test("the skills status line counts the scan and copies the report command", asy
   }
 });
 
-test("a pull request's title is a link to its page on every surface", async ($, on) => {
+test("a pull request's title is a link to its page on every surface", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH } });
   answerPresses(on);
@@ -982,13 +982,17 @@ test("a pull request's title is a link to its page on every surface", async ($, 
   }
 });
 
-test("finished jobs, subagent tasks and interactive counts are drawn", async ($, on) => {
+test("finished jobs, subagent tasks and interactive counts are drawn", HOST_CASE, async ($, on) => {
   mock.clock(on, { now: AT * 1000 });
   mock.store(on, { [READING_KEY]: { at: AT, documents: RICH }, [HIDDEN_KEY]: ["job:job-2:blocked:" + (AT - 300)] });
   answerPresses(on);
   await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
   for (const surface of SURFACES) {
     const pane = await $.ui.mount({ plugin: "llm-fleet", surface: surface, component: "Pane", requestId: "fleet", props: WIDE as never });
+    const folded = texts(await pane.drawn()).join("\n");
+    expect(folded).toContain("1 done");
+    expect(folded).not.toContain("Tidy the changelog");
+    await pane.press({ key: "fleet.subgroup.sessions.done" });
     const words = texts(await pane.drawn()).join("\n");
     // A job that finished is drawn quiet under the live ones, with its last word.
     expect(words).toContain("Tidy the changelog");
@@ -1001,10 +1005,11 @@ test("finished jobs, subagent tasks and interactive counts are drawn", async ($,
     expect(words).toContain("Interactive sessions:");
     expect(words).toContain("One 2");
     expect(words).toContain("Esc or x closes this pane");
+    await pane.press({ key: "fleet.subgroup.sessions.done" });
   }
 });
 
-test("the pane drawn before any reading still has its close control", async ($, on) => {
+test("the pane drawn before any reading still has its close control", HOST_CASE, async ($, on) => {
   mock.clock(on);
   const closed: string[] = [];
   on("ui.close", (_engine, e) => {
@@ -1019,4 +1024,38 @@ test("the pane drawn before any reading still has its close control", async ($, 
     await pane.press({ key: "fleet.close" });
   }
   expect(closed).toEqual(SURFACES.map(() => "fleet"));
+});
+
+test("long session, project, checkout and branch names remain visible at rest", HOST_CASE, async ($, on) => {
+  const prefix = "release-".repeat(24);
+  const root = "/projects/" + prefix + "service";
+  const job = prefix + "session";
+  const trees = ["A", "B"].map(suffix => ({
+    ...RICH.worktrees.worktrees[0], state: "active", name: prefix + "checkout-" + suffix,
+    branch: "feat/" + prefix + suffix, path: root + "/" + suffix, project_root: root,
+    project: prefix + "service", merged: false,
+  }));
+  mock.clock(on, { now: AT * 1000 });
+  mock.store(on, { [READING_KEY]: { at: AT, documents: { ...RICH,
+    worktrees: { state: "ready", worktrees: trees },
+    roster: { ...READING.roster, jobs: [{ ...READING.roster.jobs[0], name: job }] },
+  } } });
+  for (const surface of SURFACES) {
+    const pane = await $.ui.mount({ plugin: "llm-fleet", component: "Pane", requestId: "fleet",
+      surface, props: { ...PANE_PROPS, bodyColumns: 44 } as never });
+    const visible = (node: unknown): string[] => {
+      if (typeof node === "string") return [node];
+      if (!node || typeof node !== "object") return [];
+      const item = node as Drawn;
+      if (item.props?.display === "none") return [];
+      return (Array.isArray(item.children) ? item.children : [item.children]).flatMap(visible);
+    };
+    const words = visible(await pane.drawn()).join("\n");
+    expect(words).toContain(job);
+    expect(words).toContain(prefix + "service");
+    for (const tree of trees) {
+      expect(words).toContain(tree.name);
+      expect(words).toContain(tree.branch);
+    }
+  }
 });

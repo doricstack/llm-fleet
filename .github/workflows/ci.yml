@@ -81,3 +81,19 @@ jobs:
         env:
           PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         run: make test-ci
+
+  # The Secret Shield collector claims Python 3.9 as its floor. ubuntu-latest
+  # stopped offering 3.9, so this one job pins an image that does: a floor
+  # proved on one image is the floor.
+  collector:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+      - name: Check the standalone collector on Python 3.9
+        run: python -I -B tests/test_secret_shield.py

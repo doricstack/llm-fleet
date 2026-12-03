@@ -70,6 +70,8 @@ export type PaneConfig = {
   keys: PaneKeys;
   geometry: PaneGeometry;
   theme: Theme;
+  /** The largest reading drawn from the store, when the reading carried one. */
+  storedReadingBytes?: number;
 };
 
 /**
@@ -147,6 +149,12 @@ function keysFrom(value: unknown): PaneKeys {
     tips: Array.isArray(body.tips)
       ? body.tips.filter((tip) => typeof tip === "string")
       : DEFAULT_KEYS.tips,
+    // The terminal bindings follow the same rule as the tips: a list the
+    // document does not carry is not a person who turned them off, and the
+    // packaged set stands; an empty list is a person who did.
+    tmuxTips: Array.isArray(body.tmuxTips)
+      ? body.tmuxTips.filter((tip) => typeof tip === "string")
+      : DEFAULT_KEYS.tmuxTips,
     close: keyFrom(body.close, DEFAULT_KEYS.close),
     collapse: keyFrom(body.collapse, DEFAULT_KEYS.collapse),
     expand: keyFrom(body.expand, DEFAULT_KEYS.expand),
@@ -226,7 +234,8 @@ export function paneConfigFrom(documents: unknown): PaneConfig | null {
     return null;
   }
   const body = candidate as { state?: unknown; order?: unknown; sections?: unknown;
-                               keys?: unknown; geometry?: unknown; theme?: unknown };
+                               keys?: unknown; geometry?: unknown; theme?: unknown;
+                               storedReadingBytes?: unknown };
   if (body.state !== "ready" || !Array.isArray(body.order)
       || typeof body.sections !== "object" || body.sections === null
       || Array.isArray(body.sections)) {
@@ -271,8 +280,14 @@ export function paneConfigFrom(documents: unknown): PaneConfig | null {
       sections[name] = choice;
     }
   }
+  // The bound is a whole number of bytes of at least one, or absent, which is
+  // an older reading that carried none and the packaged default standing.
+  const bound = typeof body.storedReadingBytes === "number"
+    && Number.isInteger(body.storedReadingBytes) && body.storedReadingBytes >= 1
+    ? body.storedReadingBytes : undefined;
   return { order, sections, keys: keysFrom(body.keys), geometry: geometryOf(body.geometry),
-           theme: themeFrom(body.theme) };
+           theme: themeFrom(body.theme),
+           ...(bound !== undefined ? { storedReadingBytes: bound } : {}) };
 }
 
 /**

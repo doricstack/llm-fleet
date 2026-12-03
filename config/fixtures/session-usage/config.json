@@ -1,0 +1,9 @@
+{
+  "providers": [
+    {"id": "one", "home": "./east", "usageProvider": "claude"},
+    {"id": "two", "home": "./west", "usageProvider": "deepseek"},
+    {"id": "three", "home": "./other", "usageProvider": null}
+  ],
+  "sources": {"statusline": {"enabled": false, "codexSessions": "./rollouts"}},
+  "limits": {"sessionUsageFiles": 1}
+}

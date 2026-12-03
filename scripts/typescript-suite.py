@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Run a TypeScript suite, or report the runtime as unavailable.
 
-One definition of a usable runtime lives here, shared by `make test-typescript`,
-`make test-components` and the configuration parity test: Node 22.6 is the first
-release that runs TypeScript directly, so no build step or dependency install is
-required. JSX is not part of that direct path, which is why the layout is written
-as plain TypeScript and calls the host's elements as functions.
+One definition of a usable runtime lives here, shared by every target that
+runs a TypeScript suite: Node 22.6 is the first release that runs TypeScript
+directly, so no build step or dependency install is required. JSX is not part
+of that direct path, which is why the layout is written as plain TypeScript and
+calls the host's elements as functions.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SUITE = ROOT / "config" / "loader.test.ts"
 # The plugin's modules import each other as `./name.js`, the form the host's
 # strict check accepts; this lets Node find the `.ts` file behind that name.
 NODE_PRELUDE = ["--import", (ROOT / "components" / "resolve.ts").as_uri()]
@@ -175,7 +174,7 @@ def destination(explicit: str | None, suite: Path) -> Path | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", default="node")
-    parser.add_argument("--suite", default=str(DEFAULT_SUITE),
+    parser.add_argument("--suite", required=True,
                         help="the TypeScript suite to run")
     parser.add_argument("--junit", default=None,
                         help="where to write the suite's JUnit report; none is written without it")

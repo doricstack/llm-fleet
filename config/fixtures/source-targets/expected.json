@@ -5,6 +5,12 @@
       "tempDirectory": "<TEMP>"
     },
     "sources": {
+      "sessionUsage": {
+        "state": "ready",
+        "providers": [
+          "primary"
+        ]
+      },
       "jobs": {
         "state": "ready",
         "providers": [
@@ -47,7 +53,7 @@
       },
       "statusline": {
         "enabled": true,
-        "payload": "/fixture/runner/state/host-payload.json",
+        "payload": "/fixture/runner/.local/state/llm-fleet/statusline.json",
         "state": "ready"
       },
       "agents": {
@@ -72,6 +78,7 @@
         "home": "/fixture/runner/homes/primary",
         "enabled": true,
         "adapter": "claude-code",
+        "usageProvider": "claude",
         "state": "ready"
       }
     ]

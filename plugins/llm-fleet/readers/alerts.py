@@ -30,7 +30,7 @@ its path again; Windows, which cannot, reaches them by name.
 The voice itself is here too (`voices`, `speak`, `discard`). The plugin has no
 configuration file of its own to read, and the synthesizer is a command the
 configuration names, so the configuration is resolved here and the plugin is
-handed a file to play. A file this wrote is the only file `discard` removes.
+handed a file to play. `discard` removes that call directory.
 
 Every subcommand answers with its exit code; `voices` and `speak` also print
 one JSON object.
@@ -40,18 +40,26 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+from ctypes import wintypes
+import errno
 import hashlib
+import io
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import wave
 
 if __package__ in (None, ""):
@@ -59,14 +67,32 @@ if __package__ in (None, ""):
 
 from config.loader import ConfigError, load_config
 from readers.jobs import question_of, read_contained_state
-from readers.runtime import READ_FLAGS, child_environment, read_json_handle, valid_job_id
+from readers.runtime import READ_FLAGS, child_environment, read_json_handle, resolve_command, valid_job_id
 
 # A session identifier names a session and nothing else: no separator, no dot.
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 # A voice is passed to the synthesizer as an argument, so it is a plain name.
 VOICE = re.compile(r"[A-Za-z0-9_]{1,64}")
-# The only files `discard` may remove: the ones `speak` names.
-SPOKEN_FILE = re.compile(r"fleet-speak-[A-Za-z0-9_-]{1,96}\.wav")
+# A synthesizer named by a batch file is run by the Windows command shell.
+BATCH_SUFFIXES = (".cmd", ".bat")
+# What that shell would expand, or take as the end of a quoted argument, in a
+# path it is handed: such a path is refused rather than escaped.
+CMD_UNSAFE = re.compile(r'[%!"\r\n]')
+SYNTHESIS_NUL = "a synthesizer argument contains NUL (speech.command)"
+SYNTHESIS_STOP_SECONDS = 3
+CREATE_SUSPENDED = 0x0004
+THREAD_SNAPSHOT = 0x0004
+THREAD_SUSPEND_RESUME = 0x0002
+JOB_KILL_ON_CLOSE = 0x2000
+JOB_BASIC_ACCOUNTING = 1
+JOB_EXTENDED_LIMITS = 9
+PROCESS_SET_QUOTA_AND_TERMINATE = 0x0101
+REMOVE_RETRIES = 4
+REMOVE_RETRY_SECONDS = 0.05
+CALL_DIRECTORY_PREFIX = "fleet-speak-"
+SYNTH_FILE = "synth.wav"
+CLIP_FILE = "clip.wav"
+CLIP_MAX_BYTES = 16 * 1024 * 1024
 # A claim key is hashed before it names a file, so its length only bounds work.
 CLAIM_KEY_LIMIT = 1024
 # What one utterance may be: a sentence, not a document.
@@ -497,9 +523,10 @@ def open_lock(folder: Folder, name: str, opener: Callable[..., int] = os.open) -
 
 
 @contextlib.contextmanager
-def exclusive(path: Path) -> Iterator[Folder]:
+def exclusive(path: Path, *, blocking: bool = True) -> Iterator[Folder]:
     """Hold an exclusive lock on `path` for the block, on any platform; yield its folder, held.
 
+    A nonblocking attempt raises VoiceLockBusy on contention.
     The lock's folder is made for this user alone when missing, and held open:
     everything the block does beneath it goes through the `Folder` yielded, so
     no path is walked again once the folder was checked. Raises UnsafePath,
@@ -513,19 +540,31 @@ def exclusive(path: Path) -> Iterator[Folder]:
             except ImportError:  # Windows
                 import msvcrt
                 handle.seek(0)
-                while True:
+                if not blocking:
                     try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                        break
-                    except OSError:
-                        time.sleep(0.05)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    except OSError as failure:
+                        if failure.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise VoiceLockBusy from failure
+                        raise
+                else:
+                    while True:
+                        try:
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                            break
+                        except OSError:
+                            time.sleep(0.05)
                 try:
                     yield folder
                 finally:
                     handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                 return
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(handle, mode)
+            except BlockingIOError as failure:
+                raise VoiceLockBusy from failure
             try:
                 yield folder
             finally:
@@ -623,25 +662,137 @@ def claim(state_dir: Path, key: str, now: float, keep_seconds: float) -> bool:
         return True
 
 
-def voices_document(config: Mapping[str, Any]) -> dict[str, Any]:
-    """What the plugin may offer: whether speech can run, and the voices to pick."""
+def voices_document(config: Mapping[str, Any],
+                    environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """What the plugin may offer: whether speech can run, and the voices to pick.
+
+    Switched off in the configuration is a state of its own (`off`), not a
+    fault: the person turned speech off, and a session greets nobody. Only a
+    synthesizer that is configured and cannot run here is `unavailable`.
+    """
     speech = config.get("speech") or {}
-    command = speech.get("command")
-    reason = None
-    if not speech.get("enabled"):
-        reason = "speech is off in the configuration (speech.enabled)"
-    elif not command:
-        reason = "no synthesizer is configured (speech.command)"
-    elif not os.access(command, os.X_OK):
-        reason = "the configured synthesizer is not an executable file (speech.command)"
+    environment = speech_environment(config, os.environ if environ is None else environ)
+    state, reason, _ = speech_readiness(speech, environment)
     voices = speech.get("voices") or {}
     return {
-        "state": "ready" if reason is None else "unavailable",
+        "state": state,
         "reason": reason,
+        "speakMs": config["timeouts"]["synthesisMs"] + round(1000 * (
+            SYNTHESIS_STOP_SECONDS + VOICE_WAIT_SECONDS + REMOVE_RETRIES * REMOVE_RETRY_SECONDS)),
         "group": speech.get("group") or "female",
         "voice": speech.get("voice"),
         "voices": {kind: [str(name) for name in names] for kind, names in voices.items()},
     }
+
+
+def speech_environment(config: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, str]:
+    policy = (config.get("runtime") or {}).get("childEnvironment") or {}
+    return child_environment(policy, environ)
+
+
+def speech_readiness(speech: Mapping[str, Any], environment: Mapping[str, str]
+                     ) -> tuple[str, str | None, list[str] | None]:
+    command = speech.get("command")
+    state = "ready"
+    reason = None
+    resolved = None
+    if not speech.get("enabled"):
+        state, reason = "off", "speech is off in the configuration (speech.enabled)"
+    elif not command:
+        state, reason = "unavailable", "no synthesizer is configured (speech.command)"
+    elif "\0" in command[0]:
+        state, reason = "unavailable", SYNTHESIS_NUL
+    else:
+        resolved = resolve_command(command, environment, path_only=True)
+        if not synthesizer_ready(resolved):
+            state = "unavailable"
+            reason = "the configured synthesizer is not an executable file (speech.command)"
+    return state, reason, resolved
+
+
+class SynthesisRefused(ValueError):
+    """The configured synthesizer cannot be started as it stands."""
+
+
+def _on_windows(platform: str | None = None) -> bool:
+    """Whether the platform named, or this one, is Windows."""
+    return (sys.platform if platform is None else platform).startswith("win")
+
+
+def _batch_file(command: Sequence[str], platform: str | None = None) -> bool:
+    """Whether `command` names a batch file on Windows, which needs the shell to run."""
+    return bool(command) and _on_windows(platform) \
+        and _windows_command_name(command[0]).endswith(BATCH_SUFFIXES)
+
+
+def _windows_command_name(argument: str) -> str:
+    return ntpath.basename(argument).partition(":")[0].rstrip(". ").lower()
+
+
+def _get_system_directory() -> str:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_directory = kernel.GetSystemDirectoryW
+    get_directory.argtypes = (wintypes.LPWSTR, wintypes.UINT)
+    get_directory.restype = wintypes.UINT
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = get_directory(buffer, len(buffer))
+    if not length:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if length >= len(buffer):
+        raise OSError("the Windows system directory exceeds the buffer")
+    return buffer.value
+
+
+def synthesizer_ready(command: Any, platform: str | None = None) -> bool:
+    """Require a regular executable file, with mode bits checked on POSIX."""
+    if not isinstance(command, (list, tuple)) or not command:
+        return False
+    executable = command[0]
+    if not isinstance(executable, str) or not executable:
+        return False
+    return os.path.isfile(executable) and (
+        _on_windows(platform) or os.access(executable, os.X_OK))
+
+
+def _synthesis_shell(command: Sequence[str], out_path: str, voice: str, line: str,
+                     platform: str | None, system_directory: Callable[[], str]) -> str | None:
+    if any("\0" in part for part in (*command, out_path, voice, line)):
+        raise SynthesisRefused(SYNTHESIS_NUL)
+    if VOICE.fullmatch(voice) is None:
+        raise SynthesisRefused(
+            "speech.command needs a voice made of 1 to 64 ASCII letters, digits, or underscores")
+    if not _batch_file(command, platform):
+        return None
+    try:
+        shell = ntpath.join(system_directory(), "cmd.exe")
+    except OSError as failure:
+        raise SynthesisRefused("speech.command could not locate cmd.exe: {0}".format(failure)) from failure
+    if "\0" in shell:
+        raise SynthesisRefused(SYNTHESIS_NUL)
+    if any(CMD_UNSAFE.search(part) for part in (shell, *command, out_path)):
+        raise SynthesisRefused(
+            "speech.command cannot be run through the Windows command shell with "
+            "%, !, a quote, CR, or LF in an argument")
+    return shell
+
+
+def _synthesis_argv(command: Sequence[str], out_path: str, voice: str, line: str,
+                    shell: str | None) -> tuple[str | list[str], str | None]:
+    if shell is not None:
+        quoted = " ".join('"{0}"'.format(part) for part in command)
+        inside = '{0} --out "{1}" --voice {2}'.format(quoted, out_path, voice)
+        return '"{0}" /d /v:off /s /c "{1}"'.format(shell, inside), line
+    return [*command, "--out", out_path, "--voice", voice, "--", line], None
+
+
+def synthesis_command(command: Sequence[str], out: os.PathLike[str] | str, voice: str, line: str,
+                      platform: str | None = None,
+                      *, system_directory: Callable[[], str] = _get_system_directory
+                      ) -> tuple[str | list[str], str | None]:
+    """Build the direct argv or the batch command line and its separate stdin text."""
+    out_path = os.fspath(out)
+    shell = _synthesis_shell(command, out_path, voice, line, platform, system_directory)
+    return _synthesis_argv(command, out_path, voice, line, shell)
 
 
 def known_voice(config: Mapping[str, Any], voice: str) -> bool:
@@ -649,120 +800,393 @@ def known_voice(config: Mapping[str, Any], voice: str) -> bool:
     return VOICE.fullmatch(voice) is not None and any(voice in names for names in voices.values())
 
 
-def clip_seconds(path: Path, text: str) -> float:
-    """How long a clip plays: from its own samples, or from its words when unreadable."""
+def clip_seconds(data: bytes, text: str) -> float:
+    """Measure available samples, falling back to the line length for unreadable audio."""
     try:
-        with wave.open(str(path), "rb") as clip:
-            rate = clip.getframerate()
-            if rate > 0:
-                return clip.getnframes() / rate
-    except (wave.Error, EOFError, OSError):
-        pass
-    return max(1.0, len(text.split()) / WORDS_PER_SECOND)
+        with wave.open(io.BytesIO(data), "rb") as clip:
+            frame_size = clip.getsampwidth() * clip.getnchannels()
+            samples = clip.readframes(clip.getnframes())
+            return (len(samples) // frame_size) / clip.getframerate()
+    except (wave.Error, EOFError, OSError, ZeroDivisionError):
+        return max(1.0, len(text.split()) / WORDS_PER_SECOND)
+
+
+class VoiceLockBusy(Exception):
+    """Another helper holds the voice lock."""
 
 
 def hold_voice(state_dir: Path, seconds: float, clock: Callable[[], float] = time.time,
                sleep: Callable[[float], None] = time.sleep,
                wait_seconds: float = VOICE_WAIT_SECONDS) -> bool:
-    """Take the machine's voice for a clip of `seconds`, waiting for the one playing.
-
-    Every session says its lines through this, so two sessions never speak over
-    each other: a clip starts once the one before it has ended. A hold nobody can
-    read, or one dated further ahead than any clip runs, is taken as wrong and
-    does not stop the voice. A clip that waits past `wait_seconds` is dropped
-    rather than said long after the news it carries.
-    """
+    """Hold the voice until this clip ends, or drop it when its wait would run late."""
+    timer = time.monotonic if clock is time.time else clock
+    deadline = timer() + wait_seconds
     lock = state_dir / LOCKS / VOICE_LOCK
-    started = clock()
-    while True:
-        with exclusive(lock):
-            now = clock()
-            held = read_owned_json(voice_path(state_dir), 4096)
-            until = held.get("until") if isinstance(held, dict) else None
-            busy = (isinstance(until, (int, float)) and not isinstance(until, bool)
-                    and now < until <= now + VOICE_HOLD_LIMIT_SECONDS)
-            if not busy:
-                write_json(voice_path(state_dir),
-                           {"until": now + seconds + VOICE_MARGIN_SECONDS})
-                return True
-            left = float(until) - now
-        if clock() - started + left > wait_seconds:
+    first_attempt = True
+    while first_attempt or timer() < deadline:
+        first_attempt = False
+        try:
+            with exclusive(lock, blocking=False):
+                now = clock()
+                held = read_owned_json(voice_path(state_dir), 4096)
+                until = held.get("until") if isinstance(held, dict) else None
+                busy = (isinstance(until, (int, float)) and not isinstance(until, bool)
+                        and now < until <= now + VOICE_HOLD_LIMIT_SECONDS)
+                if not busy:
+                    write_json(voice_path(state_dir), {"until": now + seconds + VOICE_MARGIN_SECONDS})
+                    return True
+                left = until - now
+        except VoiceLockBusy:
+            left = 0.05
+        else:
+            if left > deadline - timer():
+                return False
+        remaining = deadline - timer()
+        if remaining > 0:
+            sleep(min(left, remaining, 0.25))
+    return False
+
+
+class _JobBasicLimits(ctypes.Structure):
+    _fields_ = [
+        ("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+        ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+        ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+        ("scheduling", wintypes.DWORD),
+    ]
+
+
+class _JobExtendedLimits(ctypes.Structure):
+    _fields_ = [
+        ("basic", _JobBasicLimits), ("io_counters", ctypes.c_uint64 * 6),
+        ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+        ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t),
+    ]
+
+
+class _JobAccounting(ctypes.Structure):
+    _fields_ = [
+        ("times", ctypes.c_int64 * 4), ("page_faults", wintypes.DWORD),
+        ("total_processes", wintypes.DWORD), ("active_processes", wintypes.DWORD),
+        ("terminated_processes", wintypes.DWORD),
+    ]
+
+
+class _ThreadEntry(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("thread", wintypes.DWORD),
+        ("owner", wintypes.DWORD), ("base_priority", wintypes.LONG),
+        ("delta_priority", wintypes.LONG), ("flags", wintypes.DWORD),
+    ]
+
+
+class WindowsJob:
+    """A noninheritable, kill-on-close job for one synthesis and its descendants."""
+
+    def __init__(self) -> None:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle, dword, boolean = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+        signatures = {
+            "CreateJobObjectW": (handle, wintypes.LPVOID, wintypes.LPCWSTR),
+            "SetInformationJobObject": (boolean, handle, ctypes.c_int, wintypes.LPVOID, dword),
+            "QueryInformationJobObject": (
+                boolean, handle, ctypes.c_int, wintypes.LPVOID, dword, ctypes.POINTER(dword)),
+            "AssignProcessToJobObject": (boolean, handle, handle),
+            "TerminateJobObject": (boolean, handle, wintypes.UINT),
+            "OpenProcess": (handle, dword, boolean, dword),
+            "CreateToolhelp32Snapshot": (handle, dword, dword),
+            "Thread32First": (boolean, handle, ctypes.POINTER(_ThreadEntry)),
+            "Thread32Next": (boolean, handle, ctypes.POINTER(_ThreadEntry)),
+            "OpenThread": (handle, dword, boolean, dword),
+            "ResumeThread": (dword, handle),
+            "CreatePipe": (
+                boolean, ctypes.POINTER(handle), ctypes.POINTER(handle), wintypes.LPVOID, dword),
+            "CloseHandle": (boolean, handle),
+        }
+        for name, (result, *arguments) in signatures.items():
+            function = getattr(kernel, name)
+            function.restype = result
+            function.argtypes = arguments
+
+        self.kernel = kernel
+        self.handle = self.checked(kernel.CreateJobObjectW(None, None))
+        limits = _JobExtendedLimits()
+        limits.basic.flags = JOB_KILL_ON_CLOSE
+        try:
+            self.checked(kernel.SetInformationJobObject(
+                self.handle, JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)))
+        except OSError:
+            self.close()
+            raise
+
+    @staticmethod
+    def checked(result: Any) -> Any:
+        if not result:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return result
+
+    def close(self) -> None:
+        self.kernel.CloseHandle(self.handle)
+
+    @contextlib.contextmanager
+    def input_pipe(self, data: bytes | None) -> Iterator[Any]:
+        """Prefill a pipe larger than the maximum UTF-8 line, before the child runs."""
+        if data is None:
+            yield subprocess.DEVNULL
+            return
+        import msvcrt
+
+        reader, writer = wintypes.HANDLE(), wintypes.HANDLE()
+        self.checked(self.kernel.CreatePipe(ctypes.byref(reader), ctypes.byref(writer),
+                                            None, max(4096, len(data))))
+        try:
+            with os.fdopen(msvcrt.open_osfhandle(writer.value, os.O_WRONLY | _BINARY), "wb") as out:
+                writer.value = None  # The stream owns this handle now.
+                out.write(data)
+            with os.fdopen(msvcrt.open_osfhandle(reader.value, os.O_RDONLY | _BINARY), "rb") as source:
+                reader.value = None
+                yield source
+        finally:
+            for handle in (reader, writer):
+                if handle.value is not None:
+                    self.kernel.CloseHandle(handle)
+
+    def join(self, pid: int) -> None:
+        kernel = self.kernel
+        # PROCESS_SET_QUOTA | PROCESS_TERMINATE, required to assign the process.
+        process = self.checked(kernel.OpenProcess(PROCESS_SET_QUOTA_AND_TERMINATE, False, pid))
+        try:
+            self.checked(kernel.AssignProcessToJobObject(self.handle, process))
+        finally:
+            kernel.CloseHandle(process)
+
+    def resume(self, pid: int) -> None:
+        kernel = self.kernel
+        # Popen closes CreateProcess's thread handle. Find the sole thread while
+        # the process is still suspended and its PID is held by Popen's handle.
+        snapshot = kernel.CreateToolhelp32Snapshot(THREAD_SNAPSHOT, 0)
+        if snapshot == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = _ThreadEntry()
+            entry.size = ctypes.sizeof(entry)
+            found = kernel.Thread32First(snapshot, ctypes.byref(entry))
+            while found:
+                if entry.owner == pid:
+                    thread = self.checked(kernel.OpenThread(THREAD_SUSPEND_RESUME, False, entry.thread))
+                    try:
+                        if kernel.ResumeThread(thread) == 0xFFFFFFFF:
+                            raise ctypes.WinError(ctypes.get_last_error())
+                    finally:
+                        kernel.CloseHandle(thread)
+                    return
+                entry.size = ctypes.sizeof(entry)
+                found = kernel.Thread32Next(snapshot, ctypes.byref(entry))
+            raise OSError("the suspended synthesizer thread could not be found")
+        finally:
+            kernel.CloseHandle(snapshot)
+
+    def stop(self) -> bool:
+        deadline = time.monotonic() + SYNTHESIS_STOP_SECONDS
+        try:
+            self.checked(self.kernel.TerminateJobObject(self.handle, 1))
+            totals = _JobAccounting()
+            while True:
+                self.checked(self.kernel.QueryInformationJobObject(
+                    self.handle, JOB_BASIC_ACCOUNTING, ctypes.byref(totals), ctypes.sizeof(totals), None))
+                if not totals.active_processes:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.02, remaining))
+        except OSError:
             return False
-        sleep(min(left, 0.25))
+
+
+def _stop_synthesizer(process: subprocess.Popen,
+                      signal_group: Callable[[int, int], None] | None) -> bool:
+    # wait(timeout) has not reaped the leader. Even if it exits now, its PID
+    # remains ours until the group signal has been sent. Windows has no process
+    # groups to signal, and the leader is the only handle left there.
+    killer = signal_group or getattr(os, "killpg", None)
+    try:
+        if killer is not None:
+            killer(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except OSError:
+        return False
+    try:
+        process.wait(timeout=SYNTHESIS_STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def _synthesize(argv: str | list[str], stdin_data: bytes | None, directory: Path,
+                environment: Mapping[str, str], timeout: float,
+                signal_group: Callable[[int, int], None] | None,
+                join_job: Callable[[WindowsJob, int], None] | None) -> int:
+    windows = _on_windows()
+    job = None
+    try:
+        if windows:
+            try:
+                job = WindowsJob()
+            except OSError as failure:
+                raise SynthesisRefused("the synthesizer could not be contained: {0}".format(failure)) from failure
+        input_pipe = (job.input_pipe(stdin_data) if job else
+                      contextlib.nullcontext(subprocess.DEVNULL))
+        with input_pipe as stdin:
+            process = subprocess.Popen(
+                argv, executable=argv[0] if isinstance(argv, list) else None,
+                env=environment, cwd=directory, stdin=stdin,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=not windows, creationflags=CREATE_SUSPENDED if windows else 0,
+            )
+        if job is not None:
+            try:
+                if join_job is None:
+                    job.join(process.pid)
+                else:
+                    join_job(job, process.pid)
+                job.resume(process.pid)
+            except OSError as failure:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    process.kill()
+                    process.wait(timeout=SYNTHESIS_STOP_SECONDS)
+                raise SynthesisRefused("the synthesizer could not be contained: {0}".format(failure)) from failure
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stopped = job.stop() if job else _stop_synthesizer(process, signal_group)
+            if job and stopped:
+                process.poll()
+            reason = "the synthesizer took longer than {0:g}s".format(timeout)
+            if not stopped:
+                reason += ". Its process tree could not be stopped"
+            raise SynthesisRefused(reason) from None
+    finally:
+        if job is not None:
+            job.close()
+
+
+def _snapshot_clip(directory: Path) -> bytes:
+    """Copy a bounded regular output to an exclusive playback file."""
+    with private_directory(directory, create=False) as folder:
+        try:
+            original = folder.lstat(SYNTH_FILE)
+        except FileNotFoundError:
+            raise SynthesisRefused("the synthesizer wrote nothing") from None
+        if is_link(original) or not stat.S_ISREG(original.st_mode):
+            raise SynthesisRefused("the synthesizer output is not a regular file")
+        with os.fdopen(folder.open(SYNTH_FILE, READ_FLAGS), "rb") as source:
+            opened = os.fstat(source.fileno())
+            if (not stat.S_ISREG(opened.st_mode)
+                    or (opened.st_dev, opened.st_ino) != (original.st_dev, original.st_ino)):
+                raise SynthesisRefused("the synthesizer output is not the same regular file")
+            if opened.st_size > CLIP_MAX_BYTES:
+                raise SynthesisRefused("the synthesizer output exceeds 16 MiB")
+            data = source.read(CLIP_MAX_BYTES + 1)
+        if not data:
+            raise SynthesisRefused("the synthesizer wrote nothing")
+        if len(data) > CLIP_MAX_BYTES:
+            raise SynthesisRefused("the synthesizer output exceeds 16 MiB")
+        handle = folder.open(CLIP_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(handle, "wb") as clip:
+            clip.write(data)
+        return data
+
+
+def _remove_call_directory(directory: Path, remove: Callable[[Path], None],
+                           sleep: Callable[[float], None]) -> str | None:
+    for attempt in range(REMOVE_RETRIES + 1):
+        try:
+            remove(directory)
+            return None
+        except OSError as failure:
+            # Only a missing call directory counts as removed. An inner file
+            # can disappear while rmtree walks the directory.
+            if isinstance(failure, FileNotFoundError) and not os.path.lexists(directory):
+                return None
+            if attempt == REMOVE_RETRIES:
+                return "could not remove {0}: {1}".format(directory, failure)
+            sleep(REMOVE_RETRY_SECONDS)
+    return None
 
 
 def speak(config: Mapping[str, Any], voice: str, text: str,
           environ: Mapping[str, str], state_dir: Path | None = None,
           clock: Callable[[], float] = time.time,
           sleep: Callable[[float], None] = time.sleep,
-          wait_seconds: float = VOICE_WAIT_SECONDS) -> dict[str, Any]:
-    """Synthesize `text` in `voice` to a file the plugin plays, or say why not.
-
-    The exit code is the only sign the voice rendered: a synthesizer that failed
-    and left an earlier file behind must not have that file played as this one.
-    The file is handed back only once the machine's voice is this clip's, for as
-    long as the clip runs.
-    """
-    document = voices_document(config)
-    if document["state"] != "ready":
-        return {"file": None, "reason": document["reason"]}
+          wait_seconds: float = VOICE_WAIT_SECONDS, *,
+          remove: Callable[[Path], None] = shutil.rmtree,
+          signal_group: Callable[[int, int], None] | None = None,
+          join_job: Callable[[WindowsJob, int], None] | None = None) -> dict[str, Any]:
+    """Synthesize and hold a private clip for playback, or return one refusal."""
+    speech = config.get("speech") or {}
+    environment = speech_environment(config, environ)
+    state, reason, command = speech_readiness(speech, environment)
+    if state != "ready" or command is None:
+        return {"file": None, "reason": reason}
     if not known_voice(config, voice):
         return {"file": None, "reason": "not a configured voice"}
+    if "\0" in text:
+        return {"file": None, "reason": SYNTHESIS_NUL}
     line = " ".join(text.split())[:TEXT_LIMIT]
     if not line:
         return {"file": None, "reason": "nothing to say"}
-    speech = config["speech"]
-    directory = Path(speech["tempDirectory"])
-    target = directory / "fleet-speak-{0}.wav".format(secrets.token_hex(12))
     timeout = config["timeouts"]["synthesisMs"] / 1000
-    policy = (config.get("runtime") or {}).get("childEnvironment") or {}
+    directory = None
     try:
-        completed = subprocess.run(
-            [speech["command"], "--out", str(target), "--voice", voice, "--", line],
-            capture_output=True, env=child_environment(policy, environ),
-            timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        target.unlink(missing_ok=True)
-        return {"file": None, "reason": "the synthesizer took longer than {0:g}s".format(timeout)}
-    except OSError as caught:
-        target.unlink(missing_ok=True)
-        return {"file": None, "reason": caught.strerror or type(caught).__name__}
-    if completed.returncode != 0:
-        target.unlink(missing_ok=True)
-        return {"file": None, "reason": "the synthesizer exited {0}".format(completed.returncode)}
-    try:
-        size = target.stat().st_size
-    except OSError:
-        size = 0
-    if size == 0:
-        target.unlink(missing_ok=True)
-        return {"file": None, "reason": "the synthesizer wrote nothing"}
-    seconds = clip_seconds(target, line)
-    holder = state_root(Path(config["stateDir"])) if state_dir is None else state_dir
-    try:
-        held = hold_voice(holder, seconds, clock, sleep, wait_seconds)
-    except OSError as refused:
-        target.unlink(missing_ok=True)
-        return {"file": None, "reason": "the machine's voice lock could not be taken: {0}".format(refused)}
-    if not held:
-        target.unlink(missing_ok=True)
-        return {"file": None, "reason": "another session is still speaking"}
-    return {"file": str(target), "reason": None, "seconds": round(seconds, 3)}
+        temp_dir = Path(speech["tempDirectory"])
+        # The generated directory name adds only safe characters to this path.
+        shell = _synthesis_shell(command, str(temp_dir / SYNTH_FILE), voice, line, None,
+                                 _get_system_directory)
+        stdin_data = None if shell is None else line.encode("utf-8")
+        directory = Path(tempfile.mkdtemp(prefix=CALL_DIRECTORY_PREFIX, dir=temp_dir))
+        argv, _ = _synthesis_argv(command, str(directory / SYNTH_FILE), voice, line, shell)
+        exit_code = _synthesize(argv, stdin_data, directory, environment, timeout, signal_group, join_job)
+        if exit_code != 0:
+            raise SynthesisRefused("the synthesizer exited {0}".format(exit_code))
+        seconds = clip_seconds(_snapshot_clip(directory), line)
+        holder = state_root(Path(config["stateDir"])) if state_dir is None else state_dir
+        try:
+            held = hold_voice(holder, seconds, clock, sleep, wait_seconds)
+        except OSError as failure:
+            raise SynthesisRefused("the machine's voice lock could not be taken: {0}".format(failure)) from failure
+        if not held:
+            raise SynthesisRefused("another session is still speaking")
+    except (OSError, ValueError, subprocess.SubprocessError) as failure:
+        reason = str(failure)
+        if directory is not None:
+            cleanup = _remove_call_directory(directory, remove, sleep)
+            if cleanup:
+                reason += ". " + cleanup
+        return {"file": None, "reason": reason}
+    return {"file": str(directory / CLIP_FILE), "reason": None, "seconds": round(seconds, 3)}
 
 
 def discard(config: Mapping[str, Any], path: str) -> bool:
-    """Remove a file `speak` wrote, and nothing else."""
+    """Remove a real call directory immediately beneath the configured temp directory."""
+    if "\0" in path:
+        return False
     candidate = Path(path)
+    parent = candidate.parent
     directory = Path(config["speech"]["tempDirectory"])
-    if not SPOKEN_FILE.fullmatch(candidate.name):
+    if candidate.name != CLIP_FILE or not parent.name.startswith(CALL_DIRECTORY_PREFIX):
+        return False
+    if parent.name == CALL_DIRECTORY_PREFIX or parent.parent != directory:
         return False
     try:
-        if candidate.parent.resolve() != directory.resolve() or candidate.is_symlink():
+        info = parent.lstat()
+        if is_link(info) or not stat.S_ISDIR(info.st_mode) or not _owned(info):
             return False
     except OSError:
         return False
-    candidate.unlink(missing_ok=True)
-    return True
+    return _remove_call_directory(parent, shutil.rmtree, time.sleep) is None
 
 
 def reply_marker_name(provider: str, job_id: str, job_session: str | None, digest: str) -> str:
@@ -1153,11 +1577,18 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
                                 help="forget the sent replies that answer nothing any more")
     args = parser.parse_args(argv)
     try:
-        config = load_config(args.config)
+        config = load_config(args.config, environ=None if environ is None else dict(environ))
     except ConfigError as refusal:
         json.dump({"configErrors": refusal.errors}, sys.stdout)
         sys.stdout.write("\n")
         return 2
+    if args.command == "voices":
+        print(json.dumps(voices_document(config, environ)))
+        return 0
+    if args.command == "speak":
+        spoken = speak(config, args.voice, args.text, os.environ if environ is None else environ)
+        print(json.dumps(spoken))
+        return 0 if spoken["file"] else 1
     now = args.now if args.now is not None else time.time()
     state_dir = state_root(Path(config["stateDir"]))
     alerts = config["alerts"]
@@ -1200,12 +1631,7 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
         stale_after = float(config["pane"]["replyPendingSeconds"]) if args.stale else None
         return 0 if release_reply(state_dir, args.provider, args.job, args.job_session, args.hash,
                                   args.holder, stale_after=stale_after, now=now) else 1
-    if args.command == "voices":
-        print(json.dumps(voices_document(config)))
-        return 0
-    spoken = speak(config, args.voice, args.text, os.environ if environ is None else environ)
-    print(json.dumps(spoken))
-    return 0 if spoken["file"] else 1
+    return 2
 
 
 if __name__ == "__main__":

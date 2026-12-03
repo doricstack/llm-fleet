@@ -154,8 +154,12 @@ export function nodeLines(node: Node | string, width: number,
     }
     // A nested box is indented under what it belongs to, unless the box it sits
     // in draws a rule of its own: a card's contents are already held between its
-    // edges, and indenting those again would spend columns saying it twice.
-    const inner = nodeLines(child, room);
+    // edges, and indenting those again would spend columns saying it twice. What
+    // a card holds is laid out by the pane itself, which draws its rows flush
+    // and says what nests under what with a rail or a dot: indenting inside a
+    // card drew every row four cells right of the pane, and a row's bar, which
+    // spends the room it was given, ran past the rule and was cut.
+    const inner = nodeLines(child, room, indentChildren && !props.borderStyle);
     lines.push(...(props.borderStyle || !indentChildren
       ? inner : inner.map((line) => "  " + line)));
   }

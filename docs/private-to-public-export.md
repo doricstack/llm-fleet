@@ -33,7 +33,7 @@
 | DOC7-22 | Publication policy | No file is exempt, including the policy files, exporter, tests, and CI. |
 | DOC7-23 | Publication policy | Do not print a matched secret in errors. |
 | DOC7-24 | Publication policy | Shape matching cannot identify an arbitrary bare username, an opaque hostname, or every encoded secret. |
-| DOC7-25 | Publication policy | Release hardening must add an ignored exact-identity inventory and more encoded-secret cases. |
+| DOC7-25 | Publication policy | Release checks read the ignored `public-export/owner-identity.txt` from the source tree or, if absent in a Git worktree, from the main checkout. The exporter reports the number of terms checked, including zero for an archive without an inventory. It never exports the inventory or prints its terms. |
 | DOC7-26 | Publication policy | Review remains necessary. |
 | DOC7-27 | Publication policy | Binary files are refused in this scaffold, so screenshots need an explicit asset policy first. |
 
@@ -63,7 +63,7 @@
 | --- | --- | --- |
 | DOC7-30 | Commands | `--source` can select a different source tree. |
 | DOC7-31 | Commands | Without it, the script uses the repository containing itself, not the caller's working directory. |
-| DOC7-32 | Commands | There are no dependencies outside the Python standard library and no Git commands. |
+| DOC7-32 | Commands | Plain directories need only the Python standard library. Git locates the main source checkout when needed and reads only the destination checkout's index, with fsmonitor disabled. Both reads ignore inherited Git environment variables. |
 | DOC7-33 | Commands | Dry-run validates both lists, scans all selected files, prints the entire file list, and shows a unified content diff. |
 | DOC7-34 | Commands | It does not create the destination, change files, write a manifest, or modify Git metadata. |
 | DOC7-35 | Commands | Previous destination content matching the denylist is redacted from the diff. |
@@ -91,6 +91,7 @@
 | DOC7-52 | Destination safety | Do not publish after a failed export. |
 | DOC7-53 | Destination safety | Executable mode preservation is not implemented; the current commands invoke Python files through the interpreter. |
 | DOC7-54 | Destination safety | Add mode handling before exporting executable launchers. |
+| DOC7-69 | Destination safety | Preserve a root `.cbmignore` in a Git checkout or a prior export. The exporter scans every case variant against the denylist and requires a regular file with one link. In a Git checkout, a tracked or staged copy causes refusal. The exported `.gitignore` keeps the local file out of whole-tree staging. |
 
 ## Improvements over the sibling exporter
 

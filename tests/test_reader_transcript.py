@@ -19,6 +19,7 @@ import unittest
 import paths  # noqa: F401  (puts the plugin root on the path)
 
 from readers import transcript
+from readers.rates import CACHE_NAME, RECORDS
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,11 +29,12 @@ SCRIPT = ROOT / "plugins" / "llm-fleet" / "readers" / "transcript.py"
 # the same rates the agent cards do. A key names a generation, which is what the
 # shipped maps hold, so each entry here is a generation the tests read with.
 PRICES = {"inputPricePerMTok": {"fable-5-1": 10, "opus-5-5": 4, "sonnet-5-5": 2,
-                                "haiku-5-5": 0.1},
+                                "haiku-5-5": 0.1, "haiku-5-5-over-100000": 0.5},
           "outputPricePerMTok": {"fable-5-1": 50, "opus-5-5": 20, "sonnet-5-5": 10,
                                  "haiku-5-5": 0.5},
           "cacheReadPricePerMTok": {"fable-5-1": 0.25, "opus-5-5": 0.2, "sonnet-5-5": 0.2,
-                                    "haiku-5-5": 0.01},
+                                    "haiku-5-5": 0.01, "haiku-5-5-over-100000": 0.05},
+          "longPromptThresholdTokens": {"haiku-5-5": 100_000},
           "cacheWrite5mMultiplier": 1.25, "cacheWrite1hMultiplier": 2}
 
 
@@ -62,19 +64,37 @@ class TranscriptCase(unittest.TestCase):
 
     def transcript(self, records, name="session.jsonl"):
         path = self.root / name
-        path.write_text("\n".join(
+        path.write_bytes(("\n".join(
             record if isinstance(record, str) else json.dumps(record) for record in records
-        ) + "\n")
+        ) + "\n").encode("utf-8"))
         return path
 
     def read(self, path, model_id="claude-opus-5-5[1m]", max_bytes=1048576, prices=PRICES):
         return transcript.read_transcript(path, max_bytes=max_bytes, model_id=model_id,
                                           prices=prices)
 
+    def test_savings_use_the_request_date_and_only_require_used_lifetimes(self):
+        model = "gemini-3.8-flash"
+        prices = {**PRICES, "inputPricePerMTok": {model: 1.5}, "cacheReadPricePerMTok": {model: .15},
+                  "pricePeriods": {model: [
+                      {"from": None, "through": "2026-12-31", "rates": {"input": .75, "output": 3.75, "cacheRead": .075}},
+                      {"from": "2027-01-01", "through": None, "rates": {"input": 1.5, "output": 7.5, "cacheRead": .15}}
+                  ]}}
+        record = assistant(cache_read=1_000_000)
+        record["message"]["model"] = "gemini-3.8-flash"
+        for stamp, expected in (("2026-12-31T23:00:00Z", .675), ("2027-01-01T00:00:00Z", 1.35)):
+            record["timestamp"] = stamp
+            with self.subTest(stamp=stamp):
+                self.assertEqual(self.read(self.transcript([record]), prices=prices).get("savedUsd"), expected)
+        del record["timestamp"]
+        refused = self.read(self.transcript([record]), prices=prices)
+        self.assertNotIn("savedUsd", refused)
+        self.assertIn("timestamp", refused["reason"])
+
     def test_the_arithmetic_is_the_arithmetic(self):
         # saved = read * (in - read rate) - write5m * in * 0.25 - write1h * in * 1, per million
         rates = transcript.rates_for("opus-5-5", PRICES)
-        self.assertEqual(rates, {"input": 4.0, "cacheRead": 0.2, "write5m": 1.25, "write1h": 2.0})
+        self.assertEqual(rates, {"input": 4.0, "cacheRead": 0.2, "write5m": 5, "write1h": 8})
         self.assertAlmostEqual(transcript.saved_usd(20_000, 0, 1_780_000, rates), 6.744)
         self.assertAlmostEqual(transcript.saved_usd(0, 20_000, 1_780_000, rates), 6.684)
         self.assertAlmostEqual(transcript.saved_usd(0, 0, 0, rates), 0.0)
@@ -98,6 +118,43 @@ class TranscriptCase(unittest.TestCase):
         self.assertEqual(document["pricePerMTok"], 4)
         self.assertEqual(document["savedUsd"], 6.744)
 
+    def test_card_only_openai_generation_reports_its_missing_threshold(self):
+        model = "card-only"
+        prices = dict(PRICES, rateCardSpecs={model: "openai https://example.com/prices"})
+        result = self.read(self.transcript([assistant(input_tokens=300001)]), model_id=model, prices=prices)
+        self.assertNotIn("savedUsd", result)
+        self.assertIn(model, result["reason"])
+        self.assertIn("272000", result["reason"])
+
+    def test_openai_writes_use_the_recorded_lifetime(self):
+        model = "gpt-6.2-astra"
+        prices = {"inputPricePerMTok": {model: 8}, "cacheReadPricePerMTok": {model: .4},
+                  "longPromptThresholdTokens": {model: 272000},
+                  "cacheWrite30mPricePerMTok": {model: 10}, "cacheWrite12hPricePerMTok": {model: 20}}
+        record = assistant(0, 100_000, 0)
+        record["message"]["model"] = model
+        unknown = self.read(self.transcript([record]), prices=prices)
+        self.assertNotIn("savedUsd", unknown)
+        self.assertIn("lifetime", unknown["reason"])
+        record["message"]["usage"]["cache_creation"] = {"ephemeral_12h_input_tokens": 100_000}
+        self.assertEqual(self.read(self.transcript([record]), prices=prices)["savedUsd"], -1.2)
+
+    def test_inconsistent_openai_write_split_withholds_session_savings(self):
+        model = "demo"
+        prices = {"rateCardSpecs": {model: "openai https://example.com/prices"},
+                  "longPromptThresholdTokens": {model: 272_000},
+                  "inputPricePerMTok": {model: 2}, "cacheReadPricePerMTok": {model: .1}}
+        split = {"ephemeral_1h_input_tokens": 100_001}
+        path = self.transcript([assistant(cache_read=100_000),
+                                assistant(cache_creation=100_000, extra={"cache_creation": split})])
+        result = self.read(path, model_id=model, prices=prices)
+        self.assertNotIn("savedUsd", result)
+        self.assertNotIn("savedTokens", result)
+        self.assertEqual((result["cacheReadTokens"], result["cacheCreationTokens"]), (100_000, 100_000))
+        self.assertEqual(result["prices"], "absent")
+        self.assertIn(model, result["reason"])
+        self.assertIn("total", result["reason"])
+
     def test_a_long_lived_cache_write_is_priced_at_its_own_premium(self):
         # One million written, four hundred thousand of it for an hour:
         # 600k at a quarter of the input rate over, 400k at the whole of it.
@@ -107,6 +164,62 @@ class TranscriptCase(unittest.TestCase):
         self.assertEqual(document["cacheWrite1hTokens"], 400_000)
         self.assertEqual(document["savedUsd"], -2.2)
         self.assertEqual(document["savedTokens"], -550_000)
+
+    def test_a_corrected_openai_split_can_price_the_same_response(self):
+        model = "gpt-6.2-astra"
+        prices = {"inputPricePerMTok": {model: 8}, "cacheReadPricePerMTok": {model: .4},
+                  "longPromptThresholdTokens": {model: 272_000}, "cacheWrite12hPricePerMTok": {model: 20}}
+        records = []
+        for count in (100_001, 100_000):
+            record = assistant(cache_creation=100_000, extra={"cache_creation": {"ephemeral_1h_input_tokens": count}})
+            record["message"].update(id="same-response", model=model)
+            records.append(record)
+        result = self.read(self.transcript(records), prices=prices)
+        self.assertEqual(result.get("savedUsd"), -1.2)
+        self.assertEqual(result["records"], 1)
+        self.assertEqual(result["cacheCreationTokens"], 100_000)
+
+    def test_conflicting_cache_write_lifetime_splits_leave_the_response_unpriced(self):
+        # Two copies of one response that agree on the writes but disagree on
+        # their lifetime split cannot price the response.
+        records = []
+        for long_lived in (0, 1_000):
+            record = assistant(cache_creation=1_000, long_lived=long_lived)
+            record["message"]["id"] = "split-conflict"
+            records.append(record)
+        result = self.read(self.transcript(records))
+        self.assertEqual(result["records"], 1)
+        self.assertEqual(result["cacheCreationTokens"], 1_000)
+        self.assertNotIn("savedUsd", result)
+        self.assertEqual(result["prices"], "absent")
+        self.assertIn("conflicting cache write lifetime split", result["reason"])
+
+    def test_an_unpublished_anthropic_write_lifetime_keeps_the_recorded_total(self):
+        split = {"ephemeral_24h_input_tokens": 100}
+        result = self.read(self.transcript([assistant(cache_creation=100, extra={"cache_creation": split})]))
+        self.assertEqual(result["cacheCreationTokens"], 100)
+        self.assertIn("24h", result["reason"])
+        self.assertNotIn("savedUsd", result)
+
+    def test_cardless_claude_cache_savings_use_the_turn_or_session_model(self):
+        family = "opus-7"
+        prices = {**PRICES, "inputPricePerMTok": {family: 4}, "cacheReadPricePerMTok": {family: .2}}
+        for recorded_model, session_model in ((None, "claude-opus-7"), ("claude-opus-7", "other")):
+            with self.subTest(recorded_model=recorded_model):
+                entry = assistant(cache_creation=1_000_000, long_lived=400_000)
+                if recorded_model:
+                    entry["message"]["model"] = recorded_model
+                result = self.read(self.transcript([entry]), model_id=session_model, prices=prices)
+                self.assertEqual(result.get("savedUsd"), -2.2)
+
+    def test_cardless_write_refusal_names_the_non_claude_model(self):
+        model = "notclaude-opus-7"
+        prices = {**PRICES, "inputPricePerMTok": {"opus-7": 4}, "cacheReadPricePerMTok": {"opus-7": .2}}
+        entry = assistant(cache_creation=100, long_lived=0)
+        entry["message"]["model"] = model
+        result = self.read(self.transcript([entry]), prices=prices)
+        self.assertNotIn("savedUsd", result)
+        self.assertIn(model, result["reason"])
 
     def test_an_unsplit_cache_write_is_taken_at_the_short_lived_premium(self):
         # The cheaper premium never overstates what the cache saved.
@@ -128,6 +241,97 @@ class TranscriptCase(unittest.TestCase):
         self.assertEqual(document["inputTokens"], 151)
         self.assertEqual(document["cacheReadTokens"], 1_500)
 
+    def test_a_partial_record_leaves_the_request_for_the_complete_one(self):
+        def record(usage):
+            return {"type": "assistant",
+                    "message": {"id": "m1", "model": "claude-haiku-5-5", "usage": usage}}
+
+        partial = record({"input_tokens": 0, "output_tokens": 50})
+        complete = record({"input_tokens": 0, "cache_creation_input_tokens": 0,
+                           "cache_read_input_tokens": 150_000, "output_tokens": 50})
+        result = self.read(self.transcript([partial, complete]))
+        self.assertEqual(result["records"], 1)
+        self.assertEqual(result["cacheReadTokens"], 150_000)
+        self.assertEqual(result["pricePerMTok"], 0.5)
+        self.assertEqual(result["savedUsd"], 0.0675)
+
+    def test_a_request_no_record_measures_leaves_the_cost_absent(self):
+        for identifier in ("m2", None):
+            with self.subTest(identifier=identifier):
+                message = {"model": "claude-opus-5-5",
+                           "usage": {"cache_read_input_tokens": 1000, "output_tokens": 5}}
+                if identifier:
+                    message["id"] = identifier
+                result = self.read(self.transcript(
+                    [assistant(cache_read=1000), {"type": "assistant", "message": message}]))
+                self.assertEqual(result["records"], 2)
+                self.assertEqual(result["cacheReadTokens"], 2000)
+                self.assertEqual(result["prices"], "absent")
+                self.assertNotIn("savedUsd", result)
+
+    def test_partial_response_preserves_known_counts_and_names_missing_fields(self):
+        partial = {"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 42}}}
+        result = self.read(self.transcript([partial, partial]))
+        self.assertEqual((result["state"], result["records"], result["inputTokens"]), ("ready", 1, 42))
+        self.assertIsNone(result.get("cacheCreationTokens"))
+        self.assertIsNone(result.get("cacheReadTokens"))
+        self.assertIsNone(result.get("rawTokens"))
+        self.assertNotIn("savedUsd", result)
+        for field in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            self.assertIn(field, " ".join(result["incomplete"]))
+
+    def test_conflicting_response_copies_withhold_savings_in_either_order(self):
+        first, second = assistant(42, 0, 1_000_000), assistant(42, 0, 2_000_000)
+        for row in (first, second):
+            row["message"]["id"] = "same"
+        forward = self.read(self.transcript([first, second]))
+        backward = self.read(self.transcript([second, first]))
+        self.assertEqual(forward, backward)
+        self.assertEqual((forward["inputTokens"], forward["records"]), (42, 1))
+        self.assertIsNone(forward.get("cacheReadTokens"))
+        self.assertNotIn("savedUsd", forward)
+        self.assertNotIn("savedTokens", forward)
+        self.assertIn("conflict", " ".join(forward["incomplete"]))
+
+    def test_conflicting_partial_copies_keep_only_agreed_counts(self):
+        def partial(read):
+            return {"type": "assistant", "message": {"id": "same", "usage": {
+                "input_tokens": 42, "cache_read_input_tokens": read}}}
+        for order in ((1_000_000, 2_000_000), (2_000_000, 1_000_000)):
+            with self.subTest(order=order):
+                result = self.read(self.transcript([partial(count) for count in order]))
+                self.assertEqual(result["records"], 1)
+                self.assertEqual(result["inputTokens"], 42)
+                self.assertIsNone(result["cacheReadTokens"])
+                self.assertNotIn("savedUsd", result)
+                reason = " ".join(result["incomplete"])
+                self.assertIn("cache_creation_input_tokens not recorded", reason)
+                self.assertIn("conflicting cache_read_input_tokens", reason)
+
+    def test_complete_copy_cannot_override_a_contradictory_partial_count(self):
+        complete = assistant(42, 0, 1_000_000, extra={"output_tokens": 5})
+        complete["message"]["id"] = "same"
+        partial = {"type": "assistant", "message": {"id": "same", "usage": {
+            "cache_read_input_tokens": 2_000_000}}}
+        for records in ([partial, complete], [complete, partial]):
+            with self.subTest(first=records[0]):
+                result = self.read(self.transcript(records))
+                self.assertIsNone(result.get("cacheReadTokens"))
+                self.assertEqual(result["inputTokens"], 42)
+                self.assertEqual(result.get("outputTokens"), 5)
+                self.assertIn("conflicting cache_read_input_tokens", " ".join(result["incomplete"]))
+                self.assertNotIn("savedUsd", result)
+
+    def test_output_only_response_keeps_the_recorded_output(self):
+        row = {"type": "assistant", "message": {"id": "m1", "usage": {"output_tokens": 42}}}
+        result = self.read(self.transcript([row, row]))
+        self.assertEqual(result.get("outputTokens"), 42)
+        self.assertEqual((result["records"], result["state"]), (1, "ready"))
+        self.assertIsNone(result["inputTokens"])
+        for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+            self.assertIn(key + " not recorded", " ".join(result["incomplete"]))
+        self.assertNotIn("savedUsd", result)
+
     def test_the_price_comes_from_the_generation_the_model_names(self):
         path = self.transcript([assistant(0, 0, 1_000_000)])
         fable = self.read(path, model_id="claude-fable-5-1")
@@ -141,7 +345,64 @@ class TranscriptCase(unittest.TestCase):
         self.assertEqual((sonnet["priceFamily"], sonnet["pricePerMTok"], sonnet["savedUsd"]),
                          ("sonnet-5-5", 2, 1.8))
         self.assertEqual((haiku["priceFamily"], haiku["pricePerMTok"], haiku["savedUsd"]),
-                         ("haiku-5-5", 0.1, 0.09))
+                         ("haiku-5-5", 0.5, 0.45))
+
+    def test_each_request_uses_its_own_complete_prompt_length(self):
+        at_limit = assistant(10_000, 40_000, 50_000, long_lived=10_000,
+                             extra={"output_tokens": 500_000})
+        over_by_read = assistant(10_000, 40_000, 50_001, long_lived=10_000)
+        over_by_read["message"]["id"] = "high"
+        for request in (at_limit, over_by_read):
+            request["message"]["model"] = "claude-haiku-5-5"
+        base = self.read(self.transcript([at_limit]))
+        high = self.read(self.transcript([over_by_read]))
+        self.assertEqual((base["pricePerMTok"], high["pricePerMTok"]), (0.1, 0.5))
+        mixed = self.read(self.transcript([at_limit, over_by_read, over_by_read]))
+        # Base savings $0.00275 plus high savings $0.01375045.
+        self.assertEqual(mixed["savedUsd"], 0.0165)
+        self.assertEqual(mixed["savedTokens"], 55_001)
+        self.assertNotIn("pricePerMTok", mixed)
+        self.assertEqual(mixed["priceFamily"], "haiku-5-5")
+
+    def test_each_request_uses_its_own_model_and_unknown_usage_keeps_cost_absent(self):
+        haiku = assistant(0, 0, 1_000_000)
+        haiku["message"]["model"] = "claude-haiku-5-5"
+        opus = assistant(0, 0, 1_000_000)
+        mixed = self.read(self.transcript([haiku, opus]))
+        self.assertEqual(mixed["savedUsd"], 4.25)
+        self.assertEqual(mixed["savedTokens"], 1_850_000)
+        self.assertNotIn("pricePerMTok", mixed)
+        self.assertNotIn("priceFamily", mixed)
+        opus["message"]["model"] = "no-such-model"
+        unknown = self.read(self.transcript([haiku, opus]))
+        self.assertEqual(unknown["prices"], "absent")
+        self.assertNotIn("savedUsd", unknown)
+
+    def test_host_placeholders_cannot_claim_a_real_requests_id(self):
+        synthetic = assistant(extra={"output_tokens": 1})
+        synthetic["message"].update(model="<synthetic>", id="real")
+        empty = assistant()
+        empty["message"].update(model="unpriced", id="real")
+        real = assistant(0, 0, 1_000_000)
+        real["message"]["id"] = "real"
+        result = self.read(self.transcript([synthetic, empty, real]))
+        self.assertEqual((result["records"], result["savedUsd"]), (1, 3.8))
+
+    def test_a_malformed_model_never_uses_the_session_model(self):
+        record = assistant(0, 0, 1_000_000)
+        record["message"]["model"] = {"name": "broken"}
+        result = self.read(self.transcript([record]))
+        self.assertEqual(result["prices"], "absent")
+        self.assertNotIn("savedUsd", result)
+
+    def test_live_write_prices_override_multipliers_even_at_zero_input_price(self):
+        prices = dict(PRICES, inputPricePerMTok={"opus-5-5": 0},
+                      cacheWrite5mPricePerMTok={"opus-5-5": 3},
+                      cacheWrite1hPricePerMTok={"opus-5-5": 7})
+        result = self.read(self.transcript([assistant(0, 1_000_000, 0, long_lived=200_000)]),
+                           prices=prices)
+        self.assertEqual(result["savedUsd"], -3.8)
+        self.assertNotIn("savedTokens", result)
 
     def test_a_model_outside_the_families_has_no_saving_rather_than_another_rate(self):
         path = self.transcript([assistant(0, 0, 1_000_000)])
@@ -209,7 +470,7 @@ class TranscriptCase(unittest.TestCase):
     def test_a_missing_write_multiplier_has_no_saving(self):
         prices = json.loads(json.dumps(PRICES))
         del prices["cacheWrite1hMultiplier"]
-        document = self.read(self.transcript([assistant(0, 0, 1_000_000)]), prices=prices)
+        document = self.read(self.transcript([assistant(0, 1, 1_000_000, long_lived=1)]), prices=prices)
         self.assertEqual(document["prices"], "absent")
         self.assertNotIn("savedUsd", document)
 
@@ -371,6 +632,23 @@ class TranscriptCase(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual((document["priceFamily"], document["pricePerMTok"]), ("fable-5-1", 10))
         self.assertEqual(document["savedUsd"], 9.75)
+
+    def test_the_command_reads_the_cached_card_for_the_requests_tier(self):
+        config = self.config_file()
+        folder = self.root / "state" / RECORDS
+        folder.mkdir(parents=True)
+        high = {"rates": {"input": 4, "cacheRead": 1, "output": 8,
+                          "write5m": 6, "write1h": 9}, "checkedAt": 1000}
+        (folder / CACHE_NAME).write_bytes(json.dumps(
+            {"cards": {"haiku-5-5-over-100000": high}}).encode("utf-8"))
+        path = self.transcript([assistant(0, 60_000, 60_000, long_lived=20_000)])
+        result = subprocess.run([sys.executable, str(SCRIPT), "--config", str(config),
+                                 "--path", str(path), "--model", "claude-haiku-5-5"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document["pricePerMTok"], 4)
+        self.assertEqual(document["savedUsd"], 0)
 
     def test_the_command_prices_an_older_generation_at_the_generation_rates(self):
         # A session on an older generation of a family the packaged keys name:

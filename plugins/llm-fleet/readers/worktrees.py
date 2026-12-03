@@ -19,9 +19,9 @@ import re
 from pathlib import Path
 import subprocess
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
-from .runtime import (CACHE_BYTES, ReaderFailure, child_environment, printable, read_bounded_json,
+from .runtime import (CACHE_BYTES, ReaderFailure, child_environment, clean_name, printable, read_bounded_json,
                       read_bounded_text, resolve_command, shell_command, write_private_json)
 
 CACHE_NAME = "worktrees.json"
@@ -35,22 +35,29 @@ STALE_STATES = frozenset({"active", "held", "merged", "preserved"})
 
 
 def git(argv: list[str], path: Path, seconds: float,
-        environment: Mapping[str, str]) -> tuple[int, str, str]:
+        environment: Mapping[str, str],
+        run_process: Callable[..., Any] = subprocess.run) -> tuple[int, str, str]:
     """One git command inside a worktree, bounded: its exit status, output and errors."""
     try:
-        completed = subprocess.run(["git", "-C", str(path), *argv], capture_output=True,
-                                   text=True, env=dict(environment), timeout=seconds)
+        completed = run_process(["git", "-C", str(path), *argv], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                env=dict(environment), timeout=seconds)
     except subprocess.TimeoutExpired:
         raise ReaderFailure("timed out after {0:g}s".format(seconds)) from None
     except OSError as caught:
         raise ReaderFailure(caught.strerror or type(caught).__name__) from None
+    if completed.stdout is None or completed.stderr is None:
+        # Git writes UTF-8 and the call decodes it as such; a platform that
+        # still handed back no stream produced output nobody read, which is an
+        # unknown answer and never a clean one.
+        raise ReaderFailure("git output could not be read")
     return completed.returncode, completed.stdout.strip(), completed.stderr.strip()
 
 
 def first_line(text: str) -> str:
     """The first line of a tool's error output, fit for a row."""
     lines = text.strip().splitlines()
-    return printable(lines[0])[:160] if lines else ""
+    return clean_name(lines[0], 160) if lines else ""
 
 
 def live_holders(config: Mapping[str, Any], path: Path,
@@ -348,7 +355,9 @@ def cleanup_command(config: Mapping[str, Any], path: Path, branch: str,
 def probe_worktree(config: Mapping[str, Any], path: Path,
                    environment: Mapping[str, str],
                    folders: list[tuple[str, str]] | None = None,
-                   proved: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                   proved: Mapping[str, Any] | None = None,
+                   run_process: Callable[..., Any] = subprocess.run
+                   ) -> tuple[dict[str, Any], str | None]:
     """Everything one worktree can be asked, with what could not be proved named.
 
     `merged` is True, False or None. None is unknown: a detached checkout, a
@@ -364,14 +373,20 @@ def probe_worktree(config: Mapping[str, Any], path: Path,
     that probe answered about the merge and the archive still holds, so the four
     git calls that asked again are skipped. Only answers it settled on are
     carried here, so an uncertainty is always re-asked rather than repeated.
+
+    `run_process` is the runner git is started with; the default is the real one,
+    and a test hands a scripted answer to a call the machine cannot produce.
     """
     git_seconds = float(config["timeouts"]["gitSeconds"])
     budget = float(config["timeouts"]["worktreeProbeSeconds"])
     deadline = time.monotonic() + budget
-    body: dict[str, Any] = {"name": printable(path.name), "path": str(path)}
+    name_limit = int(config["limits"]["nameCharacters"])
+    body: dict[str, Any] = {"name": clean_name(path.name, name_limit),
+                            "path": clean_name(str(path), len(str(path)))}
+    # Only Git receives this spelling, including on a subsequent probe.
+    command_root: str | None = None
 
     spent = "probe budget of {0:g}s was spent".format(budget)
-
     def bounded(argv: list[str]) -> tuple[int, str, str]:
         """One git call inside this probe's budget, refused in the budget's name.
 
@@ -387,7 +402,7 @@ def probe_worktree(config: Mapping[str, Any], path: Path,
             raise ReaderFailure(spent)
         seconds = min(git_seconds, left)
         try:
-            return git(argv, path, seconds, environment)
+            return git(argv, path, seconds, environment, run_process=run_process)
         except ReaderFailure as failure:
             if seconds < git_seconds and str(failure).startswith("timed out after "):
                 raise ReaderFailure(spent) from None
@@ -395,37 +410,42 @@ def probe_worktree(config: Mapping[str, Any], path: Path,
 
     notes: list[str] = []
     if proved is not None:
-        body.update({"branch": proved["branch"], "merged": proved["merged"],
+        command_root = proved["command_root"]
+        branch = proved["branch"]
+        body.update({"branch": clean_name(branch, name_limit), "merged": proved["merged"],
                      "archived": proved["archived"]})
         for key in ("project", "project_root"):
             if key in proved:
                 body[key] = proved[key]
         merged, archived = proved["merged"], proved["archived"]
     else:
-        code, branch, _ = bounded(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        symbolic_code, branch, _ = bounded(["symbolic-ref", "--quiet", "--short", "HEAD"])
         # Which project a worktree belongs to, asked of git rather than guessed
         # from its folder: a checkout under another project's `.claude/worktrees`
         # and one under a shared worktrees folder both name the repository they
         # hold. A call that fails reports nothing rather than a name built from a
         # path that may be a convention this machine does not follow.
-        code, common, _ = bounded(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        if code == 0 and common.strip():
+        common_code, common, _ = bounded(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        if common_code == 0 and common.strip():
             common_path = Path(common.strip())
             project = common_path.parent if common_path.name == ".git" else common_path
-            body["project"] = printable(project.name)
-            body["project_root"] = printable(str(project))
-        if code != 0 or not branch:
+            body["project"] = clean_name(project.name, name_limit)
+            command_root = str(project)
+            body["project_root"] = clean_name(command_root, len(command_root))
+        # The branch is what symbolic-ref answered; a failed common-dir lookup
+        # leaves the project unknown and says nothing about the checkout.
+        if symbolic_code != 0 or not branch:
             body.update({"branch": "", "merged": None, "archived": False, "held": None,
                          "state": "unknown", "cleanup_command": "",
                          "error": "detached worktree has no cleanup branch"})
-            return body
-        body["branch"] = printable(branch)
+            return body, command_root
+        body["branch"] = clean_name(branch, name_limit)
         base = str(config["sources"]["worktrees"]["baseRef"])
         code, _, _ = bounded(["rev-parse", "--verify", "--quiet", base])
         if code != 0:
             body.update({"merged": None, "archived": False, "held": None, "state": "unknown",
                          "cleanup_command": "", "error": "cannot compare with " + base})
-            return body
+            return body, command_root
         code, _, _ = bounded(["merge-base", "--is-ancestor", "HEAD", base])
         # Exit 0 is an ancestor and exit 1 is not; any other exit is git failing
         # to answer, which says nothing about the branch.
@@ -458,7 +478,6 @@ def probe_worktree(config: Mapping[str, Any], path: Path,
         notes.append("live process inspection unavailable: " + unread)
     elif holders:
         notes.append("held by " + ", ".join(holders[:3]))
-    key = str(body.get("project_root") or path)
     if notes:
         body["error"] = "; ".join(notes)
     if body["held"] is None:
@@ -475,23 +494,43 @@ def probe_worktree(config: Mapping[str, Any], path: Path,
         state = "preserved"
     else:
         state = LIVE
+    if state == "merged":
+        # An untouched branch starts at a commit already in the base. Its own
+        # reflog must witness a commit at the integrated tip, and the checkout
+        # must still be clean, before this lane can be folded as finished.
+        code, action, warning = bounded(["reflog", "show", "-1", "--format=%gs", "refs/heads/" + branch])
+        evidence = "unconfirmed"
+        if code == 0 and action and not warning:
+            code, changes, warning = bounded(["--no-optional-locks", "status", "--porcelain",
+                                        "--untracked-files=normal"])
+            if code == 0 and not warning:
+                if changes:
+                    evidence = "local-changes"
+                elif action.startswith(("commit:", "commit (")):
+                    evidence = "finished"
+                elif action.startswith("branch: Created from "):
+                    evidence = "new"
+        body["merge_evidence"] = evidence
     body["state"] = state
+    if body.get("merge_evidence") in {"local-changes", "unconfirmed"}:
+        body["cleanup_command"] = ""
+        return body, command_root
     if merged is None:
         # Nothing says the work is safe to remove, so no line to remove it is offered.
         body["cleanup_command"] = ""
-        return body
+        return body, command_root
     if archived is None:
         # Whether a copy of the work is kept is not known, so it is not removed either.
         body["cleanup_command"] = ""
-        return body
-    if body["held"] is None:
-        # No one could check whether a process is using the folder.
+        return body, command_root
+    if body["held"] is not False:
+        # Cleanup needs a confirmed absence of holders.
         body["cleanup_command"] = ""
-        return body
-    body["cleanup_command"] = cleanup_command(config, path, body["branch"])
+        return body, command_root
+    body["cleanup_command"] = cleanup_command(config, path, branch)
     if not body["cleanup_command"] and config["commands"]["cleanup"]:
         body["cleanup_note"] = CLEANUP_BY_HAND
-    return body
+    return body, command_root
 
 
 def _lock(path: Path, now: float, abandon_after: float) -> int | None:
@@ -563,12 +602,20 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
     state = config.get("stateDir")
     cache_path = Path(state) / CACHE_NAME if state else None
     lock_path = Path(state) / LOCK_NAME if state else None
+    name_limit = int(config["limits"]["nameCharacters"])
     cached = _read_cache(cache_path) if cache_path is not None else {}
+    if cached.get("nameCharacters") != name_limit or cached.get("identityVersion") != 1:
+        cached = {}
+    # Old caches held raw path strings in display rows. Rebuild those rows.
+    previous = cached.get("rowsByPath")
+    if not isinstance(previous, dict):
+        cached = {}
+        previous = {}
     ttl = float(config["cache"]["worktreeSeconds"])
     fresh = (isinstance(cached.get("at"), (int, float))
              and 0 <= clock - float(cached["at"]) < ttl)
     if fresh and not refresh:
-        result["worktrees"] = cached.get("worktrees", [])
+        result["worktrees"] = list(previous.values())
         result["state"] = "ready" if result["worktrees"] else "empty"
         for entry in cached.get("errors", []):
             if isinstance(entry, Mapping):
@@ -582,7 +629,7 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
         # each with the age it was checked at: that is how most reads go on a
         # machine running several sessions, not a fault to warn about. With
         # nothing on hand the section cannot say what is there, and says why.
-        result["worktrees"] = [row for row in cached.get("worktrees", [])
+        result["worktrees"] = [row for row in previous.values()
                                if isinstance(row, Mapping)]
         if result["worktrees"]:
             result["state"] = "ready"
@@ -602,10 +649,6 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
                 bases.append(base)
             except OSError:
                 errors.append({"source": "worktrees", "reason": "could not list " + str(base)})
-        previous: dict[str, Any] = {}
-        for row in cached.get("worktrees", []):
-            if isinstance(row, Mapping) and isinstance(row.get("path"), str):
-                previous[row["path"]] = row
         standing: dict[str, Any] = {}
         # A cache written by another version, or by a run that died, may hold
         # anything under this key. A shape that is not one is read as none, so
@@ -614,7 +657,7 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
         for key, entry in (raw_probes.items() if isinstance(raw_probes, Mapping) else ()):
             if isinstance(entry, Mapping):
                 standing[str(key)] = entry
-        rows: list[dict[str, Any]] = []
+        rows: dict[str, dict[str, Any]] = {}
         probes: dict[str, dict[str, str]] = {}
         repos: dict[str, dict[str, str] | None] = {}
         # A worktree folder that is a link is where somebody may be working, and
@@ -627,37 +670,44 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
         if folders_unread:
             folders = None
         for path in paths:
-            key = str(path)
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()
             # What this checkout stands at, asked of one git call and its HEAD
             # file. The sweep compares it with what the last one proved.
             here = head_facts(config, path, environment)
             proved = _proved_row(config, previous.get(key), here, standing.get(key), repos,
                                  environment)
             try:
-                row = probe_worktree(config, path, environment, folders, proved)
+                row, command_root = probe_worktree(config, path, environment, folders, proved)
             except ReaderFailure as failure:
-                rows.append(_keep_previous(previous.get(key), key, printable(path.name),
-                                           str(failure), clock))
-                errors.append({"source": "worktrees:" + printable(path.name),
-                               "reason": printable(str(failure))[:limit]})
+                name = clean_name(path.name, name_limit)
+                display_path = clean_name(str(path), len(str(path)))
+                rows[key] = _keep_previous(previous.get(key), display_path, name,
+                                           str(failure), clock)
+                rows[key]["id"] = key
+                errors.append({"source": "worktrees:" + name,
+                               "reason": clean_name(str(failure), limit)})
                 continue
+            row["id"] = key
+            if command_root is not None:
+                row["project_id"] = hashlib.sha256(os.fsencode(command_root)).hexdigest()
             row["checked_at"] = clock
-            rows.append(row)
+            rows[key] = row
             # What a fresh probe compared is the commit it read while it ran. If
             # the checkout moved under it, the answers may describe either one,
             # so nothing is kept for the next sweep to compare against and the
             # tree is asked again rather than reused on a guess.
             after = here if proved is not None else head_facts(config, path, environment)
             if after is not None and after == here:
-                facts = _proved_facts(config, row, after, repos, environment)
+                facts = _proved_facts(config, row, command_root, after, repos, environment)
                 if facts is not None:
                     probes[key] = facts
-        result["worktrees"] = rows
+        result["worktrees"] = list(rows.values())
         result["state"] = "ready" if rows else "empty"
         if cache_path is not None:
             try:
-                write_private_json(cache_path, {"at": clock, "worktrees": rows,
-                                                "errors": errors, "probes": probes})
+                write_private_json(cache_path, {"at": clock, "rowsByPath": rows,
+                                                "errors": errors, "probes": probes,
+                                                "nameCharacters": name_limit, "identityVersion": 1})
             except OSError:
                 errors.append({"source": "worktrees", "reason": "cache was not written"})
         return result
@@ -698,7 +748,7 @@ def _proved_row(config: Mapping[str, Any], previous: Any, here: tuple[str, str] 
         return None
     if previous.get("merged") is None or previous.get("archived") is None:
         return None
-    root = previous.get("project_root")
+    root = standing.get("command_root")
     if not isinstance(root, str) or not root:
         return None
     refs = _repo_refs(config, root, repos, environment)
@@ -708,7 +758,7 @@ def _proved_row(config: Mapping[str, Any], previous: Any, here: tuple[str, str] 
             or refs["base"] != standing.get("base")
             or refs["archive"] != standing.get("archive")):
         return None
-    proved: dict[str, Any] = {"branch": here[0], "merged": previous["merged"],
+    proved: dict[str, Any] = {"branch": here[0], "command_root": root, "merged": previous["merged"],
                               "archived": previous["archived"]}
     for name in ("project", "project_root"):
         if isinstance(previous.get(name), str):
@@ -716,7 +766,7 @@ def _proved_row(config: Mapping[str, Any], previous: Any, here: tuple[str, str] 
     return proved
 
 
-def _proved_facts(config: Mapping[str, Any], row: Mapping[str, Any],
+def _proved_facts(config: Mapping[str, Any], row: Mapping[str, Any], root: str | None,
                   here: tuple[str, str] | None, repos: dict[str, dict[str, str] | None],
                   environment: Mapping[str, str]) -> dict[str, str] | None:
     """What this sweep established about a row, kept for the next one to compare.
@@ -725,13 +775,12 @@ def _proved_facts(config: Mapping[str, Any], row: Mapping[str, Any],
     not be read keeps nothing: the next sweep asks it in full rather than
     comparing against a fact nobody proved.
     """
-    root = row.get("project_root")
     if here is None or not row.get("branch") or not isinstance(root, str) or not root:
         return None
     refs = _repo_refs(config, root, repos, environment)
     if refs is None:
         return None
-    return {"branch": here[0], "head": here[1], "base": refs["base"],
+    return {"branch": here[0], "head": here[1], "command_root": root, "base": refs["base"],
             "archive": refs["archive"]}
 
 
@@ -741,6 +790,7 @@ def _keep_previous(previous: Any, path: str, name: str, reason: str,
     if isinstance(previous, Mapping) and previous.get("state") in STALE_STATES:
         kept = dict(previous)
         kept["recheck_error"] = reason
+        kept["cleanup_command"] = ""
         return kept
     return {"name": name, "path": path, "branch": "", "merged": None, "archived": False,
             "held": None, "state": "unknown", "error": reason, "cleanup_command": "",

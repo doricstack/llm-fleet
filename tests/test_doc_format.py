@@ -12,6 +12,11 @@ SCRIPT = ROOT / "scripts/check-doc-format.py"
 
 
 class DocFormatTests(unittest.TestCase):
+    def test_module_layout_names_the_gemini_schedule_reader(self):
+        rows = (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()
+        [reader_row] = [line for line in rows if line.startswith("| `plugins/llm-fleet/readers/` |")]
+        self.assertIn("`gemini_rates.py`", reader_row)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

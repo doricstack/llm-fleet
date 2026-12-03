@@ -10,14 +10,22 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
+import { snapshotFrom, type ReaderDocuments } from "../plugins/llm-fleet/components/snapshot.ts";
+import { withSession } from "../plugins/llm-fleet/components/session.ts";
 import { test } from "node:test";
 
-import { DEFAULT_KEYS, HIDE_PREFIX, SHOW_ALL_PREFIX, allErrors, paneFrom, prUrl, replyKey,
+import { DEFAULT_KEYS, HIDE_PREFIX, PANE_HEADING, SHOW_ALL_PREFIX, TMUX_HEADING, allErrors,
+         paneFrom, prUrl, replyKey,
          replyText, sectionFolded, shortCommand, unreadableSources,
          worktreeNextStep, worktreeOwnerNote, type PaneOptions }
   from "../plugins/llm-fleet/components/pane.ts";
 import { GEOMETRY } from "../plugins/llm-fleet/components/options.ts";
-import { fitSlots, groupMessage, renderedText, renderPane, renderRow }
+import { cells, fitSlots, groupMessage, isHoverCard, renderedText, renderPane, renderRow }
   from "../plugins/llm-fleet/components/layout.ts";
 import { NARROW_AT } from "../plugins/llm-fleet/components/options.ts";
 import { themeFrom, type Theme } from "../plugins/llm-fleet/components/palette.ts";
@@ -163,6 +171,32 @@ test("a job whose provider says error is a failed row, and a folded section open
   assert.equal(sessions?.collapsed, false);
 });
 
+test("the pane's own open draws only the sections its failed figure counts", () => {
+  // The failed figure counts a job and a pull request. A pacer run that refused
+  // carries the word "failed" too, but it is not the failure the pane opened
+  // for: the section keeps its live slots, its waiting callers and the fold the
+  // configuration gave it.
+  const reading = snapshot({
+    roster: { state: "ready", jobs: [{ ...JOB, state: "failed" }], interactive: {},
+              errors: [], providers: {}, sources: { jobs: "ready", interactive: "empty" } },
+    pacer: pacerReading({
+      waiting: [{ pid: 7, repo: "llm-fleet-private", since: NOW - 60 }],
+      recent: [{ at: NOW - 30, repo: "llm-fleet-private", waitSeconds: null,
+                 runSeconds: null, exit: 0, slot: null, mode: "refused",
+                 reason: "busy" }] }),
+  });
+  const sections = { ...options().sections, pacer: { visible: true, collapsed: true } };
+  const pane = paneFrom(reading, options({ focusAuto: true, sections }));
+  const pacer = pane.groups.find((entry) => entry.title === "Pacer");
+  assert.notEqual(pacer, undefined);
+  // The refusal is drawn, and so is everything the section was giving.
+  assert.equal(pacer?.rows.some((row) => row.title === "Long"), true);
+  assert.equal(pacer?.rows.some((row) => row.title === "Waiting"), true);
+  assert.equal(pacer?.rows.some((row) => row.state === "failed"), true);
+  // The open is for the job, and it does not open the pacer section.
+  assert.equal(pacer?.collapsed, true);
+});
+
 test("a press on a figure is the control that carries its state", () => {
   // The figures are drawn only on a roster that answered: a card over an
   // unread roster is the loudest place to be wrong.
@@ -280,6 +314,52 @@ test("every section names the figure its rows end in", () => {
   assert.deepEqual(named.get("Skills"), [{ text: "VERDICT" }]);
   // A section whose rows end in a bar and no right-hand figure names nothing.
   assert.equal(named.get("Keys"), undefined);
+});
+
+test("the Pacer table's column names draw no state dot", () => {
+  // The names are not an item and are in no state, so the cell the dot takes is
+  // held blank; a dot there marked a row that does not exist. The slot rows
+  // under it keep theirs.
+  const section = group(pacerPane(pacerReading()), "Pacer");
+  const header = section.rows[0];
+  const first = section.rows[1];
+  assert.equal(header?.header, true);
+  const headerLine = renderedText(renderRow(header as Row, 100, NARROW_AT)).join(" ");
+  const rowLine = renderedText(renderRow(first as Row, 100, NARROW_AT)).join(" ");
+  assert.equal(headerLine.includes("\u25cf"), false, headerLine);
+  assert.equal(rowLine.includes("\u25cf"), true, rowLine);
+  // Both widths the pane draws at: the stacked line must hold the blank too.
+  const narrow = renderedText(renderRow(header as Row, 20, 40)).join(" ");
+  assert.equal(narrow.includes("\u25cf"), false, narrow);
+});
+
+test("a card draws its column names whole, and inside the card", () => {
+  // A name stands at the card's right edge behind a run of spaces. Budgeted
+  // without the cell `line` writes before the first name, the run and the name
+  // came to one cell more than the card holds, and the card cut the line's end,
+  // where the names are: every header drew as "S..." on a picture surface, which
+  // is the surface the review page and the README's demo are drawn on.
+  const built = paneFrom(withRows(), options());
+  for (const surface of ["terminal", "desktop"] as const) {
+    const drawn = renderedText(renderPane(built, surface));
+    const room = built.width - (surface === "desktop" ? 4 : 2);
+    let checked = 0;
+    for (const section of built.groups) {
+      if (!section.columns?.length || !section.rows.length || section.collapsed) {
+        continue;
+      }
+      for (const slot of section.columns) {
+        const at = drawn.findIndex((value) => value.trim() === slot.text);
+        assert.notEqual(at, -1, slot.text + " is drawn on the " + surface + " surface");
+        const before = drawn[at - 1] ?? "";
+        const pad = before.trim() === "" ? before : "";
+        assert.equal(cells(pad) + cells(drawn[at] ?? "") <= room, true,
+                     slot.text + " is drawn inside the card on the " + surface + " surface");
+        checked += 1;
+      }
+    }
+    assert.equal(checked > 0, true, "a column name was drawn on the " + surface + " surface");
+  }
 });
 
 test("the pane names the installed plugin, its author and its license in the footer", () => {
@@ -630,6 +710,135 @@ test("pacer switched off says so once, and carries the reason when it was not th
   assert.deepEqual(on.rows.at(-1)?.meta.map((slot) => slot.text), ["4 slots, 6 per run"]);
 });
 
+test("a suspect slot is marked with the watchdog's word and its reason", () => {
+  // The status alone says the slot is held; only the watchdog says the run in
+  // it is gone. The table gives its label a fixed width, keeps the reason on
+  // hover, and counts the condition in the summary.
+  const section = group(pacerPane(pacerReading({ slots: [
+    { slot: 0, busy: true, pid: 42, repo: "llm-fleet-private", project: "llm-fleet",
+      startedAt: NOW - 600,
+      liveness: { state: "suspect", reason: "the slot's child is gone", ageSeconds: 812.5,
+                  unchangedSeconds: 0 } },
+    { slot: 1, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 2, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 3, busy: false, pid: null, repo: null, startedAt: null }] })), "Pacer");
+  const row = section.rows[1];
+  assert.equal(row?.state, "waiting");
+  assert.deepEqual(row?.meta.map((cell) => cell.text), ["suspect: the slot's child is gone"]);
+  assert.equal(row?.meta[0]?.color, "warning");
+  // The columns the table was built from are untouched by the mark.
+  assert.deepEqual(row?.slot.map((cell) => cell.text), [" llm-fleet-private", " 10m"]);
+  assert.deepEqual(section.summary?.map((cell) => cell.text),
+                   ["1 of 4 busy", "  1 suspect"]);
+  assert.equal(section.summary?.[1]?.color, "warning");
+});
+
+test("a wedged slot is a failure that says how long its condition has stood", () => {
+  const section = group(pacerPane(pacerReading({ slots: [
+    { slot: 0, busy: true, pid: 42, repo: "llm-fleet-private", project: "llm-fleet",
+      startedAt: NOW - 600,
+      liveness: { state: "wedge", reason: "the slot's child is gone", ageSeconds: 812.5,
+                  unchangedSeconds: 120 } },
+    { slot: 1, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 2, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 3, busy: false, pid: null, repo: null, startedAt: null }] })), "Pacer");
+  const row = section.rows[1];
+  assert.equal(row?.state, "failed");
+  assert.deepEqual(row?.meta.map((cell) => cell.text),
+                   ["wedge, unchanged 2m: the slot's child is gone"]);
+  assert.equal(row?.meta[0]?.color, "error");
+  assert.deepEqual(section.summary?.map((cell) => cell.text),
+                   ["1 of 4 busy", "  1 wedge"]);
+  assert.equal(section.summary?.[1]?.color, "error");
+});
+
+test("slot severity stays visible at 40 columns and leaves project columns fixed", () => {
+  const slot = { slot: 0, busy: true, pid: 42, repo: "fleet-worktree",
+                 project: "fleet-project", startedAt: NOW - 600 };
+  const normal = group(pacerPane(pacerReading({ slots: [slot] })), "Pacer").rows[1] as Row;
+  const draw = (row: Row, width: number) =>
+    renderedText(renderRow(row, width, NARROW_AT)).join("");
+  for (const state of ["suspect", "wedge"] as const) {
+    const reading = pacerReading({ slots: [{ ...slot, liveness: {
+      state, reason: "child process is gone", ageSeconds: 600, unchangedSeconds: 0,
+    } }] });
+    const row = group(pacerPane(reading), "Pacer").rows[1] as Row;
+    assert.match(draw(row, 40), new RegExp(state));
+    assert.doesNotMatch(draw(row, 40), /child process is gone/);
+    const card = renderRow(row, 40, NARROW_AT).children.find(
+      (child) => typeof child !== "string" && isHoverCard(child),
+    );
+    assert.ok(card && typeof card !== "string");
+    assert.equal(renderedText({ ...card, props: {} }).join(""), state + ": child process is gone");
+    for (const width of [72, 120]) {
+      const baseline = draw(normal, width).indexOf("fleet-project");
+      assert.ok(baseline >= 0);
+      assert.equal(draw(row, width).indexOf("fleet-project"), baseline, state);
+    }
+  }
+});
+
+test("a folded 40-column pacer heading keeps the wedge count", () => {
+  const reading = pacerReading({ waiting: [] });
+  reading.slots[0]!.liveness = { state: "wedge", reason: "stalled", ageSeconds: 600,
+                                 unchangedSeconds: 120 };
+  const pane = pacerPane(reading, { width: 40, folded: { pacer: true } });
+  assert.equal(group(pane, "Pacer").collapsed, true);
+  assert.match(renderedText(renderPane(pane)).join(""), /1 wedge/);
+});
+
+test("a long watchdog reason leaves unchanged time visible on hover", () => {
+  const reading = pacerReading();
+  reading.slots[0]!.liveness = { state: "wedge", reason: "the worker stopped responding ".repeat(12),
+                                 ageSeconds: 600, unchangedSeconds: 120 };
+  const row = group(pacerPane(reading), "Pacer").rows[1] as Row;
+  const card = renderRow(row, 40, NARROW_AT).children.find(
+    (child) => typeof child !== "string" && isHoverCard(child),
+  );
+  assert.ok(card && typeof card !== "string");
+  const text = renderedText({ ...card, props: {} }).join("");
+  assert.ok("width" in card.props && "paddingX" in card.props);
+  const width = Number(card.props.width) - 2 * Number(card.props.paddingX);
+  assert.match(text.slice(0, width - 1), /unchanged 2m/);
+  assert.match(text, /wedge/);
+  assert.match(text, /the worker stopped/);
+});
+
+test("a healthy or finished reading leaves the slot row exactly as it was", () => {
+  // The watchdog classifies every held slot; only the two states a person has
+  // to act on are drawn. A healthy run is the ordinary case and says nothing.
+  for (const state of ["healthy", "finished"] as const) {
+    const section = group(pacerPane(pacerReading({ slots: [
+      { slot: 0, busy: true, pid: 42, repo: "llm-fleet-private", project: "llm-fleet",
+        startedAt: NOW - 600, liveness: { state, reason: "still going", ageSeconds: 600,
+                                          unchangedSeconds: 0 } },
+      { slot: 1, busy: false, pid: null, repo: null, startedAt: null },
+      { slot: 2, busy: false, pid: null, repo: null, startedAt: null },
+      { slot: 3, busy: false, pid: null, repo: null, startedAt: null }] })), "Pacer");
+    assert.equal(section.rows[1]?.state, "working", state);
+    assert.deepEqual(section.rows[1]?.meta, [], state);
+    assert.deepEqual(section.summary?.map((cell) => cell.text), ["1 of 4 busy"], state);
+  }
+});
+
+test("a folded pacer still shows its held-slot alarms while switched off", () => {
+  const reading = pacerReading({ enabled: false, slots: [
+    { slot: 0, busy: true, pid: 42, repo: "project", startedAt: NOW - 600,
+      liveness: { state: "wedge", reason: "stalled", ageSeconds: 600,
+                  unchangedSeconds: 120 } },
+    { slot: 1, busy: true, pid: 43, repo: "another", startedAt: NOW - 60,
+      liveness: { state: "suspect", reason: "under watch", ageSeconds: 60,
+                  unchangedSeconds: 0 } },
+    { slot: 2, busy: false, pid: null, repo: null, startedAt: null },
+    { slot: 3, busy: false, pid: null, repo: null, startedAt: null }] });
+  const section = group(pacerPane(reading, { folded: { pacer: true } }), "Pacer");
+  assert.equal(section.collapsed, true);
+  assert.deepEqual(section.summary?.map((cell) => [cell.text, cell.color]), [
+    ["off", undefined], ["  1 suspect", "warning"], ["  1 wedge", "error"],
+  ]);
+  assert.equal(section.rows.find((row) => row.state === "failed")?.meta[0]?.color, "error");
+});
+
 test("a machine without pacer draws no section, and a failed read draws the failure", () => {
   for (const state of ["disabled", "unconfigured"] as const) {
     const built = pacerPane(pacerReading({ state, enabled: null, slots: [] }));
@@ -715,8 +924,21 @@ function group(pane: { groups: Group[] }, title: string): Group {
 }
 
 function texts(pane: { groups: Group[] }): string[] {
-  return renderedText(renderPane({ ...pane, title: "Fleet", counts: [], updated: { text: "u" },
+  // The blocks above the figures are left out: these cases read what a section
+  // draws, and the inbox legitimately restates a reason the section carries.
+  const { inbox, headroom, ...sections } = pane as { groups: Group[];
+    inbox?: unknown; headroom?: unknown };
+  return renderedText(renderPane({ ...sections, title: "Fleet", counts: [],
+                                   updated: { text: "u" },
                                    groups: pane.groups, width: 120, narrowAt: 60 }));
+}
+
+/** Everything the pane draws, the blocks above the figures included. */
+function allTexts(pane: { groups: Group[]; width?: number }): string[] {
+  const width = pane.width ?? 120;
+  return renderedText(renderPane({ ...(pane as never), title: "Fleet", counts: [],
+                                   updated: { text: "u" }, groups: pane.groups,
+                                   width, narrowAt: 60 }));
 }
 
 /**
@@ -826,7 +1048,7 @@ test("a worktree row that was not rechecked says so and keeps its own age", () =
     },
   }), options());
   const row = group(pane, "Worktrees").rows[0];
-  assert.equal(row?.note?.text.includes("timed out after 2s"), true);
+  assert.ok(row?.before?.some(slot => slot.text.includes("timed out after 2s")));
   assert.equal(row?.note?.text.includes("not rechecked since 10m ago"), true);
 });
 
@@ -835,7 +1057,7 @@ test("a session row opens with the project it works for", () => {
     roster: { state: "ready", jobs: [{ ...JOB, project: "workbench" }], interactive: {},
               errors: [], providers: {}, sources: { jobs: "ready", interactive: "ready" } },
   }), options());
-  const row = group(pane, "Background sessions").rows.find((entry) => entry.key === "job:abc");
+  const row = group(pane, "Background sessions").rows.find((entry) => entry.press?.key === "fleet.job.primary.abc");
   // The project leads the words under the title, ahead of the provider.
   assert.equal(row?.meta?.[0]?.text.startsWith("workbench · "), true,
                JSON.stringify(row?.meta?.map((slot) => slot.text)));
@@ -1078,8 +1300,41 @@ test("a section past its ceiling offers a press that shows every row", () => {
   assert.equal(worktrees.held?.length, 3);
   assert.equal(worktrees.summary.some((slot) => slot.text.includes("3 more")), true);
   const control = worktrees.rows[worktrees.rows.length - 1];
-  assert.equal(control?.title, "show all rows");
+  assert.equal(control?.title, "3 more");
   assert.equal(control?.press?.key, SHOW_ALL_PREFIX + "worktrees");
+});
+
+test("the show-all press sits above the merged folds it does not belong to", () => {
+  // Every folded control below the press belongs to one project; a press at the
+  // very end reads as that project's own rather than the section's.
+  const finished = { name: "gone", path: "/tmp/gone", branch: "fix/gone", state: "merged" as const,
+                     merged: true, merge_evidence: "finished" as const, change_state: "MERGED" as const,
+                     archived: true, held: false, cleanup_command: "", checked_at: NOW };
+  const pane = paneFrom(snapshot({
+    worktrees: { state: "ready", errors: [],
+                 worktrees: [...worktreesAtCeiling.worktrees, finished] },
+  }), options({ sections: { ...options().sections,
+                            worktrees: { visible: true, collapsed: false, maxRows: 1 } } }));
+  const worktrees = group(pane, "Worktrees");
+  const titles = worktrees.rows.map((row) => row.title);
+  const press = titles.indexOf("3 more");
+  const fold = titles.indexOf("1 merged");
+  assert.equal(fold >= 0, true);
+  assert.equal(press >= 0, true);
+  assert.equal(press < fold, true);
+});
+
+test("a worktree that could not be checked says what it could not check once", () => {
+  const pane = paneFrom(snapshot({
+    worktrees: { state: "ready", errors: [], worktrees: [
+      { name: "one", path: "/tmp/one", branch: "fix/one", state: "unknown" as const,
+        merged: false, archived: false, held: null, cleanup_command: "", checked_at: NOW },
+    ] },
+  }), options());
+  const row = group(pane, "Worktrees").rows.find((entry) => entry.title === "one");
+  const line = row?.before?.[0]?.text ?? "";
+  assert.equal(line, "could not check whether a process has it open");
+  assert.equal(line.includes("could not check: could not check"), false);
 });
 
 test("a section a person showed in full draws every row and states no count", () => {
@@ -1105,7 +1360,7 @@ test("a worktree row sits under its project, named there rather than repeated", 
     ] },
   }), options());
   const [row] = group(pane, "Worktrees").rows;
-  assert.deepEqual(row?.meta, [{ text: "llm-fleet" }, { text: " · fix/one" }]);
+  assert.deepEqual(row?.meta, [{ text: "fix/one" }]);
   assert.deepEqual(row?.project, { root: "/projects/llm-fleet", count: 1, last: true });
 });
 
@@ -1206,7 +1461,8 @@ test("the keys section always lists the bindings the pane draws", () => {
   const found = group(pane, "Keys");
   assert.equal(found.state, "ready");
   assert.equal(found.rows.length >= 4, true);
-  assert.deepEqual(found.summary, [{ text: "4 keys" }, { text: "  5 tips", dim: true }]);
+  assert.deepEqual(found.summary, [{ text: "4 keys" }, { text: "  5 tips", dim: true },
+                                   { text: "  6 tmux", dim: true }]);
   const values = texts(pane);
   assert.equal(values.some((value) => value.includes("No keys in the configured sources")), false);
   for (const does of ["close this pane", "fold every section", "open every section"]) {
@@ -1539,12 +1795,38 @@ test("the keys the pane lists are the keys its own controls carry", () => {
   // The pane's own section is the one place that says what a key does, so a
   // binding listed there has to come off a control this pane draws. A listed key
   // the pane does not honour is worse than no list: it is a wrong instruction.
-  const rebound = options({ keys: { tipsEnabled: true, tips: ["one tip"],
+  const rebound = options({ keys: { tipsEnabled: true, tips: ["one tip"], tmuxTips: [],
                                     close: "q", collapse: "z", expand: "a" } });
   const pane = paneFrom(snapshot(), rebound);
   assert.deepEqual((pane.controls ?? []).map((item) => item.hotkey), ["q", "z", "a"]);
   const listed = group(pane, "Keys").rows.map((row) => row.title);
   assert.deepEqual(listed, ["q", "z", "a", "1-9", "one tip"]);
+});
+
+test("the keys section names its two parts, each heading once", () => {
+  // One section, two parts: this pane's controls and prompt tips, then the
+  // terminal's bindings. Each part is named by a heading over its first row
+  // rather than by a section of its own, so the heading is drawn once and the
+  // rows under it keep the section's rail.
+  const found = group(paneFrom(snapshot(), options()), "Keys");
+  const headings = found.rows.flatMap((row) => (row.before ?? []).map((slot) => slot.text));
+  assert.deepEqual(headings, [PANE_HEADING, TMUX_HEADING]);
+  assert.equal(found.rows[0]?.before?.[0]?.text, PANE_HEADING);
+  const tmuxFirst = found.rows.findIndex((row) => row.before?.some(
+    (slot) => slot.text === TMUX_HEADING));
+  assert.equal(tmuxFirst, 4 + DEFAULT_KEYS.tips.length);
+  assert.equal(found.rows[tmuxFirst]?.title, DEFAULT_KEYS.tmuxTips[0]);
+});
+
+test("a machine with no tmux draws the pane's own part alone", () => {
+  // The terminal bindings are packaged, but a person who wants none of them says
+  // so with an empty list: the pane's own controls and the prompt tips stand,
+  // and the heading over a part with no rows is not drawn.
+  const quiet = options({ keys: { ...DEFAULT_KEYS, tmuxTips: [] } });
+  const found = group(paneFrom(snapshot(), quiet), "Keys");
+  const headings = found.rows.flatMap((row) => (row.before ?? []).map((slot) => slot.text));
+  assert.deepEqual(headings, [PANE_HEADING]);
+  assert.equal(found.rows.some((row) => DEFAULT_KEYS.tmuxTips.includes(row.title)), false);
 });
 
 test("tips turned off leaves the bindings standing", () => {
@@ -1554,6 +1836,12 @@ test("tips turned off leaves the bindings standing", () => {
   const found = group(paneFrom(snapshot(), quiet), "Keys");
   assert.deepEqual(found.rows.map((row) => row.title).slice(0, 4),
                    [DEFAULT_KEYS.close, DEFAULT_KEYS.collapse, DEFAULT_KEYS.expand, "1-9"]);
+  // Both tip parts go with the tips, not only the prompt's: the terminal's
+  // bindings under their headless label would be a second list a person who
+  // turned the tips off never asked for.
+  assert.equal(found.rows.length, 4);
+  assert.equal(found.rows.some((row) => row.before?.some((slot) => slot.text === TMUX_HEADING)),
+               false);
   assert.deepEqual(found.summary, [{ text: "4 keys" }, { text: "  tips off", dim: true }]);
 });
 
@@ -1641,8 +1929,10 @@ test("the pane renders with only Box and Text from any snapshot", () => {
 /** What a press asked for, recorded in place of the entry that would act on it. */
 function recorder() {
   const done: { copied: [string, string][]; refused: string[]; replied: [string, string][];
-                 resent: string[]; cleared: number; unread: string[] } =
-    { copied: [], refused: [], replied: [], resent: [], cleared: 0, unread: [] };
+                 resent: string[]; cleared: number; unread: string[]; focused: string[];
+                 sections: (string | undefined)[] } =
+    { copied: [], refused: [], replied: [], resent: [], cleared: 0, unread: [], focused: [],
+      sections: [] };
   const actions = {
     copy: (text: string, what: string) => { done.copied.push([text, what]); },
     refuse: (why: string) => { done.refused.push(why); },
@@ -1650,6 +1940,8 @@ function recorder() {
     resend: (job: { id: string }) => { done.resent.push(job.id); },
     clearAnswered: () => { done.cleared += 1; },
     clearUnreadable: (job: { id: string }) => { done.unread.push(job.id); },
+    focus: (filter: string, section?: string) => { done.focused.push(filter);
+                                                   done.sections.push(section); },
   };
   return { done, actions };
 }
@@ -1961,12 +2253,13 @@ test("finished jobs are drawn quiet under the live ones, newest first, without a
   const finished = (id: string, since: number) => ({ ...LIVE, id, name: "done " + id, state: "done",
                                                      since, detail: "left word " + id });
   const pane = paneFrom(snapshot({ roster: roster([finished("old", NOW - 7200), LIVE,
-                                                   finished("new", NOW - 60)]) }), options());
+                                                   finished("new", NOW - 60)]) }),
+                        options({ expandedGroups: { "sessions.done": true } }));
   const sessions = group(pane, "Background sessions");
-  assert.deepEqual(sessions.rows.map((row) => row.title), ["Working on it", "done new", "done old"]);
-  const quiet = sessions.rows[1];
+  assert.deepEqual(sessions.rows.map((row) => row.title), ["Working on it", "2 done", "done new", "done old"]);
+  const quiet = sessions.rows[2];
   assert.equal(quiet?.dim, true);
-  assert.equal(quiet?.press, undefined);
+  assert.equal(quiet?.press?.key, "fleet.job.primary.new");
   assert.equal(quiet?.bar, undefined);
   assert.deepEqual(quiet?.slot, [{ text: "done", dim: true }]);
   assert.equal(quiet?.meta.some((slot) => slot.text === " · finished 1m ago"), true);
@@ -2038,7 +2331,7 @@ test("a worktree state is drawn in the tone the theme picks for it", () => {
                                                   worktrees: [{ ...TREE, state: "held" } as never] } }),
                           options(theme ? { theme } : {}));
     const row = group(pane, "Worktrees").rows[0];
-    return [row?.lines?.[0]?.slots[0]?.color, row?.slot?.[0]?.color];
+    return [row?.before?.[0]?.color, row?.slot?.[0]?.color];
   };
   assert.deepEqual(drawn(), ["warning", "warning"]);
   assert.deepEqual(drawn(themeFrom({ worktrees: { held: "failure" } })), ["error", "error"]);
@@ -2064,10 +2357,11 @@ test("a worktree says what happens to it next, in the words the last pane used",
                                                   worktrees: [{ ...TREE, ...change } as never] } }),
                           options());
     const row = group(pane, "Worktrees").rows[0];
-    assert.equal(row?.lines?.[0]?.slots[0]?.text, words);
+    const shown = [row?.before?.[0]?.text, row?.lines?.[0]?.slots[0]?.text].filter(Boolean);
+    assert.equal(shown.join(" "), words);
     // Merged and preserved trees are said quietly; the rest in their own color.
     const quiet = change.state === "merged" || change.state === "preserved";
-    assert.equal(row?.lines?.[0]?.slots[0]?.dim === true, quiet, words);
+    assert.equal(row?.before?.[0]?.dim === true, quiet, words);
   }
   assert.equal(worktreeNextStep({ ...TREE, state: "active" } as never), "in use");
   assert.equal(worktreeOwnerNote({ ...TREE, change_owner: "x", change_updated_at: NOW - 59 } as never, NOW),
@@ -2086,13 +2380,29 @@ test("a worktree's owner, error and branch are masked like anything a session wr
   for (const leak of ["org_ABC123", "abc123def456", "loc_XYZ789"]) {
     assert.equal(values.some((value) => value.includes(leak)), false, leak);
   }
-  assert.equal(values.some((value) => value.includes("in use last moved 5m ago by [masked]")), true);
+  assert.ok(values.includes("in use"));
+  assert.ok(values.includes("last moved 5m ago by [masked]"));
   assert.equal(values.some((value) => value.includes("could not check: git failed, [masked]")), true);
   assert.equal(worktreeOwnerNote(trees[0] as never, NOW), " last moved 5m ago by [masked]");
   for (const row of group(pane, "Worktrees").rows) {
     row.press?.onPress();
   }
   assert.deepEqual(done.refused, ["no cleanup for broken: git failed, [masked]"]);
+});
+
+test("a known-state worktree row masks a probe error in its own words", () => {
+  // A merged tree can carry a warning from the holder or archive check. Its
+  // state is known, so the row draws the error itself rather than the unknown
+  // state's next step, and the error is masked there too.
+  const secret = "token: abc123def456";
+  const tree = { ...TREE, name: "merged", path: "/w/m", state: "merged", merged: true,
+                 error: "could not tell whether a copy is archived, " + secret };
+  const pane = paneFrom(snapshot({ worktrees: { state: "ready", errors: [],
+                                                worktrees: [tree] as never } }), options());
+  const values = texts(pane);
+  assert.equal(values.some((value) => value.includes("abc123def456")), false);
+  assert.equal(values.some((value) =>
+    value.includes("could not tell whether a copy is archived, [masked]")), true);
 });
 
 test("a worktree with no safe cleanup line says to clean it by hand, with nothing to press", () => {
@@ -2107,8 +2417,8 @@ test("a worktree with no safe cleanup line says to clean it by hand, with nothin
                                                 worktrees: trees as never } }), options({ actions }));
   const rows = group(pane, "Worktrees").rows;
   // The note stands where the press would be offered, and the press is gone.
-  assert.equal(rows[0]?.lines?.[0]?.slots[0]?.text, "no changes yet; " + note);
-  assert.equal(rows[1]?.lines?.[0]?.slots[0]?.text, "in use; " + note + " [masked]");
+  assert.equal(rows[0]?.before?.[0]?.text, "no changes yet; " + note);
+  assert.equal(rows[1]?.before?.[0]?.text, "in use; " + note + " [masked]");
   assert.deepEqual(rows.map((row) => row.press), [undefined, undefined]);
   // Drawn: the words are there, masked, and nothing on the row is a control.
   for (const row of rows) {
@@ -2132,7 +2442,7 @@ test("a worktree copies its cleanup line, or says why it has none", () => {
                                                 worktrees: trees as never } }), options({ actions }));
   const rows = group(pane, "Worktrees").rows;
   assert.deepEqual(rows.map((row) => row.press?.key),
-                   ["fleet.worktree./w/lane", "fleet.worktree./w/b", "fleet.worktree./w/d",
+                   ["fleet.worktree./w/b", "fleet.worktree./w/lane", "fleet.worktree./w/d",
                     "fleet.worktree./w/p"]);
   for (const row of rows) {
     row.press?.onPress();
@@ -2156,7 +2466,7 @@ test("a worktree whose merge is unknown is drawn as neither and offers no cleanu
                                                 worktrees: trees as never } }), options({ actions }));
   const rows = group(pane, "Worktrees").rows;
   assert.deepEqual(rows.map((row) => row.slot?.[0]?.text), ["unknown", "unknown"]);
-  assert.equal(rows[0]?.lines?.[0]?.slots[0]?.text,
+  assert.equal(rows[0]?.before?.[0]?.text,
                "could not check: cannot tell whether feat/x is merged into main: git merge-base exited 128");
   for (const row of rows) {
     const words = renderedText(renderRow(row, 120, NARROW_AT)).join("");
@@ -2362,8 +2672,7 @@ test("a session card is words, not a band across the card", () => {
   const steps = group(paneFrom(snapshot({
     roster: roster([{ ...LIVE, agent: agent(timeline, { done: 3, total: 6, phase: "Design" }) }]) }),
     options()), "Background sessions").rows[0];
-  const figures = [...(steps?.figures ?? []), ...(steps?.meta ?? [])].map((cell) => cell.text);
-  assert.equal(figures.some((text) => text.includes("3 / 6 steps")), true);
+  assert.ok(steps?.lines?.some(line => line.slots.some(cell => cell.text.includes("3 / 6 steps"))));
 });
 
 test("a section keeps the place configuration gave it, whatever it holds", () => {
@@ -2901,4 +3210,688 @@ test("an explicit ask draws a section that is empty and set to hide while empty"
   assert.equal(drawn({ sections: switchedOffToo, viewSection: "warnings" }), true);
   // A standing filter still narrows what is drawn: the section holds none of its rows.
   assert.equal(drawn({ putAway: { warnings: false }, focus: "failed" }), false);
+});
+
+test("pane project and branch displays mask credential-shaped names", () => {
+  const secret = "token=abc12345";
+  const root = "/projects/" + secret;
+  const built = paneFrom(snapshot({
+    prs: { state: "ready", errors: [], prs: [{ ...PULL, repo: "owner/org_12345", repo_display: "owner/[masked]", branch: secret }] },
+    worktrees: { state: "ready", errors: [], worktrees: [{
+      ...TREE, path: root + "/lane", project_root: root,
+      cleanup_command: "clean --worktree " + root + "/lane",
+    }] },
+    load: { state: "ready", sampled_at: NOW, total: 1, errors: [], processes: [{
+      ...PROCESS, project: secret, project_root: root,
+    }] },
+  }), options({ sectionOrder: ["prs", "worktrees", "load"] }));
+  const pull = group(built, "Pull requests").rows[0];
+  const worktree = group(built, "Worktrees").rows[0];
+  const load = group(built, "Load").rows[0];
+  assert.equal(pull?.meta[0]?.text, "[masked]");
+  assert.equal(pull?.project?.root, "owner/[masked]");
+  assert.equal(pull?.note?.text, "owner/[masked]");
+  assert.equal(pull?.link, "https://github.com/owner/org_12345/pull/7");
+  assert.equal(pull?.details?.find((slot) => slot.text.startsWith("branch "))?.text, "branch [masked]");
+  assert.equal(worktree?.project?.root, "/projects/[masked]");
+  assert.deepEqual(worktree?.details?.map((slot) => slot.text), [
+    "path /projects/[masked]", "project root /projects/[masked]",
+    "clean --worktree /projects/[masked]",
+  ]);
+  assert.equal(load?.meta[0]?.text, "[masked]");
+  assert.equal(load?.note?.text, "/projects/[masked]");
+  const pacer = group(pacerPane(pacerReading({ slots: [
+    { slot: 0, busy: true, pid: 42, repo: "lane", project: secret, startedAt: NOW },
+  ] })), "Pacer");
+  assert.equal(pacer.rows.find((row) => row.key === "pacer.slot:0")?.lead?.[0]?.text, "[masked]");
+});
+
+test("a pull's project heading masks what it draws and a blank name is no project", () => {
+  // The display the reader hands over is masked already, and the heading masks
+  // again rather than trusting it. A name of spaces alone is the unnamed model
+  // written another way: it joins the no-project group instead of starting one.
+  const built = paneFrom(snapshot({
+    prs: { state: "ready", errors: [], prs: [
+      { ...PULL, number: 1, repo: "owner/org_12345", repo_display: "owner/org_12345" },
+      { ...PULL, number: 2, repo: "   ", repo_display: undefined },
+      { ...PULL, number: 3, repo: "", repo_display: undefined },
+    ] },
+  }), options({ sectionOrder: ["prs"] }));
+  const rows = group(built, "Pull requests").rows;
+  const roots = rows.map((row) => row.project?.root);
+  assert.equal(roots.includes("owner/org_12345"), false);
+  assert.ok(roots.includes("owner/[masked]"));
+  const unnamed = rows.filter((row) => row.project?.root === "no project");
+  assert.equal(unnamed.length, 2);
+  assert.deepEqual(unnamed.map((row) => row.project?.count), [2, 2]);
+});
+
+test("pacer keeps worktree suffixes that distinguish two runs", () => {
+  const section = group(pacerPane(pacerReading({ slots: [
+    { slot: 0, busy: true, pid: 41, repo: "worktree-abcdef12-one", project: "repo", startedAt: NOW },
+    { slot: 1, busy: true, pid: 42, repo: "worktree-abcdef12-two", project: "repo", startedAt: NOW },
+  ] })), "Pacer");
+  const labels = section.rows.filter((row) => row.key?.startsWith("pacer.slot:"))
+    .map((row) => renderedText(renderRow(row, 120, NARROW_AT)).join(" "));
+  assert.equal(labels.length, 2);
+  assert.match(labels[0] ?? "", /agent abcdef12-one/);
+  assert.match(labels[1] ?? "", /agent abcdef12-two/);
+});
+
+test("a load command masks its arguments in the row title and details", () => {
+  const command = "/tools/example --token=synthetic42";
+  const built = paneFrom(snapshot({
+    load: { state: "ready", sampled_at: NOW, total: 1, errors: [],
+            processes: [{ ...PROCESS, command }] },
+  }), options({ sectionOrder: ["load"] }));
+  const row = group(built, "Load").rows[0];
+  assert.equal(row?.title, "example --[masked]");
+  assert.equal(row?.details?.[0]?.text, "command /tools/example --[masked]");
+});
+
+test("whitespace-only project names draw the no project label", () => {
+  const blank = "   ";
+  const built = paneFrom(snapshot({
+    roster: { state: "ready", jobs: [{ ...JOB, project: blank }], interactive: {},
+              errors: [], providers: {}, sources: { jobs: "ready", interactive: "ready" } },
+    worktrees: { state: "ready", errors: [], worktrees: [
+      { ...TREE, project_root: blank }, { ...TREE, path: "/w/other" },
+    ] },
+    prs: { state: "ready", errors: [], prs: [{ ...PULL, repo: "owner/example", repo_display: blank }] },
+    load: { state: "ready", sampled_at: NOW, total: 1, errors: [],
+            processes: [{ ...PROCESS, project: blank }] },
+  }), options());
+  assert.equal(group(built, "Background sessions").rows[0]?.meta[0]?.text, "no project · Provider A");
+  assert.equal(group(built, "Worktrees").rows[0]?.project?.root, "no project");
+  assert.deepEqual(group(built, "Worktrees").rows.map((row) => row.project?.count), [2, 2]);
+  assert.equal(group(built, "Pull requests").rows[0]?.project?.root, "no project");
+  assert.equal(group(built, "Load").rows[0]?.meta[0]?.text, "no project");
+});
+
+test("pane session metadata, command details and slot names mask raw reader text", () => {
+  const secret = "token=fixture12345";
+  const built = paneFrom(snapshot({
+    session: { state: "ready", model: secret, modelName: secret, outputStyle: secret,
+               version: secret, parameters: { effort: secret, thinking: secret }, absent: [], errors: [] },
+    roster: { ...snapshot().roster, state: "ready", jobs: [{
+      ...JOB, session_id: secret, attach_command: "open " + secret,
+      fan: [{ kind: "shell", label: "cmd " + secret, startedAt: NOW * 1000 }],
+    }] },
+    pacer: pacerReading({ slots: [
+      { slot: 1, name: secret, busy: true, pid: 42, repo: "example", startedAt: NOW },
+    ] }),
+  }), options());
+  const current = group(built, "This session").rows[0];
+  assert.equal(current?.title, "[masked]");
+  for (const word of [...current!.meta, ...current!.slot]) {
+    assert.ok(word.text.includes("[masked]"), word.text);
+  }
+  const job = group(built, "Background sessions").rows[0]!;
+  assert.ok(job.details?.some((slot) => slot.text === "open [masked]"));
+  assert.ok(job.meta.some((slot) => slot.text.includes("session [masked]")));
+  assert.equal(shortCommand("cmd " + secret), "cmd [masked]");
+  assert.equal(group(built, "Pacer").rows.find((row) => row.key === "pacer.slot:1")?.title, "[masked]");
+});
+
+test("a suggestion cut by its reader displays the masked text and copies the original", () => {
+  const { done, actions } = recorder();
+  const built = snapshotFrom({ roster: roster([{ ...JOB, suggested_reply: "token=f",
+    suggested_reply_display: "[masked" }]) }, NOW);
+  const row = group(paneFrom(built, options({ actions })), "Background sessions").rows[0]!;
+  const suggestion = row.lines![0]!;
+  assert.equal(suggestion.slots[1]?.text, "[masked");
+  suggestion.press?.onPress();
+  assert.equal(done.copied[0]?.[0], "token=f");
+});
+
+test("configured section titles and legends are masked when displayed", () => {
+  const opts = options();
+  const pane = paneFrom(snapshot(), { ...opts, sections: { ...opts.sections,
+    sessions: { visible: true, collapsed: false, title: "token=fixture12345", legend: "token=fixture12345" },
+  } });
+  assert.equal(group(pane, "[masked]").legend, "[masked]");
+  assert.equal(pane.picker?.find((item) => item.name === "sessions")?.title, "[masked]");
+});
+
+test("worktrees prioritize probe failures and decisions and state each shared reason once", () => {
+  const left = "/a/repo";
+  const right = "/z/repo";
+  const tree = (name: string, root: string | undefined, change: Record<string, unknown> = {}) =>
+    ({ ...TREE, name, branch: "feat/" + name, path: "/lanes/" + name, project_root: root, ...change });
+  const trees = [
+    tree("left-live", left), tree("busy-one", right, { state: "held", held: true, error: "held by vim" }),
+    tree("other-live", right), tree("unknown-root", undefined),
+    tree("recheck", right, { recheck_error: "comparison timed out", checked_at: NOW - 60 }),
+    tree("busy-two", right, { state: "held", held: true, error: "held by vim" }),
+    tree("bad-archive", right, { state: "unknown", archived: null, error: "archive read failed" }),
+  ];
+  const built = paneFrom(snapshot({ worktrees: { state: "ready", errors: [], worktrees: trees as never } }),
+                         options({ sectionOrder: ["worktrees"] }));
+  const rows = group(built, "Worktrees").rows;
+  assert.deepEqual(rows.slice(0, 5).map(row => row.title),
+                   ["recheck", "bad-archive", "other-live", "busy-one", "busy-two"]);
+  assert.deepEqual(rows.map(row => row.project?.count), [5, 5, 5, 5, 5, 1, 1]);
+  assert.deepEqual(new Set(rows.map(row => row.project?.root)), new Set([right, left, "no project"]));
+  const words = texts(built);
+  for (const [reason, first, last] of [["comparison timed out", "recheck", "recheck"],
+                                       ["archive read failed", "bad-archive", "bad-archive"],
+                                       ["held by vim", "busy-one", "busy-two"]]) {
+    const hits = words.filter(word => word.includes(reason!));
+    assert.equal(hits.length, 1, reason);
+    assert.ok(words.indexOf(hits[0]!) < words.indexOf(first!), reason);
+    assert.ok(words.indexOf(first!) <= words.indexOf(last!));
+  }
+  for (const item of trees) assert.ok(words.some(word => word.includes(item.branch)), item.branch);
+});
+
+test("worktree cleanup remains attached to each distinct identity and refuses a held or stale checkout", () => {
+  const { done, actions } = recorder();
+  const row = (id: string, extra = {}) => ({ ...TREE, name: "same name", path: "/w/" + id,
+                                             cleanup_command: "clean " + id, ...extra });
+  const trees = [row("a"), row("b"), row("c", { state: "held", held: true }),
+                 row("d", { recheck_error: "timed out" }), row("e", { merged: null }), row("a")];
+  const built = paneFrom(snapshot({ worktrees: { state: "ready", errors: [], worktrees: trees as never } }),
+                         options({ actions }));
+  const worktrees = group(built, "Worktrees");
+  assert.equal(worktrees.observed, 5);
+  assert.equal(new Set(worktrees.rows.map(item => item.press?.key)).size, 5);
+  for (const item of worktrees.rows) item.press?.onPress();
+  assert.deepEqual(done.copied.map(value => value[0]), ["clean a", "clean b"]);
+  assert.equal(done.refused.length, 3);
+  for (const item of worktrees.rows.filter(item => ["/w/c", "/w/d", "/w/e"]
+    .includes(item.press?.key.slice("fleet.worktree.".length) ?? ""))) {
+    assert.ok(item.details?.every(slot => !slot.text.startsWith("clean ")));
+  }
+});
+
+test("dirty and unconfirmed merged worktrees refuse obsolete cleanup commands", () => {
+  for (const merge_evidence of ["local-changes", "unconfirmed"]) {
+    const { actions, done } = recorder();
+    const built = paneFrom(snapshot({ worktrees: { state: "ready", errors: [], worktrees: [
+      { ...TREE, state: "merged", merged: true, merge_evidence },
+    ] } }), options({ actions }));
+    const row = group(built, "Worktrees").rows[0]!;
+    assert.equal(row.title, TREE.name);
+    assert.ok(!row.details?.some(slot => slot.text.includes(TREE.cleanup_command)));
+    row.press?.onPress();
+    assert.deepEqual(done.copied, []);
+    assert.equal(done.refused.length, 1);
+  }
+});
+
+test("only confirmed finished worktrees fold and opening them preserves project counts and actions", () => {
+  const { done, actions } = recorder();
+  const root = "/projects/example";
+  const tree = (name: string, extra: Record<string, unknown>) =>
+    ({ ...TREE, name, path: "/w/" + name, project_root: root, cleanup_command: "clean " + name, ...extra });
+  const finished = tree("landed", { state: "merged", merged: true, change_state: "MERGED" });
+  const reading = snapshot({ worktrees: { state: "ready", errors: [], worktrees: [
+    finished, finished, tree("no-changes", { state: "merged", merged: true }),
+    tree("saved", { state: "preserved", archived: true }),
+    tree("old", { state: "merged", merged: true, change_state: "MERGED", recheck_error: "read failed" }),
+  ] as never } });
+  const presses: string[] = [];
+  const built = (expandedGroups = {}) => group(paneFrom(reading, options({
+    actions, onPress: key => presses.push(key), expandedGroups,
+  })), "Worktrees");
+  const folded = built();
+  assert.equal(folded.observed, 4);
+  assert.deepEqual(new Set(folded.rows.map(row => row.title)), new Set(["no-changes", "saved", "old", "1 merged"]));
+  const control = folded.rows.find(row => row.title === "1 merged")!;
+  assert.equal(control.project?.root, root);
+  assert.equal(control.project?.count, 4);
+  control.press?.onPress();
+  assert.deepEqual(presses, [control.press?.key]);
+  const expanded = built({ [presses[0]!.slice("fleet.subgroup.".length)]: true });
+  const landed = expanded.rows.find(row => row.title === "landed")!;
+  assert.equal(landed.state, "merged");
+  assert.equal(landed.project?.count, 4);
+  assert.ok(landed.before?.some(slot => slot.text.includes("next daily prune")));
+  landed.press?.onPress();
+  assert.deepEqual(done.copied.map(value => value[0]), ["clean landed"]);
+});
+
+test("Needs you groups shared failures once and keeps each question and attach target", () => {
+  const { done, actions } = recorder();
+  const one = { ...LIVE, id: "shared", name: "Same name", state: "failed", reason: "Model unavailable",
+                detail: "Retry in another region", attach_command: "attach first" };
+  const two = { ...one, provider: "other", state: "error", attach_command: "attach second" };
+  const jobs = [LIVE, one, { ...JOB, id: "wait" }, two, one, { ...LIVE, id: "boot", state: "starting" }];
+  const section = group(paneFrom(snapshot({ roster: roster(jobs) }), options({ actions, fields: true })),
+                        "Background sessions");
+  assert.equal(section.observed, 5);
+  assert.deepEqual(section.rows.map(row => row.state), ["failed", "error", "blocked", "working", "starting"]);
+  assert.deepEqual(section.rows.flatMap(row => row.before?.map(slot => slot.text) ?? []),
+                   ["Needs you", "Model unavailable", "Working", "starting"]);
+  assert.equal(section.rows[0]?.detail, "Retry in another region");
+  assert.equal(section.rows[2]?.detail, JOB.needs);
+  assert.equal(new Set(section.rows.map(row => row.key)).size, 5);
+  for (const row of section.rows.slice(0, 2)) row.press?.onPress();
+  assert.deepEqual(done.copied.map(pair => pair[0]), ["attach first", "attach second"]);
+  section.rows[2]?.field?.onSubmit("yes");
+  assert.deepEqual(done.replied, [["wait", "yes"]]);
+});
+
+test("session folds count unique outcomes before the row budget and keep both expansions reachable", () => {
+  const stopped = { ...LIVE, id: "s", name: "Stopped run", state: "stopped" };
+  const cancelled = { ...LIVE, id: "c", name: "Cancelled run", state: "cancelled" };
+  const read = snapshot({ roster: roster([stopped, LIVE, stopped, cancelled, JOB]) });
+  const draw = (open: boolean, more: boolean) => group(paneFrom(read, options({
+    sections: { sessions: { visible: true, collapsed: false, maxRows: 1 } },
+    expandedGroups: { "sessions.done": open }, shownAll: { sessions: more },
+  })), "Background sessions");
+  const closed = draw(false, false);
+  assert.equal(closed.observed, 4);
+  assert.deepEqual(closed.rows.map(row => row.title), [JOB.name, "1 more", "2 done"]);
+  assert.deepEqual(draw(false, true).rows.map(row => row.title), [JOB.name, LIVE.name, "2 done"]);
+  assert.deepEqual(draw(true, true).rows.slice(-2).map(row => row.state), ["stopped", "cancelled"]);
+});
+
+test("session columns ignore name length, keep the next step and fraction below, and identify missing spend", () => {
+  const long = "long-session-".repeat(100) + "tail";
+  const priced = { ...LIVE, name: long, agent: { state: "ready", costUsd: 7.64,
+    costSource: "host", steps: { done: 1, total: 4, phase: "Merge next" } } };
+  const unknown = { ...LIVE, id: "old", name: "Unpriced run", started_at: NOW - 150000,
+                    agent: { state: "ready", contextTokens: 50 } };
+  const draw = (jobs: unknown[]) => group(paneFrom(snapshot({ roster: roster(jobs) }), options()),
+                                         "Background sessions");
+  const both = draw([priced, unknown]);
+  assert.equal(both.rows[0]?.title, long);
+  assert.ok(both.summary.some(slot => slot.text.includes("$7.64+")));
+  assert.ok(both.notes?.flat().some(slot => slot.text.includes("Unpriced run")));
+  assert.deepEqual(both.rows[0]?.figures?.map(slot => slot.width),
+                   both.rows[1]?.figures?.map(slot => slot.width));
+  assert.deepEqual(both.rows[0]?.figures?.map(slot => slot.width),
+                   draw([{ ...priced, name: "Short" }, unknown]).rows[0]?.figures?.map(slot => slot.width));
+  assert.match(both.rows[0]?.figures?.[0]?.text ?? "", /10m/);
+  assert.equal(both.rows[0]?.figures?.[1]?.text, "$7.64");
+  const below = both.rows[0]?.lines?.flatMap(line => line.slots.map(slot => slot.text)).join(" ") ?? "";
+  assert.match(below, /Merge next/);
+  assert.match(below, /1 \/ 4 steps/);
+  const absent = both.rows[1]?.lines?.flatMap(line => line.slots.map(slot => slot.text)).join(" ") ?? "";
+  assert.doesNotMatch(absent, /%|\d+ \/ \d+/);
+});
+
+test("focused sessions keep their state heading and equal reason even when the first member is filtered", () => {
+  const read = snapshot({ roster: roster([{ ...LIVE, id: "first", state: "failed", reason: "Shared issue" },
+                                         { ...JOB, reason: "Shared issue" }]) });
+  const focused = group(paneFrom(read, options({ focus: "waiting" })), "Background sessions");
+  assert.deepEqual(focused.rows[0]?.before?.map(slot => slot.text), ["Needs you", "Shared issue"]);
+  assert.equal(focused.rows[0]?.detail, JOB.needs);
+  assert.equal(focused.observed, 2);
+});
+
+test("an incomplete per-model cost names its session beside the partial heading spend", () => {
+  const priced = { ...LIVE, agent: { state: "ready", costUsd: 7.64, costSource: "floor",
+    models: [{ model: "priced-model", turns: 1, costUsd: 7.64 }, { model: "unpriced-model", turns: 1, costUsd: null }] } };
+  const section = group(paneFrom(snapshot({ roster: roster([priced]) }), options()), "Background sessions");
+  assert.ok(section.summary.some(slot => slot.text.includes("$7.64+")));
+  assert.ok(section.notes?.flat().some(slot => slot.text.includes(LIVE.name)));
+});
+
+test("elapsed time on an ended session without transcript figures stops when it entered its final state", () => {
+  const ended = { ...LIVE, state: "cancelled", started_at: NOW - 600, since: NOW - 300 };
+  const draw = (now: number) => group(paneFrom(snapshot({ roster: roster([ended]) }),
+    options({ now, expandedGroups: { "sessions.done": true } })), "Background sessions");
+  assert.equal(draw(NOW).rows.at(-1)?.figures?.[0]?.text, "5m 0s");
+  assert.equal(draw(NOW + 7200).rows.at(-1)?.figures?.[0]?.text, "5m 0s");
+});
+
+test("equal figure-read failures appear above the affected working sessions only once", () => {
+  const agent = { state: "failed", reason: "Transcript unreadable" };
+  const read = snapshot({ roster: roster([{ ...LIVE, agent }, { ...LIVE, id: "second", agent }]) });
+  const rows = group(paneFrom(read, options()), "Background sessions").rows;
+  const reasons = rows.flatMap(row => [...(row.before ?? []), ...(row.note ? [row.note] : [])]);
+  assert.deepEqual(reasons.map(slot => slot.text), ["Working", "Figures unreadable: Transcript unreadable."]);
+  assert.equal(rows.length, 2);
+});
+
+test("opening finished sessions shows a common reader refusal once and preserves their individual outcomes", () => {
+  const agent = { state: "unavailable", reason: "Transcript missing" };
+  const rows = group(paneFrom(snapshot({ roster: roster([
+    { ...LIVE, id: "left", state: "stopped", agent, detail: "Left a note" },
+    { ...LIVE, id: "right", state: "cancelled", agent, detail: "Owner cancelled" },
+  ]) }), options({ expandedGroups: { "sessions.done": true } })), "Background sessions").rows.slice(1);
+  const reasons = rows.flatMap(row => [...(row.before ?? []), ...(row.note ? [row.note] : [])]);
+  assert.deepEqual(reasons.map(slot => slot.text), ["Figures unreadable: Transcript missing."]);
+  assert.deepEqual(rows.map(row => [row.state, row.detail]),
+                   [["stopped", "Left a note"], ["cancelled", "Owner cancelled"]]);
+});
+
+test("masked worktree labels do not merge distinct project or action identities", () => {
+  const names = ["org_123456", "org_654321"];
+  const reading = snapshotFrom({ worktrees: { state: "ready", worktrees: names.map((name, index) => ({
+    ...TREE, name: "[masked]", path: "/w/[masked]", project_root: "/projects/[masked]",
+    id: "checkout-" + index, project_id: "project-" + index, cleanup_command: "clean " + name,
+  })) } }, NOW);
+  const { done, actions } = recorder();
+  const built = paneFrom(reading, options({ actions, sectionOrder: ["worktrees"] }));
+  const rows = group(built, "Worktrees").rows;
+  assert.deepEqual(rows.map(row => row.project?.count), [1, 1]);
+  assert.equal(new Set(rows.map(row => row.press?.key)).size, 2);
+  assert.equal(texts(built).filter(text => text === "/projects/[masked]").length, 2);
+  for (const row of rows) row.press?.onPress();
+  assert.deepEqual(done.copied.map(copy => copy[0]), names.map(name => "clean " + name));
+
+  // A direct reading may still contain raw paths. Neither a fold nor a button
+  // should expose them in the keys the host receives.
+  const direct = paneFrom(snapshot({ worktrees: { state: "ready", errors: [], worktrees: names.map(name => ({
+    ...TREE, path: "/w/" + name, project_root: "/p/" + name,
+  })) } }), options());
+  const directRows = group(direct, "Worktrees").rows;
+  assert.equal(new Set(directRows.map(row => row.press?.key)).size, 2);
+  for (const row of directRows) {
+    for (const name of names) assert.equal(JSON.stringify(row).includes(name), false);
+  }
+});
+
+test("recorded agy and Codex usage survives the engine merge and reaches This session", (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "fleet-session-pane-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const project = join(folder, "projects", "sample");
+  const sessions = join(folder, "rollouts");
+  const day = join(sessions, "2024", "03", "04");
+  mkdirSync(project, { recursive: true });
+  mkdirSync(day, { recursive: true });
+  const use = (id: string, name: string, input: object) =>
+    ({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
+  const reply = (id: string, content: object) => ({ type: "user", message: { content: [
+    { type: "tool_result", tool_use_id: id, content: JSON.stringify(content) }] } });
+  const record = (type: string, payload: object) => ({ type, payload });
+  const writeRecords = (path: string, records: object[]) =>
+    writeFileSync(path, records.map((row) => JSON.stringify(row)).join("\n") + "\n");
+  writeRecords(join(project, "parent.jsonl"), [
+    use("a", "Bash", { command: "agy --output-format json" }),
+    reply("a", { model: "gemini-example", usage: { output_tokens: 11 } }),
+    use("b", "mcp__codex__codex", {}), reply("b", { threadId: "linked" }),
+  ]);
+  writeRecords(join(day, "rollout-linked.jsonl"), [
+    record("session_meta", { id: "linked" }),
+    record("turn_context", { model: "codex-example", turn_id: "turn" }),
+    record("token_usage_record", { thread_id: "linked", turn_id: "turn",
+      response_id: "answer", usage: { output_tokens: 29 } }),
+  ]);
+  const config = join(folder, "config.json");
+  writeFileSync(config, JSON.stringify({ providers: [{ id: "local", home: folder }],
+    sources: { statusline: { enabled: false, codexSessions: sessions } } }));
+  const { PYTHON } = process.env;
+  const run = spawnSync(PYTHON ?? (process.platform === "win32" ? "python" : "python3"),
+    [fileURLToPath(new URL("../plugins/llm-fleet/readers/snapshot.py", import.meta.url)),
+     "--config", config, "--session", "parent", "--only", "session"], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const documents = JSON.parse(run.stdout);
+  for (const engine of [null, { sessionId: "parent", state: "ready" }]) {
+    const merged = withSession(documents, engine) as ReaderDocuments;
+    const built = paneFrom(snapshotFrom(merged, NOW), options());
+    const rows = group(built, "This session").rows;
+    const screen = renderedText(renderPane(built)).join("\n");
+    for (const [model, count] of [["gemini-example", 11], ["codex-example", 29]]) {
+      const row = rows.find((line) => line.title.includes(String(model)));
+      assert.ok(row, String(model));
+      assert.match(JSON.stringify(row), new RegExp(String(count) + " out"));
+      assert.match(screen, new RegExp(String(count) + " out"));
+      for (const width of [50, 64, 72]) {
+        const narrow = renderedText(renderRow(row, width, 60)).join(" ");
+        assert.match(narrow, new RegExp(String(count) + " out"), "width " + width);
+      }
+    }
+  }
+  const foreign = withSession(documents, { sessionId: "another", state: "ready" }) as ReaderDocuments;
+  assert.doesNotMatch(JSON.stringify(snapshotFrom(foreign, NOW).session), /gemini-example|codex-example/);
+});
+
+test("usage rows mask recorded model names and reader reasons", () => {
+  // A model name and a reader's reason both come from a transcript, so both are
+  // masked before they are placed: a merchant identifier in either is the same
+  // leak the pane refuses everywhere else.
+  const card = {
+    state: "ready", totalUsd: null, complete: false, reason: null,
+    blocks: [{ provider: "Gemini (agy)", state: "ready", reason: "error at loc_example",
+               subtotalUsd: null, complete: false,
+               rows: [{ provider: "Gemini (agy)", model: "org_example", role: "org_example",
+                        agents: 1, calls: 2, tokens: { newInput: 100 }, measured: true,
+                        costUsd: null, complete: false }] }],
+  };
+  const built = snapshot({ session: { state: "ready", absent: [], parameters: {}, errors: [],
+                                       usageCard: card } });
+  const rows = group(paneFrom(built, options()), "This session").rows;
+  assert.equal(rows.find((row) => row.title === "Gemini (agy)")?.meta[0]?.text,
+               "error at [masked]");
+  const model = rows.at(-1);
+  assert.equal(model?.title, "[masked]");
+  assert.equal(model?.lead[0]?.text, "[masked]");
+});
+
+test("the needs-you inbox draws the band's items under the title and clears with them", () => {
+  const reading = snapshot({
+    roster: { state: "ready", jobs: [{ ...JOB, state: "blocked" }],
+              interactive: {}, errors: [], providers: {},
+              sources: { jobs: "ready", interactive: "empty" } },
+    prs: { state: "ready", prs: [{ ...PULL, checks: "fail" }], errors: [] },
+  });
+  const pane = paneFrom(reading, options());
+  assert.equal(pane.inbox?.count, 2);
+  assert.equal(pane.inbox?.state, "ready");
+  const text = allTexts(pane).join("\n");
+  assert.ok(text.includes("Needs you"), text);
+  assert.ok(text.includes("Review adapter behavior"), text);
+  assert.ok(text.includes("checks failing"), text);
+  // The title comes before the cards and the sections: the first thing read.
+  const lines = allTexts(pane);
+  assert.ok(lines.indexOf("Needs you") < lines.indexOf("Pull requests"), text);
+  // Dismissing both keys empties the inbox, and a successful empty reading
+  // says so in words rather than drawing a heading and no rows.
+  const cleared = paneFrom(reading, options({ dismissed: pane.inbox?.rows.map(
+    (row) => (row.key ?? "").replace("inbox:", "")) ?? [] }));
+  assert.equal(cleared.inbox?.count, 0);
+  const quiet = allTexts(cleared).join("\n");
+  assert.ok(quiet.includes("Nothing needs you"), quiet);
+  // A failed roster is not a quiet machine: the cause stands beside the count.
+  const broken = paneFrom(snapshot({
+    roster: { state: "unavailable", jobs: [], interactive: {}, providers: {},
+              sources: { jobs: "unavailable", interactive: "empty" },
+              errors: [{ source: "roster", reason: "helper exited 2" }] },
+  }), options());
+  assert.equal(broken.inbox?.state, "incomplete");
+  assert.ok(allTexts(broken).join("\n").includes("helper exited 2"),
+            allTexts(broken).join("\n"));
+});
+
+test("a press on an inbox row narrows the pane to the rows it came from", () => {
+  const { done, actions } = recorder();
+  const reading = snapshot({
+    roster: { state: "ready", jobs: [{ ...JOB, state: "blocked" }],
+              interactive: {}, errors: [], providers: {},
+              sources: { jobs: "ready", interactive: "empty" } },
+    prs: { state: "ready", prs: [{ ...PULL, checks: "fail" }], errors: [] },
+  });
+  const pane = paneFrom(reading, options({ actions }));
+  const rows = pane.inbox?.rows ?? [];
+  const failed = rows.find((row) => row.state === "failed");
+  const waiting = rows.find((row) => row.state === "waiting");
+  assert.ok(failed?.press !== undefined && waiting?.press !== undefined);
+  failed.press.onPress();
+  waiting.press.onPress();
+  // The press opens what the row counts, in the same filters the band's
+  // figures open: a failure narrows to failures, a wait to what waits.
+  assert.deepEqual(done.focused, ["failed", "waiting"]);
+  // A pane drawn without the action draws no press, rather than a dead one.
+  const still = paneFrom(reading, options());
+  assert.equal((still.inbox?.rows ?? []).some((row) => row.press !== undefined), false);
+});
+
+test("a press on an inbox row names the section the item came from, not only its state", () => {
+  // The rule is U2-02: a press shows the row it came from. An item about a
+  // worktree carries the state "waiting", and a pane narrowed to the rows that
+  // are waiting holds no worktree row at all, so the press landed on a view of
+  // sessions that could never contain it.
+  const { done, actions } = recorder();
+  const reading = snapshot({
+    worktrees: { state: "ready", errors: [], worktrees: [
+      { name: "lane", path: "/w/lane", branch: "task/lane", state: "preserved", merged: false,
+        archived: true, held: false, checked_at: NOW }] },
+  });
+  const pane = paneFrom(reading, options({ actions }));
+  const item = (pane.inbox?.rows ?? []).find((row) => row.press !== undefined);
+  assert.ok(item !== undefined, allTexts(pane).join("\n"));
+  item.press.onPress();
+  assert.deepEqual(done.focused, ["waiting"]);
+  // The section is the item's own, so the view that opens holds the row.
+  assert.deepEqual(done.sections, ["worktrees"]);
+  const view = paneFrom(reading, options({ viewSection: "worktrees" }));
+  assert.ok(allTexts(view).join("\n").includes("lane"));
+});
+
+test("the inbox and the headroom leave a narrowed pane and a one-section view", () => {
+  const reading = snapshot({
+    prs: { state: "ready", prs: [{ ...PULL, checks: "fail" }], errors: [] },
+  });
+  assert.equal(paneFrom(reading, options({ focus: "failed" })).inbox, undefined);
+  assert.equal(paneFrom(reading, options({ viewSection: "prs" })).inbox, undefined);
+  assert.equal(paneFrom(reading, options({ focus: "failed" })).headroom, undefined);
+});
+
+test("the headroom table keeps its columns at 40 cells and names each source", () => {
+  const reading = snapshot({
+    session: { state: "ready", absent: [], parameters: {}, errors: [],
+               fiveHourUsedPercent: 88, fiveHourResetsAt: NOW + 600 },
+  });
+  for (const width of [40, 100]) {
+    const pane = paneFrom(reading, options({ width }));
+    const drawn = allTexts({ ...pane });
+    const text = drawn.join("\n");
+    assert.ok(text.includes("Rate-limit headroom"), String(width) + ": " + text);
+    assert.ok(text.includes("12%"), String(width) + ": " + text);
+    assert.ok(text.includes("Host session usage"), String(width) + ": " + text);
+    assert.ok(text.includes("DeepSeek"), String(width) + ": " + text);
+    // Every line of the table is drawn inside the pane it was drawn in: a
+    // remaining share or a source cut off is a figure nobody can read.
+    const table = drawn.filter((line) => line.includes("Session usage")
+      || line.includes("No limit source") || line.includes("Rate-limit headroom")
+      || line.trim() === "12%");
+    assert.ok(table.length >= 4, String(width) + ": " + String(table.length));
+    for (const line of table) {
+      assert.ok(line.length <= width + 2, String(width) + ": " + line);
+    }
+  }
+});
+
+/** Every drawn string, and whether the row asks the host to wrap it rather than cutting it. */
+function stringsIn(value: unknown, found: { text: string; wraps: boolean }[] = []) {
+  if (typeof value !== "object" || value === null) {
+    return found;
+  }
+  const node = value as { type?: string; props?: Record<string, unknown>; children?: unknown };
+  // A card held out of the flow is not drawn until the pointer is on its row,
+  // so nothing it holds is a line the pane shows.
+  if (node.props?.display === "none") {
+    return found;
+  }
+  if (node.type === "Text" && Array.isArray(node.children)
+      && node.children.every((child: unknown) => typeof child === "string")) {
+    found.push({ text: (node.children as string[]).join(""),
+                 wraps: node.props?.wrap === "wrap" });
+  }
+  for (const child of Array.isArray(node.children) ? node.children : []) {
+    stringsIn(child, found);
+  }
+  const inner = node.props?.children;
+  if (Array.isArray(inner)) {
+    for (const child of inner) {
+      stringsIn(child, found);
+    }
+  }
+  return found;
+}
+
+test("at every width a row keeps its names whole, and cuts only between characters, marked", () => {
+  const WIDE = "Fix \u4fee\u590d the pane";
+  const WIDE_CUT = "Deploy \u4fee\u590d\u4fee\u590d\u4fee\u590d\u4fee\u590d\u4fee\u590d";
+  const MARKED = "Cafe\\u0301 build";
+  const LONG = "feature/unbroken-name-that-never-ends-anywhere-at-all-in-any-pane";
+  const BRANCH = "feature/unbroken-branch-name-that-never-ends-anywhere-at-all";
+  const reading = snapshot({
+    roster: { state: "ready", interactive: {}, errors: [], providers: {},
+              sources: { jobs: "ready", interactive: "empty" },
+              jobs: [{ ...JOB, id: "wide", name: WIDE, state: "working" },
+                     { ...JOB, id: "cut", name: WIDE_CUT, state: "working" },
+                     { ...JOB, id: "mark", name: MARKED, state: "working" },
+                     { ...JOB, id: "long", name: LONG, state: "working" }] },
+    worktrees: { state: "ready", errors: [], worktrees: [
+      { ...TREE, branch: BRANCH, project: null, project_root: null } as never] },
+  });
+  // The widths the design names, each with one cell taken off it, and the row
+  // stacking threshold on both sides of the cell it turns at.
+  for (const width of [19, 20, 39, 40, 59, 60, 99, 100]) {
+    const pane = paneFrom(reading, options({ width }));
+    for (const surface of ["terminal", "desktop"] as const) {
+      const drawn = stringsIn(renderPane(pane, surface));
+      const said = drawn.map((entry) => entry.text).join("\n");
+      for (const { text: line, wraps } of drawn) {
+        // What the layout cut is drawn inside the pane it was cut to: a wide
+        // glyph is two cells, and counting it as one overflows the line. A
+        // string the row asks the host to wrap is not a line, so it is not
+        // measured as one.
+        if (!wraps) {
+          assert.ok(cells(line) <= width, width + " " + surface + ": " + line);
+        }
+        // A cut lands between characters: nothing ends on half a pair or on a
+        // combining mark whose base it left behind.
+        assert.equal(/[\uD800-\uDBFF]$/.test(line), false, width + " " + surface + ": " + line);
+        assert.equal(/[\uDC00-\uDFFF]$/.test(line), false, width + " " + surface + ": " + line);
+        assert.equal(/[\u0300-\u036F]$/.test(line), false, width + " " + surface + ": " + line);
+      }
+      const at = (value: string): number => drawn.findIndex((entry) => entry.text.includes(value));
+      // The names that fit the narrowest pane are read whole at every width, in
+      // the order the rows stand.
+      const wideAt = at(WIDE);
+      const markedAt = at(MARKED);
+      assert.ok(wideAt >= 0, width + " " + surface + ": " + said);
+      assert.ok(markedAt > wideAt, width + " " + surface + ": " + said);
+      // A name longer than the pane is drawn whole where the host wraps it, and
+      // where the layout cuts it the cut is marked: a name is never shortened in
+      // silence, and a cut never lands inside a wide glyph.
+      const long = drawn.find((entry) => entry.text.includes("feature/unbroken-name"));
+      assert.ok(long !== undefined, width + " " + surface + ": " + said);
+      assert.ok(long.text === LONG || long.text.endsWith("..."),
+                width + " " + surface + ": " + long.text);
+      const cut = drawn.find((entry) => entry.text.includes("Deploy"));
+      assert.ok(cut !== undefined, width + " " + surface + ": " + said);
+      assert.ok(cut.text === WIDE_CUT || cut.text.endsWith("..."),
+                width + " " + surface + ": " + cut.text);
+      if (cut.text.endsWith("...") && cut.text !== WIDE_CUT) {
+        // The cut took a whole number of glyphs: what it kept, with the mark
+        // taken off, is the head of the name.
+        const kept = cut.text.slice(0, cut.text.length - 3);
+        assert.ok(WIDE_CUT.startsWith(kept), width + " " + surface + ": " + cut.text);
+        assert.ok(cells(cut.text) <= width, width + " " + surface + ": " + cut.text);
+      }
+      // A worktree's branch is drawn whole on the row that names it.
+      const branch = drawn.find((entry) => entry.text.includes("feature/unbroken-branch"));
+      assert.ok(branch !== undefined && branch.text.includes(BRANCH),
+                width + " " + surface + ": " + said);
+    }
+  }
+});
+
+test("the show-all press does not split a project from its own merged fold", () => {
+  // One project whose merged fold follows its own rows: a press spliced between
+  // them splits the project and draws its heading twice, so the press stands
+  // above the whole section instead.
+  const finished = { name: "gone", path: "/tmp/gone", branch: "fix/gone", state: "merged" as const,
+                     merged: true, merge_evidence: "finished" as const, change_state: "MERGED" as const,
+                     archived: true, held: false, cleanup_command: "", checked_at: NOW };
+  const pane = paneFrom(snapshot({
+    worktrees: { state: "ready", errors: [],
+                 worktrees: [...worktreesAtCeiling.worktrees, finished] },
+  }), options({ sections: { ...options().sections,
+                            worktrees: { visible: true, collapsed: false, maxRows: 1 } } }));
+  const worktrees = group(pane, "Worktrees");
+  const titles = worktrees.rows.map((row) => row.title);
+  assert.equal(titles[0], "3 more", titles.join(" | "));
+  // Every row carrying a project stands after the press, so the project is
+  // drawn whole under one heading.
+  const firstProjected = worktrees.rows.findIndex((row) => row.project !== undefined);
+  assert.equal(firstProjected > 0, true, titles.join(" | "));
+  assert.equal(worktrees.rows[titles.indexOf("1 merged")]?.project !== undefined, true);
 });

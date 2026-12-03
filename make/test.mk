@@ -1,4 +1,4 @@
-.PHONY: test test-full test-report test-impacted test-unit test-doc-format test-export test-config test-config-parity test-readers test-components test-components-drift test-typescript test-engine test-pane plugin-validate install-check test-ci test-export-roundtrip mutants mutants-measure
+.PHONY: test test-full test-report test-impacted test-unit test-doc-format test-export test-config test-readers test-components test-components-drift test-engine test-pane plugin-validate install-check test-ci test-export-roundtrip mutants mutants-measure
 
 test: ## Run the tests this change affects
 	.cits/test-impact.sh --tier commit --repo "$(CURDIR)"
@@ -23,11 +23,8 @@ test-doc-format: ## Run checker behavior and failure-path tests
 test-export: ## Run exporter safety and filesystem journeys
 	$(TEST_ENV) $(PYTHON) -m unittest discover -s tests -p '$(EXPORT_TEST_PATTERN)' -v
 
-test-config: ## Run the configuration contract, behavior, and parity suites
+test-config: ## Run the configuration contract, behavior, and fixture-corpus suites
 	$(TEST_ENV) $(PYTHON) tests/test_config_loader.py -v
-
-test-config-parity: ## Refuse unless both loaders agree on the shared fixture corpus
-	FLEET_CONFIG_REQUIRE_NODE=1 $(TEST_ENV) $(PYTHON) tests/test_config_loader.py -k FixtureParityTests -v
 
 .PHONY: test-readers
 test-readers: ## Run the reader suites against real stub commands, stores and files
@@ -59,6 +56,7 @@ test-components: ## Run the shared layout, pane view model, masking, and declare
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/layout.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/pressable.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/mask.test.ts
+	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/secret-shield.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/statusline.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/surface.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/pane.test.ts
@@ -69,6 +67,7 @@ test-components: ## Run the shared layout, pane view model, masking, and declare
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/vector.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/palette.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/band.test.ts
+	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/attention.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/speech.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/alerts.test.ts
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/sections.test.ts
@@ -100,18 +99,18 @@ statusline-demo: script-statusline-demo ## Draw the statusline lines from a payl
 
 test-components-drift: script-host-drift ## Refuse when the engine drops a declared primitive prop, reading the declaration it scaffolded here
 
-test-typescript: script-typescript-suite ## Run the TypeScript loader behavior suite
-
 test-engine: ## Run the plugin entry against a stub of the declared engine subset
 	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite components/llm-fleet.test.ts
 
-test-pane: ## Draw the pane through the host's own test kit; unavailable without HOST_CLI
+test-pane: ## Run the Fleet and Secret Shield suites through the host's test kit
 	@set -euo pipefail; test -n "$(HOST_CLI)" || { echo 'Unavailable: set HOST_CLI to the host command that runs a plugin suite.' >&2; exit 2; }
 	$(HOST_CLI) plugin test plugins/llm-fleet
+	$(HOST_CLI) plugin test plugins/secret-shield
 
 plugin-validate: ## Validate the plugin manifest, hooks, types contract and module types through the host, warnings failing; unavailable without HOST_CLI
 	@set -euo pipefail; test -n "$(HOST_CLI)" || { echo 'Unavailable: set HOST_CLI to the host command that validates a plugin.' >&2; exit 2; }
 	$(HOST_CLI) plugin validate --strict plugins/llm-fleet
+	$(HOST_CLI) plugin validate --strict plugins/secret-shield
 
 install-check: ## Validate the repository as the marketplace the install line names, through the host; unavailable without HOST_CLI
 	@set -euo pipefail; test -n "$(HOST_CLI)" || { echo 'Unavailable: set HOST_CLI to the host command that validates a marketplace.' >&2; exit 2; }
@@ -124,8 +123,6 @@ test-ci: ## Run all CI checks, including an isolated exported-tree round trip
 	@$(MAKE) test-components
 	@$(MAKE) test-components-drift HOST_DECLARATION_MAY_BE_ABSENT=1
 	@$(MAKE) test-engine
-	@$(MAKE) test-typescript
-	@$(MAKE) test-config-parity
 	@$(MAKE) build
 	@$(EXPORT_ROUNDTRIP)
 
@@ -138,6 +135,6 @@ test-export-roundtrip: ## Export the tree into a scratch folder, run its own che
 EXPORT_ROUNDTRIP = set -euo pipefail; trial=$$(mktemp -d); trap 'rm -rf "$$trial"' EXIT; \
 	  $(MAKE) export-check PUBLIC_TREE="$$trial/public" > "$$trial/preview.log"; \
 	  $(MAKE) export PUBLIC_TREE="$$trial/public" > "$$trial/export.log"; \
-	  FLEET_TS_JUNIT_DIR= FLEET_JUNIT_XML= $(MAKE) -C "$$trial/public" quality test-full test-readers test-components test-engine test-typescript test-config-parity build STATE_DIR="$$trial/state" JUNIT_XML=; \
+	  FLEET_TS_JUNIT_DIR= FLEET_JUNIT_XML= $(MAKE) -C "$$trial/public" quality test-full test-readers test-components test-engine build STATE_DIR="$$trial/state" JUNIT_XML=; \
 	  $(MAKE) -C "$$trial/public" export-check PUBLIC_TREE="$$trial/roundtrip" > "$$trial/roundtrip.log"; \
 	  echo 'Isolated export and round-trip validation passed.'

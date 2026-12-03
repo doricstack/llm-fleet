@@ -22,7 +22,7 @@ from .agents import bucket_layout, read_agent
 from .alerts import read_owned_json, reply_marker, state_root, write_json
 from .jobs import job_activity, job_entered_at, job_question, project_name, short_path
 from .rates import with_live_rates
-from .runtime import (CACHE_BYTES, ReaderFailure, child_environment, printable, read_bounded_json,
+from .runtime import (CACHE_BYTES, ReaderFailure, child_environment, clean_name, read_bounded_json,
                       resolve_command, run_json, shell_command, valid_job_id, write_private_json)
 
 
@@ -61,6 +61,8 @@ def _kept_answer(config: Mapping[str, Any], clock: float) -> dict[str, Any] | No
     document = read_bounded_json(path, CACHE_BYTES) if path is not None else None
     if not isinstance(document, Mapping):
         return None
+    if document.get("nameCharacters") != config["limits"]["nameCharacters"]:
+        return None
     at = document.get("at")
     kept = document.get("roster")
     if not isinstance(at, (int, float)) or not isinstance(kept, Mapping):
@@ -86,7 +88,8 @@ def _keep_answer(config: Mapping[str, Any], clock: float, result: Mapping[str, A
     if path is None:
         return
     try:
-        write_private_json(path, {"at": clock, "roster": dict(result)})
+        write_private_json(path, {"at": clock, "roster": dict(result),
+                                  "nameCharacters": config["limits"]["nameCharacters"]})
     except OSError:
         # A record that cannot be written costs the next read its command and
         # nothing else, which is not worth failing a reading over.
@@ -302,7 +305,10 @@ def _rows_to_jobs(rows: list[Any], provider: dict[str, Any], config: Mapping[str
     home = Path(provider["home"])
     limits = config["limits"]
     history = config["history"]
-    limit = int(limits["questionCharacters"])
+    # A name is drawn whole: the bound that fits a question into a row would cut
+    # a session, project or branch name in two, and two names that share a prefix
+    # would read as one. Names keep their own bound, far above any real one.
+    name_limit = int(limits["nameCharacters"])
     live: list[dict[str, Any]] = []
     finished: list[dict[str, Any]] = []
     for row in rows:
@@ -311,10 +317,10 @@ def _rows_to_jobs(rows: list[Any], provider: dict[str, Any], config: Mapping[str
         started = row.get("startedAt")
         job: dict[str, Any] = {
             "id": str(row.get("id", "")),
-            "name": printable(row.get("name") or row.get("id") or "unnamed")[:limit],
+            "name": clean_name(row.get("name") or row.get("id") or "unnamed", name_limit),
             "state": str(row.get("state") or "unknown"),
-            "cwd": short_path(row.get("cwd") or "", home),
-            "project": project_name(row.get("cwd"), limit),
+            "cwd": short_path(row.get("cwd") or "", home, name_limit),
+            "project": project_name(row.get("cwd"), name_limit),
             "started_at": started / 1000 if isinstance(started, (int, float)) else None,
             "provider": provider["id"],
             "label": provider["label"],
@@ -330,9 +336,14 @@ def _rows_to_jobs(rows: list[Any], provider: dict[str, Any], config: Mapping[str
             "activity": row.get("status") if row.get("status") in ("busy", "idle") else None,
         }
         job["attach_command"] = attach_command(list(config["commands"]["claude"]), home, job["id"])
+        if job["state"] in ("failed", "error"):
+            reason = row.get("reason")
+            if not isinstance(reason, str) or not reason:
+                reason = row.get("error")
+            job["reason"] = clean_name(reason, int(limits["questionCharacters"])) or None
         if job["state"] == "blocked":
-            job["needs"], job["suggested_reply"], job["needs_hash"] = job_question(
-                home, job["id"], limits)
+            (job["needs"], job["suggested_reply"], job["needs_hash"],
+             job["suggested_reply_display"]) = job_question(home, job["id"], limits)
             if job["needs_hash"] is not None and config.get("stateDir"):
                 job["reply"] = reply_marker(state_root(Path(config["stateDir"])), provider["id"], job["id"],
                                             job["session_id"], job["needs_hash"])
@@ -469,6 +480,7 @@ def read_providers(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
             except Exception:  # a damaged rate record leaves the shipped table
                 pass
         timeout = float(config["timeouts"]["commandSeconds"])
+        max_bytes = int(config["limits"]["commandOutputBytes"])
         policy = config["runtime"]["childEnvironment"]
         states = _previous_states(previous)
         jobs: list[dict[str, Any]] = []
@@ -478,7 +490,7 @@ def read_providers(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
             child = child_environment(policy, environment,
                                       CLAUDE_CONFIG_DIR=str(provider["home"]))
             try:
-                rows = run_json([*resolved, "agents", "--json", "--all"], child, timeout)
+                rows = run_json([*resolved, "agents", "--json", "--all"], child, timeout, max_bytes)
             except ReaderFailure as failure:
                 result["providers"][label] = {"state": "failed", "reason": str(failure)}
                 errors.append({"source": "jobs:" + label, "reason": str(failure)})

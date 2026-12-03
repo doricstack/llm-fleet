@@ -383,7 +383,7 @@ class NoHistoryTests(unittest.TestCase):
         # Both layers, because a glob that names one and drops the other would
         # run components and leave everything under config unrun.
         (self.root / "config").mkdir()
-        (self.root / "config" / "loader.test.ts").write_text("// suite\n", encoding="utf-8")
+        (self.root / "config" / "widget.test.ts").write_text("// suite\n", encoding="utf-8")
 
     def install_recorders(self) -> Path:
         """Stand-ins that write down what they were started with.
@@ -413,7 +413,7 @@ class NoHistoryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("  $ make test-report\n", result.stdout)
         self.assertIn("--suite components/a.test.ts", result.stdout)
-        self.assertIn("--suite config/loader.test.ts", result.stdout)
+        self.assertIn("--suite config/widget.test.ts", result.stdout)
         self.assertIn("  $ make doc-format\n", result.stdout)
         self.assertIn("no history", result.stdout)
         self.assertNotIn(NONE_AFFECTED, result.stdout)
@@ -430,7 +430,7 @@ class NoHistoryTests(unittest.TestCase):
         self.assertIn(("record.py", ("test-report",)), calls)
         self.assertIn(("record.py", ("doc-format",)), calls)
         suites = [entry["argv"][-1] for entry in self.ran(log) if "--suite" in entry["argv"]]
-        self.assertCountEqual(suites, ["components/a.test.ts", "config/loader.test.ts"])
+        self.assertCountEqual(suites, ["components/a.test.ts", "config/widget.test.ts"])
 
     @unittest.skipUnless(shutil.which("git"), "the case needs git to make a repository")
     def test_a_repository_with_no_commit_also_runs_the_whole_suite(self) -> None:
@@ -528,8 +528,8 @@ class SelectionTests(unittest.TestCase):
         # a case reads the selection a clone of this repository would make.
         shutil.copy2(FILE_SELECTOR, self.root / "scripts" / "test-select.py")
         self.write("components/one.test.ts", "// suite\n")
-        self.write("config/loader.ts", 'export const SCHEMA_NAME = "schema.json";\n')
-        self.write("config/loader.test.ts", 'import { SCHEMA_NAME } from "./loader.ts";\n')
+        self.write("config/widget.ts", 'export const SCHEMA_NAME = "schema.json";\n')
+        self.write("config/widget.test.ts", 'import { SCHEMA_NAME } from "./widget.ts";\n')
         self.write("plugins/llm-fleet/config/schema.json", "{}\n")
         self.write("scripts/typescript-suite.py", "")
         self.write("scripts/drift-check.py", "")
@@ -582,7 +582,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(result.stdout.count(PLAN_HEADER), 1, result.stdout)
         planned = " ".join(self.planned_commands(result.stdout))
         self.assertIn("--suite components/one.test.ts", planned)
-        self.assertIn("--suite config/loader.test.ts", planned)
+        self.assertIn("--suite config/widget.test.ts", planned)
 
     def test_a_changed_suite_is_planned_alongside_the_rest(self) -> None:
         # A suite that changed and is not named is the exact failure this file
@@ -642,15 +642,15 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("make test-report", " ".join(self.planned_commands(result.stdout)))
 
-    def test_a_changed_schema_in_the_plugin_plans_both_config_suites(self) -> None:
+    def test_a_changed_schema_in_the_plugin_plans_the_config_suite(self) -> None:
         # The schema lives in the plugin folder, which an install copies, and
-        # both loaders read it: a contract change there that planned neither
-        # loader's suite would land unchecked.
+        # the loader reads it: a contract change there that planned no suite
+        # would land unchecked.
         result = self.plan_for("plugins/llm-fleet/config/schema.json")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         planned = " ".join(self.planned_commands(result.stdout))
         self.assertIn("--file tests/test_config.py", planned)
-        self.assertIn("--suite config/loader.test.ts", planned)
+        self.assertIn("--suite config/widget.test.ts", planned)
         self.assertNotIn("make test-report", planned)
 
     def test_a_changed_test_file_plans_that_file_alone(self) -> None:
@@ -1002,7 +1002,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         planned = " ".join(self.planned_commands(result.stdout))
         self.assertNotIn("--suite components/one.test.ts", planned)
-        self.assertIn("--suite config/loader.test.ts", planned)
+        self.assertIn("--suite config/widget.test.ts", planned)
 
     def test_documentation_no_test_reads_plans_only_the_format_check(self) -> None:
         # A note is not code, and no suite is run to fill the silence; the

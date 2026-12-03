@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { Node } from "../plugins/llm-fleet/components/host.ts";
+import { bandTree } from "../plugins/llm-fleet/components/band.ts";
 import { recordingPrimitives } from "../plugins/llm-fleet/components/mount.ts";
 import { paneConfigFrom, paneOptions } from "../plugins/llm-fleet/components/options.ts";
 import { recolor, THEME, themeFrom, worktreeToken } from "../plugins/llm-fleet/components/palette.ts";
@@ -160,4 +161,75 @@ test("a reading's theme reaches the drawn pane: a working job is drawn in the to
   assert.ok(packaged.includes("success"));
   assert.ok(!themed.includes("success"));
   assert.ok(themed.includes("claude"));
+});
+
+/** Every drawn word with the ink it is drawn in and, for a chip, the fill behind it. */
+function marks(value: unknown, found: { text: string; color?: string; fill?: string }[] = []) {
+  if (typeof value !== "object" || value === null) {
+    return found;
+  }
+  const node = value as { type?: string; props?: Record<string, unknown>; children?: unknown };
+  if (node.type === "Text" && Array.isArray(node.children)
+      && node.children.every((child: unknown) => typeof child === "string")) {
+    found.push({ text: (node.children as string[]).join(""),
+                 color: node.props?.color as string | undefined,
+                 fill: node.props?.backgroundColor as string | undefined });
+  }
+  for (const child of Array.isArray(node.children) ? node.children : []) {
+    marks(child, found);
+  }
+  const inner = node.props?.children;
+  if (Array.isArray(inner)) {
+    for (const child of inner) {
+      marks(child, found);
+    }
+  }
+  return found;
+}
+
+test("each state resolves through the theme once, and the inbox and the band draw the same mark", () => {
+  const documents = {
+    generated_at: NOW,
+    pane: { state: "ready", order: ["prs"],
+            sections: { prs: { title: "Pull requests", visible: true, collapsed: false, legend: null,
+                               hideWhenEmpty: false, maxRows: null } },
+            theme: { failure: "claude", waiting: "planMode", working: "suggestion", idle: "inactive",
+                     worktrees: {} } },
+    roster: { state: "ready", providers: { one: { state: "ready", jobs: 1 } },
+              jobs: [{ provider: "one", id: "job-1", name: "Wait on me", state: "blocked",
+                       label: "Blocked", started_at: NOW - 600, last_seen_at: NOW - 5,
+                       since: NOW - 60, folder: "/tmp/project" }],
+              sources: { jobs: "ready", interactive: "empty" }, interactive: {} },
+    prs: { state: "ready", prs: [
+      { repo: "owner/project", number: 7, title: "Fix it", branch: "fix", head: "abc",
+        is_draft: false, checks: "fail" }] },
+    trials: { state: "empty" }, progress: { state: "empty" },
+    skills: { state: "empty" }, worktrees: { state: "empty" },
+  };
+  const options = paneOptions(100, NOW, paneConfigFrom(documents));
+  assert.deepEqual(options.theme?.tones,
+                   { failure: "claude", waiting: "planMode", working: "suggestion", idle: "inactive" });
+  const drawn = (theme: typeof options.theme) =>
+    marks(surfaceTree({ documents: documents as never, width: 100, now: NOW,
+                        options: { ...options, theme } }, recordingPrimitives()));
+  const themed = drawn(options.theme);
+  const packaged = drawn(THEME);
+  const word = (found: ReturnType<typeof marks>, value: string) =>
+    found.find((mark) => mark.text.trim() === value);
+
+  // The inbox says what each row is in words, not only in ink.
+  assert.equal(word(themed, "failed")?.color, "claude");
+  assert.equal(word(themed, "waiting")?.color, "planMode");
+  assert.equal(word(packaged, "failed")?.color, "error");
+  assert.equal(word(packaged, "waiting")?.color, "warning");
+
+  // The band's chip for the same state is drawn in the same token, under the
+  // theme and without it: one resolution, two surfaces.
+  const band = (theme: typeof options.theme) =>
+    marks(recolor(bandTree({ counts: { working: 0, waiting: 1, failed: 1 },
+                             open: false, width: 120, onToggle: () => undefined }), theme ?? THEME));
+  assert.equal(word(band(options.theme), "1 failed")?.fill, "claude");
+  assert.equal(word(band(options.theme), "1 waiting")?.fill, "planMode");
+  assert.equal(word(band(THEME), "1 failed")?.fill, "error");
+  assert.equal(word(band(THEME), "1 waiting")?.fill, "warning");
 });

@@ -23,7 +23,8 @@ import { recordingPrimitives } from "../plugins/llm-fleet/components/mount.ts";
 import { SECTIONS } from "../plugins/llm-fleet/components/options.ts";
 import { AHEAD_SECONDS, CLAIM_KEY, COUNTS_KEY, FRAME_MS, FRESH_RATES, FRESH_WORKTREES, HIDDEN_KEY, LIVE_MS, LOOK_MS,
          MARK, PANE, LIVE_CLAIM_KEY, READER, READING_KEY, REPLIED_LIMIT, SPEECH_ON_KEY, SPEECH_POLL_MS,
-         SETTINGS_MS, SETTINGS_ONLY, STALE_SECONDS, TAB_HELPER, TIPS_KEY, alertConfigFrom, repliedLimitFrom,
+         SETTINGS_MS, SETTINGS_ONLY, STALE_SECONDS, STORE_READ_MS, TAB_HELPER, TIPS_KEY,
+         alertConfigFrom, repliedLimitFrom,
          CLOCK_MS, STREAM_MS, needsSessionRead, notPlaced, PACER_ARM_MS,
          register } from "../plugins/llm-fleet/hooks/llm-fleet.ts";
 import { BAND_PACER, BAND_SPEAK, BAND_TOGGLE }
@@ -1144,6 +1145,30 @@ test("a stored value that is not a reading is not drawn as one", async () => {
   }
 });
 
+test("a store look that never answers does not hold the pane on its sentence", async () => {
+  // The engine's store read has no cancellation and no time limit. A store that
+  // never answers would otherwise leave the first look waiting for the session,
+  // and the machine would never be read: the pane says "Reading the machine"
+  // forever. The look timer gives up on the read at its next turn, and the
+  // machine is read from there rather than waited on.
+  const never = new Promise<void>(() => undefined);
+  const driven = stub({ held: false, gateGet: (key) => key === READING_KEY ? never : undefined });
+  await driven.start();
+  await drain();
+  assert.equal(renderedText(await driven.render() as never).join("\n")
+                 .includes("Reading the machine"), true);
+  assert.equal(driven.calls.argv.length, 0);
+  // The look timer turns one bound after the read started and gives up on it.
+  driven.advance(STORE_READ_MS / 1000);
+  driven.tick(LOOK_MS);
+  await drain();
+  assert.equal(driven.calls.argv.length, 1, "the machine was never read past a store that stopped answering");
+  await driven.settle();
+  const text = renderedText(await driven.render() as never).join("\n");
+  assert.equal(text.includes("Review adapter behavior"), true);
+  assert.equal(text.includes("Reading the machine"), false);
+});
+
 test("pressing a section heading folds it, and pressing again opens it", async () => {
   const driven = stub();
   await driven.start();
@@ -1846,7 +1871,7 @@ test("the band carries what this session spent, and no chip when it spent nothin
   // pane's own Cost tile does, so the two surfaces never disagree about money.
   const priced = { ...OUTPUT,
     session: { state: "ready", costUsd: 9.99, providerCostUsd: 1.24 } };
-  const driven = stub({ stdout: JSON.stringify(priced) });
+  const driven = stub({ stdout: JSON.stringify(priced), sessionId: "abc" });
   await driven.start();
   await driven.settle();
   const chip = renderedText(await driven.band() as never).join("");
@@ -1859,6 +1884,79 @@ test("the band carries what this session spent, and no chip when it spent nothin
   await free.settle();
   // A spend of nothing is not worth the band's width; the session's own row says it.
   assert.equal(renderedText(await free.band() as never).join("").includes("$0.00"), false);
+});
+
+test("the band counts the inbox items, and a dismissal takes one", async () => {
+  // One blocked job and nothing else that needs a person: the band's count is
+  // the inbox's, so the two surfaces cannot disagree about this item.
+  const blocked = { ...OUTPUT, roster: { ...OUTPUT.roster,
+    jobs: [{ ...OUTPUT.roster.jobs[0], id: "job-wait", name: "Reply to me",
+             state: "blocked", label: "Blocked", since: 1789999990 }] } };
+  const asking = stub({ stdout: JSON.stringify(blocked) });
+  await asking.start();
+  await asking.settle();
+  const words = renderedText(await asking.band() as never).join(" ");
+  assert.equal(words.includes("1 needs you"), true, words);
+  // The dismissed key is no item, while the figure still counts the session
+  // that waits: the dismissal takes the ask, not the row behind it.
+  const dismissed = stub({ stdout: JSON.stringify(blocked),
+                           memory: { [HIDDEN_KEY]: ["job:job-wait:blocked:1789999990"] } });
+  await dismissed.start();
+  await dismissed.settle();
+  const quiet = renderedText(await dismissed.band() as never).join(" ");
+  assert.equal(quiet.includes("needs you"), false, quiet);
+  assert.equal(quiet.includes("1 waiting"), true, quiet);
+});
+
+test("a job that ages past the waiting window leaves the band and the pane together", async () => {
+  // The band and the pane count the same inbox. The band used to count at the
+  // reading's own time while the pane counted at the paint's, so a job that
+  // crossed the waiting window between the read and the paint was one surface's
+  // item and not the other's. One second short of the window when read, two
+  // seconds old at the paint: both surfaces must agree there is nothing.
+  const blocked = { ...OUTPUT, roster: { ...OUTPUT.roster,
+    jobs: [{ ...OUTPUT.roster.jobs[0], id: "job-aging", name: "Reply to me",
+             state: "blocked", label: "Blocked", since: 1790000000 - 86_400 + 1 }] } };
+  const driven = stub({ stdout: JSON.stringify(blocked) });
+  await driven.start();
+  await driven.settle();
+  await driven.band();
+  driven.advance(2);
+  const words = renderedText(await driven.band() as never).join(" ");
+  const pane = renderedText(await driven.render() as never).join(" ");
+  assert.equal(words.includes("needs you"), false, words);
+  assert.equal(pane.includes("Nothing needs you"), true, pane);
+});
+
+test("the band names the model and the basis of a session the reader priced", async () => {
+  // The reader's card covers every provider the session used, so its total is
+  // the chip; the host's Anthropic-table figure beside it is not this session's
+  // bill and is never drawn.
+  const card = { state: "ready", sessionId: "abc", incomplete: [], providers: [{
+    provider: "deepseek", state: "ready", incomplete: [], runs: [{
+      runId: "d", model: "deepseek-flash", role: "research", calls: 1, perRequest: true,
+      requests: [{ newInput: 1000, cacheRead: 0, output: 100, costUsd: 0.04 }] }] }] };
+  const priced = { ...OUTPUT, session: { state: "ready", sessionId: "abc",
+                                          costUsd: 2.61, sessionUsage: card } };
+  const driven = stub({ stdout: JSON.stringify(priced), sessionId: "abc" });
+  await driven.start();
+  await driven.settle();
+  const chip = renderedText(await driven.band() as never).join("");
+  assert.equal(chip.includes("Flash $0.04 API list price"), true, chip);
+  assert.equal(chip.includes("$2.61"), false);
+  // A card that priced nothing draws no chip, even with a host figure beside it.
+  const unpriced = { state: "ready", sessionId: "abc", incomplete: [], providers: [{
+    provider: "deepseek", state: "ready", incomplete: [], runs: [{
+      runId: "d", model: "deepseek-flash", role: "research", calls: 1, perRequest: true,
+      requests: [{ newInput: 1000, cacheRead: 0, output: 100 }] }] }] };
+  const bare = stub({ stdout: JSON.stringify({ ...OUTPUT, session: {
+    state: "ready", sessionId: "abc", costUsd: 2.61, sessionUsage: unpriced } }),
+                     sessionId: "abc" });
+  await bare.start();
+  await bare.settle();
+  const wordless = renderedText(await bare.band() as never).join("");
+  assert.equal(wordless.includes("$2.61"), false);
+  assert.equal(wordless.includes("API list price"), false);
 });
 
 test("the controls that act on every section fold them all, and open them all", async () => {
@@ -2028,6 +2126,41 @@ test("a fold pressed in this session is still folded after the plugin is reloade
   const after = renderedText(await driven.quiesce() as never).join("\n");
   assert.equal(after.includes("\u25b8\nBackground sessions"), true);
   assert.equal(after.includes("Review adapter behavior"), false);
+});
+
+test("a section a one-section view folded opens on the first press", async () => {
+  // /worktrees leaves a standing view: its section draws open and every other
+  // one folded. A press on a folded heading ends the view and opens it in the
+  // same press; folded again it took two, the first one moving nothing.
+  const driven = stub({ stdout: JSON.stringify(OUTPUT), session: {} });
+  await driven.start();
+  await driven.settle();
+  await driven.command("worktrees");
+  await driven.quiesce();
+  const viewed = renderedText(await driven.render() as never).join("\n");
+  assert.equal(viewed.includes("\u25b8\nPacer"), true, viewed);
+  await driven.press("fleet.section.pacer");
+  const after = renderedText(await driven.render() as never).join("\n");
+  assert.equal(after.includes("\u25be\nPacer"), true, after);
+});
+
+test("closing the pane ends a one-section view", async () => {
+  // The view is a look, not a choice: closed and opened again, the pane draws
+  // the folds the configuration gives, not the one section the view named.
+  const driven = stub({ stdout: JSON.stringify(OUTPUT), session: {} });
+  await driven.start();
+  await driven.settle();
+  await driven.command("worktrees");
+  await driven.quiesce();
+  const viewed = renderedText(await driven.render() as never).join("\n");
+  assert.equal(viewed.includes("\u25b8\nPacer"), true, viewed);
+  await driven.hostClosed();
+  await settles();
+  await driven.run();
+  await driven.quiesce();
+  const reopened = renderedText(await driven.render() as never).join("\n");
+  assert.equal(reopened.includes("\u25be\nPacer"), true, reopened);
+  assert.equal(reopened.includes("\u25b8\nWorktrees"), true, reopened);
 });
 
 test("an open the host would not place leaves the person's narrowing alone", async () => {
@@ -2434,6 +2567,35 @@ test("a newer reading another session wrote is drawn on the next look, and an ol
   driven.advance(1);
   const after = renderedText(await driven.render() as never).join("\n");
   assert.equal(after.includes("Review adapter behavior"), false);
+  assert.equal(driven.calls.argv.length, 0);
+});
+
+test("a stored reading over the configured size is not drawn", async () => {
+  // The store is written by whatever build ran last, so the value there is
+  // untrusted input. The reading this session holds carries the bound the
+  // configuration resolves, and a newer shared reading over it is refused
+  // rather than validated and rendered.
+  const small = { ...OUTPUT, pane: { state: "ready", order: ["sessions"],
+    sections: { sessions: { visible: true, collapsed: false } },
+    storedReadingBytes: 4096 } };
+  const memory: Record<string, unknown> = { [READING_KEY]: { at: 1790000000, documents: small } };
+  const driven = stub({ held: false, stored: small, memory });
+  await driven.start();
+  await drain();
+  await driven.quiesce();
+  assert.equal(renderedText(await driven.render() as never).join("\n")
+                 .includes("Review adapter behavior"), true);
+
+  memory[READING_KEY] = { at: 1790000000 + 1,
+    documents: { ...small, roster: { ...OUTPUT.roster, jobs: [
+      { ...OUTPUT.roster.jobs[0], name: "Oversize " + "x".repeat(5000) }] } } };
+  driven.advance(1);
+  driven.tick(LOOK_MS);
+  await drain();
+  const text = renderedText(await driven.render() as never).join("\n");
+  assert.equal(text.includes("Oversize"), false, text);
+  assert.equal(text.includes("Review adapter behavior"), true);
+  // The reading it holds still stands, and nothing was read for the refusal.
   assert.equal(driven.calls.argv.length, 0);
 });
 
@@ -3215,7 +3377,7 @@ test("a job that starts waiting is toasted here, and notified and said by the se
     helped.push(argv.slice(2));
     if (argv[2] === "voices") {
       return { exitCode: 0, stdout: JSON.stringify({ state: "ready", reason: null, group: "female",
-        voice: null, voices: { female: ["af_sky"], male: [] } }) };
+        voice: null, voices: { female: ["af_sky"], male: [] }, speakMs: 93_200 }) };
     }
     if (argv[2] === "speak") {
       return { exitCode: 0, stdout: JSON.stringify({ file: "/t/fleet-speak-a.wav", reason: null }) };
@@ -3516,21 +3678,22 @@ test("a line made while speech went off and on again is dropped before it plays"
 
 /** The voices every speech case offers: one in each group. */
 const VOICES = { state: "ready", reason: null, group: "female", voice: null,
-                 voices: { female: ["af_sky"], male: ["am_adam"] } };
+                 voices: { female: ["af_sky"], male: ["am_adam"] }, speakMs: 93_200 };
 
 /**
  * A machine whose reader prints `reading()` and whose alerts helper answers
  * every question yes, synthesizing each line to a file, with each helper call
  * kept in `helped` so a case can see which voice said what.
  */
-function machine(helped: string[][], reading: () => unknown = () => OUTPUT) {
+function machine(helped: string[][], reading: () => unknown = () => OUTPUT,
+                 voices: unknown = VOICES) {
   return (argv: string[]) => {
     if (!argv[1]?.endsWith("alerts.py")) {
       return { exitCode: 0, stdout: JSON.stringify(reading()) };
     }
     helped.push(argv.slice(2));
     if (argv[2] === "voices") {
-      return { exitCode: 0, stdout: JSON.stringify(VOICES) };
+      return { exitCode: 0, stdout: JSON.stringify(voices) };
     }
     if (argv[2] === "speak") {
       return { exitCode: 0, stdout: JSON.stringify({ file: "/t/fleet-speak-" + helped.length + ".wav",
@@ -3549,6 +3712,146 @@ function voicesSaid(helped: string[][]): string[] {
 function speakWord(tree: unknown): unknown {
   return (buttonAddressing(tree, BAND_SPEAK) as { label?: unknown } | null)?.label;
 }
+
+test("startup reports a missing synthesizer once when interactive speech is already on", async () => {
+  for (const [interactive, switchValue, state, expected] of [
+    [true, SPOKEN, "unavailable", 1], [true, false, "unavailable", 0],
+    [false, SPOKEN, "unavailable", 0], [true, SPOKEN, "off", 0],
+    [true, SPOKEN, "ready", 0],
+  ] as const) {
+    const helped: string[][] = [];
+    const memory = { [SPEECH_ON_KEY]: switchValue };
+    const driven = stub({ interactive, memory, answer: machine(helped, () => OUTPUT,
+      { ...VOICES, state, reason: "No synthesizer (speech.command)" }) });
+    await driven.start();
+    await drain();
+    driven.tick(SPEECH_POLL_MS);
+    await drain();
+    assert.equal(driven.calls.toasts.length, expected);
+    if (expected) {
+      assert.match(String(driven.calls.toasts[0]), /speech\.command/);
+    }
+    if (!interactive) {
+      assert.ok(!helped.some(([action]) => action === "voices"));
+    }
+    assert.equal(voicesSaid(helped).length, 0);
+    assert.equal(memory[SPEECH_ON_KEY], switchValue);
+  }
+});
+
+test("disabled speech reports speech.enabled and keeps the shared switch off", async () => {
+  for (const switchValue of [false, SPOKEN]) {
+    const offHelped: string[][] = [];
+    const memory = { [SPEECH_ON_KEY]: switchValue };
+    const off = stub({ memory, answer: machine(offHelped, () => OUTPUT,
+      { ...VOICES, state: "off", reason: "speech is off in the configuration (speech.enabled)" }) });
+    await off.start();
+    await drain();
+    off.tick(SPEECH_POLL_MS);
+    await drain();
+    assert.deepEqual(off.calls.toasts, []);
+    assert.equal(speakWord(await off.band()), "♪ Speak: off");
+    await off.pressBand(BAND_SPEAK);
+    await drain();
+    assert.equal(memory[SPEECH_ON_KEY], switchValue);
+    assert.equal(speakWord(await off.band()), "♪ Speak: off");
+    assert.equal(off.calls.toasts.length, 1);
+    assert.match(String(off.calls.toasts[0]), /disabled.*speech\.enabled/i);
+    assert.equal(voicesSaid(offHelped).length, 0);
+    assert.ok(!off.calls.written.some(({ key }) => key === SPEECH_ON_KEY));
+  }
+});
+
+test("/speak on reports speech.enabled without writing the shared switch", async () => {
+  const offHelped: string[][] = [];
+  const memory = { [SPEECH_ON_KEY]: false };
+  const off = stub({ memory, answer: machine(offHelped, () => OUTPUT,
+    { ...VOICES, state: "off", reason: "speech is off in the configuration (speech.enabled)" }) });
+  await off.start();
+  const reply = await off.speak("on") as { text: string };
+  assert.match(reply.text, /disabled.*speech\.enabled/i);
+  assert.equal(memory[SPEECH_ON_KEY], false);
+  assert.equal(voicesSaid(offHelped).length, 0);
+  assert.deepEqual(off.calls.toasts, []);
+  assert.ok(!off.calls.written.some(({ key }) => key === SPEECH_ON_KEY));
+});
+
+test("turning on speech with a missing synthesizer reports speech.command", async () => {
+  for (const method of ["button", "command", "other session"]) {
+    const helped: string[][] = [];
+    const memory: Record<string, unknown> = { [SPEECH_ON_KEY]: false };
+    const driven = stub({ memory, answer: machine(helped, () => OUTPUT,
+      { ...VOICES, state: "unavailable", reason: "no synthesizer is configured (speech.command)" }) });
+    await driven.start();
+    await drain();
+    if (method === "command") {
+      const reply = await driven.speak("on") as { text: string };
+      assert.match(reply.text, /speech\.command/);
+    } else if (method === "button") {
+      await driven.band();
+      await driven.pressBand(BAND_SPEAK);
+    } else {
+      memory[SPEECH_ON_KEY] = SPOKEN;
+    }
+    await drain();
+    driven.tick(SPEECH_POLL_MS);
+    await drain();
+    driven.tick(SPEECH_POLL_MS);
+    await drain();
+    assert.equal(typeof memory[SPEECH_ON_KEY], "number");
+    assert.equal(voicesSaid(helped).length, 0);
+    assert.equal(driven.calls.toasts.length, 1, method);
+    assert.match(String(driven.calls.toasts[0]), /speech\.command/);
+  }
+});
+
+test("speak waits as long as the helper's stated bound", async () => {
+  for (const synthesisMs of [1, 45_000]) {
+    const speakMs = synthesisMs + 63_200;
+    const helped: string[][] = [];
+    const driven = stub({ memory: { [SPEECH_ON_KEY]: SPOKEN },
+                          answer: machine(helped, () => OUTPUT, { ...VOICES, speakMs }) });
+    await driven.start();
+    await driven.speak("male");
+    const attempt = driven.calls.argv.findIndex((argv) => argv[2] === "speak");
+    assert.ok(attempt >= 0);
+    assert.equal(driven.calls.runTimeouts[attempt], speakMs);
+  }
+});
+
+test("a rejected play discards its clip before trying the next voice", async () => {
+  const helped: string[][] = [];
+  const voices = { ...VOICES, voices: { ...VOICES.voices, male: ["am_adam", "am_onyx"] } };
+  let attempts = 0;
+  const driven = stub({ memory: { [SPEECH_ON_KEY]: SPOKEN }, answer: machine(helped, () => OUTPUT, voices),
+                        play: async () => {
+                          if (++attempts === 1) {
+                            throw new Error("The clip could not play");
+                          }
+                        } });
+  await driven.start();
+  const reply = await driven.speak("male") as { text: string };
+  assert.match(reply.text, /am_onyx/);
+  const steps = helped.flatMap(([action, arg], index) =>
+    action === "speak" ? [[action, arg], ["discard", "/t/fleet-speak-" + (index + 1) + ".wav"]] : []);
+  assert.deepEqual(helped.filter(([action]) => action === "speak" || action === "discard")
+                        .map(([action, arg]) => [action, arg]), steps);
+  assert.equal(driven.calls.played, 2);
+});
+
+test("Speak reports unreadable voice settings and leaves the shared switch off", async () => {
+  const helped: string[][] = [];
+  const memory = { [SPEECH_ON_KEY]: false };
+  const driven = stub({ memory, answer: machine(helped, () => OUTPUT, null) });
+  await driven.start();
+  await driven.band();
+  await driven.pressBand(BAND_SPEAK);
+  await drain();
+  assert.equal(memory[SPEECH_ON_KEY], false);
+  assert.equal(voicesSaid(helped).length, 0);
+  assert.equal(driven.calls.toasts.length, 1);
+  assert.match(String(driven.calls.toasts[0]), /could not speak/i);
+});
 
 test("the band draws the speech switch beside the fleet's, off until someone turns it on", async () => {
   const driven = stub({ answer: machine([]) });
@@ -3829,6 +4132,9 @@ test(`speech switched off in another session stops the clip playing here, and no
   // The stopped clip was the only one: a switch turned off is not a voice that failed.
   assert.deepEqual(voicesSaid(helped), ["--voice=am_adam"]);
   assert.equal(speaking.calls.played, 1);
+  const spoken = helped.findIndex(([action]) => action === "speak");
+  assert.deepEqual(helped.filter(([action]) => action === "discard"),
+                   [["discard", "/t/fleet-speak-" + (spoken + 1) + ".wav"]]);
 });
 }
 
@@ -5868,6 +6174,34 @@ test("Collapse all writes every section it names, even one this load already dre
   assert.equal("folds" in memory, false);
 });
 
+test("a fold another load pressed is drawn when this load reopens the pane", async () => {
+  // Two loads share one session's host values. The second load expands
+  // Worktrees while the first holds the fold snapshot it read at startup.
+  // Escape closes the first load's pane; reopening it re-reads the host,
+  // because drawing that old snapshot would fold the section just opened.
+  const session: Record<string, unknown> = {};
+  const memory: Record<string, unknown> = {};
+  const first = stub({ stored: { at: 1790000000, documents: OUTPUT }, session, memory });
+  await first.start();
+  await drain();
+  await first.run();
+  await first.quiesce();
+  assert.equal(headingFold(await drawnText(first), "Worktrees"), true);
+
+  const second = stub({ stored: { at: 1790000000, documents: OUTPUT }, session, memory });
+  await second.quiesce();
+  await settles();
+  await second.press("fleet.section.worktrees");
+  await settles();
+  assert.equal((session["llm-fleet/folded"] as Record<string, boolean>).worktrees, false);
+
+  await first.hostClosed();
+  await first.run();
+  await first.quiesce();
+  await settles();
+  assert.equal(headingFold(await drawnText(first), "Worktrees"), false);
+});
+
 test("a press made before the restored fold is written is not undone when it is", async () => {
   // A press made while the host's answer was out, and one made after it: each
   // writes the presses as they stand then, so the reload finds both.
@@ -6411,4 +6745,150 @@ test("one press on a dim name draws its card, even an empty one set to hide whil
   tree = await driven.quiesce();
   assert.equal(headingFold(renderedText(tree as never).join("\n"), "Warnings"), undefined);
   assert.equal(pickerDim(tree, "warnings"), true);
+});
+
+test("a copied suggestion uses its reader's display text in the toast", async () => {
+  const data = { ...PRESSED, roster: { ...PRESSED.roster, jobs: PRESSED.roster.jobs.map((job) =>
+    job.id === "job-2" ? { ...job, session_id: null, suggested_reply: "token=f",
+                           suggested_reply_display: "[masked" } : job) } };
+  const driven = await pressedPane({ stdout: JSON.stringify(data) });
+  await driven.press("fleet.suggest.one.job-2");
+  await until(() => driven.calls.toasts.length > 0, "the copy was never said");
+  assert.deepEqual(driven.calls.copied.map((copy) => copy.text), ["token=f"]);
+  assert.match(driven.calls.toasts[0]!, /\[masked$/);
+});
+
+test("session subgroup counts and presses survive refresh and reopen within their session", async () => {
+  const entry = { ...OUTPUT.roster.jobs[0]!, attach_command: "attach worker" };
+  const documents = { ...CONFIGURED, roster: { ...OUTPUT.roster, jobs: [
+    { ...entry, id: "worker", name: "First worker" }, { ...entry, id: "worker", name: "First worker" },
+    { ...entry, id: "second", name: "Second worker" },
+    { ...entry, id: "finished", name: "Completed review", state: "done" },
+  ] }, pane: { ...CONFIGURED.pane, order: ["sessions"], sections: { sessions: {
+    visible: true, collapsed: false, maxRows: 1,
+  } } } };
+  const carried = { at: OUTPUT.generated_at, documents };
+  const driven = stub({ stored: carried, stdout: JSON.stringify(documents) });
+  await driven.start();
+  await driven.settle();
+  await driven.run();
+  const keys = () => driven.render().then(buttonKeys);
+  const drawn = () => driven.render().then(value => renderedText(value as never).join("\n"));
+  assert.match(await drawn(), /1 more/);
+  assert.match(await drawn(), /1 done/);
+  assert.ok(!(await keys()).includes("fleet.job.one.finished"));
+  await driven.press("fleet.showall.sessions");
+  await driven.render();
+  await driven.press("fleet.subgroup.sessions.done");
+  assert.ok((await keys()).includes("fleet.job.one.finished"));
+  driven.advance(120);
+  driven.tick(LOOK_MS);
+  await driven.quiesce();
+  await driven.run();
+  await driven.run();
+  assert.ok((await keys()).includes("fleet.job.one.second"));
+  assert.ok((await keys()).includes("fleet.job.one.finished"));
+  assert.ok(!driven.calls.stateSets.includes("folded"));
+  const other = stub({ stored: carried, sessionId: "another-session" });
+  await other.render();
+  await other.quiesce();
+  assert.ok(!buttonKeys(await other.render()).includes("fleet.job.one.finished"));
+  assert.match(renderedText(await other.render() as never).join("\n"), /1 more/);
+});
+
+test("a shared fleet reading keeps usage private and reads the second pane's own session", async () => {
+  const session = (id: string) => ({ state: "disabled", sessionUsage: {
+    state: "ready", sessionId: id, providers: [{ provider: "gemini", runs: [
+      { model: "gemini-" + id, calls: null, requests: [{ output: 12 }] }], incomplete: [] }] } });
+  const first = stub({ sessionId: "alpha", stdout: JSON.stringify({ ...OUTPUT, session: session("alpha") }) });
+  await first.start();
+  await first.settle();
+  const shared = first.calls.stored.find((entry) => entry.key === READING_KEY)?.value;
+  assert.ok(shared);
+  assert.doesNotMatch(JSON.stringify(shared), /gemini-alpha/);
+  const second = stub({ sessionId: "beta", stored: shared, answer: (argv) =>
+    argv.includes("--only") && argv.includes("session")
+    ? { exitCode: 0, stdout: JSON.stringify({ session: session("beta") }) } : undefined });
+  await second.start();
+  await second.render();
+  await drain();
+  assert.equal(second.calls.argv.filter((args) => args.includes(READER) ||
+    args.some((arg) => arg.endsWith("/" + READER))).length, 1);
+  assert.ok(second.calls.argv.some((argv) => argv.includes("--only") && argv.includes("beta")));
+  const screen = renderedText(await second.quiesce(160) as never).join("\n");
+  assert.match(screen, /gemini-beta/);
+  assert.doesNotMatch(screen, /gemini-alpha/);
+});
+
+test("a late whole read preserves usage from a later session-only request", async () => {
+  const session = (model: string) => ({ state: "disabled", sessionUsage: {
+    state: "ready", sessionId: "alpha", providers: [{ provider: "gemini", runs: [
+      { model, calls: null, requests: [{ output: 12 }] }], incomplete: [] }] } });
+  const memory: Record<string, unknown> = {};
+  const driven = stub({ held: false, sessionId: "alpha", memory,
+    stdout: JSON.stringify({ ...OUTPUT, session: session("older-model") }),
+    answer: (argv) => argv.includes("--only") && argv.includes("session")
+      ? { exitCode: 0, stdout: JSON.stringify({ session: session("newer-model") }) } : undefined });
+  await driven.start();
+  await drain();
+  assert.ok(driven.calls.argv.some((argv) => argv.includes(FRESH_RATES)));
+  memory[READING_KEY] = { at: 1790000000, documents: {
+    ...OUTPUT, session: { state: "disabled", readOwnUsage: true } } };
+  driven.tick(LOOK_MS);
+  await drain();
+  const screen = async () => renderedText(await driven.quiesce(160) as never).join("\n");
+  assert.match(await screen(), /newer-model/);
+  await driven.settle();
+  await drain();
+  const landed = await screen();
+  assert.match(landed, /newer-model/);
+  assert.doesNotMatch(landed, /older-model/);
+});
+
+test("an inbox press opens its section and leaves no filter behind when the view ends", async () => {
+  // The press is a person asking to see the row it came from, not a filter
+  // they chose: a filter left standing narrowed the next open to the
+  // figures' own sections, and a worktree row is drawn in none of them.
+  const withWorktree = { ...OUTPUT, worktrees: { state: "ready", errors: [], worktrees: [{
+    name: "lane", path: "/w/lane", branch: "task/lane", state: "preserved", merged: false,
+    archived: true, held: false, checked_at: 1790000000 }] } };
+  const driven = stub({ stdout: JSON.stringify(withWorktree) });
+  await driven.start();
+  await driven.settle();
+  const inbox = buttonKeys(await driven.render())
+    .find((key) => key.startsWith("inbox.") && key.includes("worktrees:"));
+  assert.ok(inbox !== undefined, buttonKeys(await driven.render()).join(", "));
+  await driven.press(inbox!);
+  await driven.quiesce();
+  const viewed = renderedText(await driven.render() as never).join("\n");
+  assert.equal(viewed.includes("lane"), true, viewed);
+  // Escape ends the one-section view, and the next open draws the whole pane.
+  await driven.hostClosed();
+  await settles();
+  await driven.run();
+  await driven.quiesce();
+  const reopened = renderedText(await driven.render() as never).join("\n");
+  assert.equal(reopened.includes("Worktrees"), true, reopened);
+  assert.equal(reopened.includes("Showing 0 waiting rows."), false, reopened);
+});
+
+test("the band's close ends a one-section view, as Escape does", async () => {
+  // The band's switch is the same close a person makes at the keyboard, so it
+  // ends the view too: left standing, it pinned that section open on the next
+  // open with no press behind it.
+  const driven = stub({ stdout: JSON.stringify(OUTPUT), session: {} });
+  await driven.start();
+  await driven.settle();
+  await driven.command("worktrees");
+  await driven.quiesce();
+  const viewed = renderedText(await driven.render() as never).join("\n");
+  assert.equal(viewed.includes("▸\nPacer"), true, viewed);
+  await driven.band();
+  await driven.pressBand("fleet.band.toggle");
+  await settles();
+  await driven.run();
+  await driven.quiesce();
+  const reopened = renderedText(await driven.render() as never).join("\n");
+  assert.equal(reopened.includes("▾\nPacer"), true, reopened);
+  assert.equal(reopened.includes("▸\nWorktrees"), true, reopened);
 });

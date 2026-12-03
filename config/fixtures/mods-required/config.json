@@ -1,7 +1,8 @@
 {
   "mods": {
     "secretShield": {
-      "enabled": true
+      "enabled": true,
+      "minimumLengths": 0
     }
   }
 }

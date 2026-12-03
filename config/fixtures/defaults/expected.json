@@ -18,6 +18,10 @@
         "state": "ready"
       }
     },
+    "limits": {
+      "nameCharacters": 1024,
+      "commandOutputBytes": 8388608
+    },
     "mods": {
       "typing": {
         "stateDir": "/fixture/runner/.local/state/llm-fleet/typing"

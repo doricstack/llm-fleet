@@ -17,7 +17,7 @@ import re
 from typing import Any, Mapping
 
 from .jobs import short_path
-from .runtime import cut, printable, read_bounded_json, read_bounded_text, shell_command
+from .runtime import clean_name, cut, printable, read_bounded_json, read_bounded_text, shell_command
 
 # A target folder named after a version or a commit hash belongs to its parent,
 # so the parent is what the row is named after.
@@ -80,16 +80,16 @@ def _text(value: Any) -> str:
         return ""
     if isinstance(value, (int, float)):
         return str(value)
-    return printable(value)
+    return value if isinstance(value, str) else ""
 
 
 def issue_line(issue: Any, limit: int) -> str:
     """The first finding of a row, as one line, or nothing."""
     if not isinstance(issue, Mapping):
         return ""
-    severity = printable(issue.get("severity"))
-    category = printable(issue.get("category"))
-    finding = printable(issue.get("finding"))
+    severity = _text(issue.get("severity"))
+    category = _text(issue.get("category"))
+    finding = _text(issue.get("finding"))
     where = "{0}:{1}".format(_text(issue.get("file")), _text(issue.get("line")))
     return cut("{0} {1}: {2} ({3})".format(severity, category, finding, where).strip(), limit) or ""
 
@@ -121,7 +121,7 @@ def skill_scope(target: Any, scope: Any = None) -> str:
     return named or OWN
 
 
-def skill_item(row: Any, home: Path | None, limit: int) -> dict[str, Any] | None:
+def skill_item(row: Any, home: Path | None, limit: int, name_limit: int) -> dict[str, Any] | None:
     """One finding row, or None when the row does not carry what a row needs."""
     if not isinstance(row, Mapping):
         return None
@@ -133,11 +133,11 @@ def skill_item(row: Any, home: Path | None, limit: int) -> dict[str, Any] | None
     first = issues[0] if isinstance(issues, list) and issues else None
     score = row.get("score")
     return {
-        "name": skill_name(target),
-        "target": short_path(target, home) if home is not None else printable(target),
-        "verdict": printable(verdict),
+        "name": clean_name(skill_name(target), name_limit),
+        "target": short_path(target, home, name_limit),
+        "verdict": clean_name(verdict, name_limit),
         "score": score if isinstance(score, (int, float)) and not isinstance(score, bool) else None,
-        "hash": printable(row.get("hash") or ""),
+        "hash": clean_name(row.get("hash"), name_limit),
         "scope": skill_scope(target, row.get("scope")),
         "issue": issue_line(first, limit),
     }
@@ -240,7 +240,7 @@ def read_skills(config: Mapping[str, Any], *, now: float | None = None,
         verdict = row.get("verdict")
         if verdict == CLEAN or row.get("reviewed") is True:
             continue
-        item = skill_item(row, home, limit)
+        item = skill_item(row, home, limit, int(limits["nameCharacters"]))
         if item is None:
             continue
         # Counted only for a row that is drawn: a mapping the reader refuses is

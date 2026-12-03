@@ -13,7 +13,9 @@ import type {
   AgentFigures, FanEntry, Job, ModelSpend, RateAccount, JobReply, Load, LoadProcess, LoadSystem, PullRequest, PullRequests, ReaderState, Roster, SkillItem, SkillScope, Skills,
   SessionFigures, Snapshot, SourceState, Worktree,
   Worktrees, Custom, CustomRow, CustomSection, CheckRun, SpendSeries,
-  TimelineSegment, Pacer, PacerOutside, PacerRun, PacerSlot, PacerWaiter } from "./state.js";
+  ProviderLimits, ProviderWindow,
+  TimelineSegment, Pacer, PacerLiveness, PacerOutside, PacerRun, PacerSlot, PacerWaiter } from "./state.js";
+import { usageCard } from "./session.js";
 
 export type ReaderDocuments = {
   roster?: unknown;
@@ -27,7 +29,7 @@ export type ReaderDocuments = {
 };
 
 const READER_STATES = new Set<ReaderState>([
-  "disabled", "unconfigured", "unavailable", "ready", "empty", "failed", "paused",
+  "disabled", "unconfigured", "unavailable", "ready", "empty", "failed", "paused", "stale",
 ]);
 
 const WORKTREE_STATES = new Set<Worktree["state"]>([
@@ -427,7 +429,10 @@ function jobsOf(document: unknown): Job[] {
     needs_hash: maybeText(entry.needs_hash),
     reply: replyOf(entry.reply),
     suggested_reply: maybeText(entry.suggested_reply),
+    ...(typeof entry.suggested_reply_display === "string"
+      ? { suggested_reply_display: entry.suggested_reply_display } : {}),
     activity: entry.activity === "busy" || entry.activity === "idle" ? entry.activity : null,
+    reason: maybeText(entry.reason),
     detail: maybeText(entry.detail),
     fan: fanOf(entry.fan),
     since: maybeCount(entry.since),
@@ -474,6 +479,7 @@ function pullRequestsFrom(document: unknown): PullRequests {
     .filter(isObject)
     .map((entry) => ({
       repo: text(entry.repo),
+      ...(typeof entry.repo_display === "string" ? { repo_display: entry.repo_display } : {}),
       number: maybeCount(entry.number),
       title: text(entry.title),
       branch: text(entry.branch),
@@ -577,6 +583,9 @@ function worktreesFrom(document: unknown): Worktrees {
     const held = typeof entry.held === "boolean" ? entry.held : null;
     const claimed = believed(named, merged, archived, held) ? named : "unknown";
     return {
+      ...(maybeText(entry.id) ? { id: text(entry.id) } : {}),
+      ...(maybeText(entry.merge_evidence) ? { merge_evidence: text(entry.merge_evidence) } : {}),
+      ...(maybeText(entry.project_id) ? { project_id: text(entry.project_id) } : {}),
       name: text(entry.name, "unnamed"),
       path: text(entry.path),
       project: maybeText(entry.project) ?? undefined,
@@ -694,14 +703,29 @@ function seconds(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+/** The watchdog's classification of one held slot, or null when it sent none we know. */
+function pacerLiveness(value: unknown): PacerLiveness | null {
+  if (!isObject(value)) {
+    return null;
+  }
+  const state = maybeText(value.state);
+  if (state !== "finished" && state !== "healthy" && state !== "suspect" && state !== "wedge") {
+    return null;
+  }
+  return { state, reason: maybeText(value.reason),
+           ageSeconds: seconds(value.ageSeconds), unchangedSeconds: seconds(value.unchangedSeconds) };
+}
+
 function pacerSlot(value: unknown): PacerSlot | null {
   if (!isObject(value) || typeof value.busy !== "boolean" || wholeCount(value.slot) === null) {
     return null;
   }
+  const liveness = pacerLiveness(value.liveness);
   return { slot: wholeCount(value.slot) as number, busy: value.busy,
            pid: wholeCount(value.pid), repo: maybeText(value.repo),
            name: maybeText(value.name), project: maybeText(value.project),
-           startedAt: seconds(value.startedAt) };
+           startedAt: seconds(value.startedAt),
+           ...(liveness === null ? {} : { liveness }) };
 }
 
 function pacerWaiter(value: unknown): PacerWaiter | null {
@@ -772,6 +796,15 @@ function pacerFrom(document: unknown): Pacer {
 }
 
 /**
+ * This session at API list price, grouped by provider, model and role.
+ *
+ * The card is built in session.ts from the reader's untrusted document: a
+ * bucket the document did not carry is left out of the sum rather than counted
+ * as nought, and the total every share is drawn against is the same total the
+ * pane prints, so a bar and its figure cannot disagree.
+ */
+
+/**
  * This session's figures, read as untrusted input like every other document.
  *
  * A figure the payload did not carry is left out rather than set to zero, and
@@ -779,6 +812,55 @@ function pacerFrom(document: unknown): Pacer {
  * and never from a nought, because a session reported as having spent nothing
  * and one nobody measured are different claims.
  */
+/**
+ * The account windows the reader reported, or nothing when it reported none.
+ *
+ * A window is kept only when it names itself; a figure it did not report is
+ * left absent rather than defaulted, because the pane draws a missing
+ * percentage as no figure and a zero as none left.
+ */
+function limitsFrom(value: unknown): ProviderLimits | undefined {
+  if (!isObject(value)) {
+    return undefined;
+  }
+  const read = value as Record<string, unknown>;
+  const windows: ProviderWindow[] = [];
+  for (const entry of list(read.windows)) {
+    if (!isObject(entry) || typeof entry.name !== "string" || !entry.name) {
+      continue;
+    }
+    const window: ProviderWindow = { name: entry.name };
+    const minutes = maybeCount(entry.windowMinutes);
+    const used = maybeCount(entry.usedPercent);
+    const resets = maybeCount(entry.resetsAt);
+    if (minutes !== null) {
+      window.windowMinutes = minutes;
+    }
+    if (used !== null) {
+      window.usedPercent = used;
+    }
+    if (resets !== null) {
+      window.resetsAt = resets;
+    }
+    windows.push(window);
+  }
+  const limits: ProviderLimits = { state: stateOf(value, "unavailable"), windows,
+                                   errors: errorsOf(value) };
+  const provider = maybeText(read.provider);
+  const source = maybeText(read.source);
+  const credits = maybeCount(read.credits);
+  if (provider !== null) {
+    limits.provider = provider;
+  }
+  if (source !== null) {
+    limits.source = source;
+  }
+  if (credits !== null) {
+    limits.credits = credits;
+  }
+  return limits;
+}
+
 function sessionFrom(document: unknown): SessionFigures {
   const source = isObject(document) ? document : {};
   const numbers = NUMBER_FIELDS.map((name) => [name, maybeCount(source[name])] as const)
@@ -798,6 +880,8 @@ function sessionFrom(document: unknown): SessionFigures {
     absent: list(source.absent).filter((name): name is string => typeof name === "string"),
     ...Object.fromEntries(numbers),
     ...Object.fromEntries(words),
+    ...(isObject(source.sessionUsage) ? { usageCard: usageCard(source.sessionUsage) ?? undefined } : {}),
+    ...(isObject(source.limits) ? { limits: limitsFrom(source.limits) } : {}),
     parameters,
     errors: errorsOf(document),
   } as SessionFigures;

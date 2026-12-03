@@ -1,0 +1,12 @@
+{
+  "sources": {
+    "agents": {
+      "longPromptThresholdTokens": {"gpt-6.2-sol": 300000}
+    },
+    "rates": {
+      "cards": {
+        "my-gpt": "openai https://developers.openai.com/api/docs/pricing.md model=gpt-6.2-sol"
+      }
+    }
+  }
+}

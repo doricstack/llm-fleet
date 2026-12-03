@@ -11,10 +11,17 @@
         "home": "<FIXTURE>/homes/primary",
         "enabled": true,
         "adapter": "claude-code",
+        "usageProvider": "claude",
         "state": "ready"
       }
     ],
     "sources": {
+      "sessionUsage": {
+        "state": "ready",
+        "providers": [
+          "primary"
+        ]
+      },
       "jobs": {
         "state": "ready",
         "providers": [

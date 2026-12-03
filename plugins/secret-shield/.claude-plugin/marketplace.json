@@ -1,0 +1,15 @@
+{
+  "name": "secret-shield-local",
+  "description": "Masks stored secrets and recognized credential formats in Claude Code.",
+  "owner": {
+    "name": "Doric Stack"
+  },
+  "plugins": [
+    {
+      "name": "secret-shield",
+      "source": "./",
+      "description": "Masks stored secrets and recognized credential formats in Claude Code.",
+      "license": "MIT"
+    }
+  ]
+}

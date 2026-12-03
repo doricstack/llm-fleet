@@ -5,6 +5,13 @@
       "tempDirectory": "<TEMP>"
     },
     "sources": {
+      "sessionUsage": {
+        "state": "ready",
+        "providers": [
+          "primary",
+          "secondary"
+        ]
+      },
       "jobs": {
         "state": "ready",
         "providers": [
@@ -42,6 +49,7 @@
         "home": "/fixture/runner/homes/primary",
         "enabled": true,
         "adapter": "claude-code",
+        "usageProvider": "claude",
         "state": "ready"
       },
       {
@@ -50,6 +58,7 @@
         "home": "/fixture/runner/homes/secondary",
         "enabled": true,
         "adapter": "claude-code",
+        "usageProvider": "claude",
         "state": "ready"
       }
     ]

@@ -1,0 +1,6 @@
+{
+  "errors": [
+    {"code": "E_CONFIG_RULE", "path": "sources.agents.longPromptThresholdTokens.gpt-6.2-sol"},
+    {"code": "E_CONFIG_RULE", "path": "sources.agents.longPromptThresholdTokens.my-gpt"}
+  ]
+}

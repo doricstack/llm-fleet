@@ -19,9 +19,10 @@ import tempfile
 import unittest
 
 import paths  # noqa: F401  (puts the plugin root on the path)
+import sandbox  # noqa: F401  (a symlink this machine can make, or a stated skip)
 
 from config.loader import load_config
-from readers import agents, roster
+from readers import agents, rates, roster
 
 
 SESSION = "0123abcd-0000-4000-8000-00000000beef"
@@ -59,9 +60,9 @@ class AgentCase(unittest.TestCase):
     def transcript(self, records, folder="-work-project", session=SESSION):
         path = self.home / "projects" / folder / (session + ".jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("\n".join(
+        path.write_bytes(("\n".join(
             record if isinstance(record, str) else json.dumps(record) for record in records)
-            + "\n", encoding="utf-8")
+            + "\n").encode("utf-8"))
         return path
 
     def task(self, number, status, subject="Do a thing", active=None):
@@ -83,6 +84,255 @@ class AgentCase(unittest.TestCase):
 
 
 class FiguresTests(AgentCase):
+    def test_dated_prices_follow_each_request_across_utc_midnight(self):
+        model = "gemini-3.8-flash"
+        self.config["sources"]["rates"]["enabled"] = False
+        config = rates.with_live_rates(self.config, 1798761600)  # 2027-01-01 UTC
+        self.transcript([
+            turn("old", model=model, input_tokens=1_000_000, read=1_000_000,
+                 output=0, stamp="2027-01-01T01:00:00+02:00"),
+            turn("new", model=model, input_tokens=1_000_000, read=1_000_000,
+                 output=0, stamp="2027-01-01T00:00:00Z"),
+        ])
+        self.assertEqual(self.read(config)["costUsd"], 0.75 + 0.075 + 1.5 + 0.15)
+
+    def test_dated_model_without_a_request_timestamp_names_the_refusal(self):
+        model = "gemini-3.8-flash"
+        for stamp in (None, "invalid", "2027-01-01T00:00:00"):
+            with self.subTest(stamp=stamp):
+                self.transcript([turn("missing", model=model, stamp=stamp)])
+                figures = self.read()
+                self.assertNotIn("costUsd", figures)
+                self.assertIn(model, figures["reason"])
+                self.assertIn("timestamp", figures["reason"])
+
+    def test_openai_uses_published_short_and_long_write_prices_in_each_tier(self):
+        model = "gpt-6.2-astra"
+        for long_lived, base_price, long_price in ((False, 10, 20), (True, 20, 40)):
+            with self.subTest(long_lived=long_lived):
+                self.transcript([turn(str(i), model=model, input_tokens=0, output=0,
+                                      write=250_000, write_1h=250_000 if long_lived else 0)
+                                 for i in range(4)])
+                self.assertEqual(self.read()["costUsd"], base_price)
+                self.transcript([turn("large", model=model, input_tokens=0, output=0,
+                                      write=1_000_000, write_1h=1_000_000 if long_lived else 0)])
+                self.assertEqual(self.read()["costUsd"], long_price)
+
+    def test_openai_table_tier_uses_the_sibling_cards_write_lifetimes(self):
+        model = "gpt-6.2-astra"
+        tier = model + "-over-272000"
+        cards = self.config["sources"]["rates"]["cards"].copy()
+        for card, writes, one_hour, cost in ((tier, 100_000, 0, 1), (model, 500_000, 500_000, 20)):
+            with self.subTest(card=card):
+                self.config["sources"]["rates"]["cards"] = {card: cards[card]}
+                self.transcript([turn("write", model=model, input_tokens=0, output=0,
+                                      write=writes, write_1h=one_hour)])
+                self.assertEqual(self.read().get("costUsd"), cost)
+
+    def test_openrouter_sibling_preserves_the_table_only_claude_write_multiplier(self):
+        tier = "opus-7-over-100000"
+        config = self.configured({"sources": {
+            "agents": {"longPromptThresholdTokens": {"opus-7": 100_000},
+                       "inputPricePerMTok": {tier: 4}, "outputPricePerMTok": {tier: 20},
+                       "cacheReadPricePerMTok": {tier: .2}},
+            "rates": {"cards": {"opus-7": "openrouter https://example.org model=anthropic/claude-opus-7 host=Example"}}
+        }})
+        self.transcript([turn("long", model="claude-opus-7", input_tokens=0, output=0,
+                              write=1_000_000)])
+        self.assertEqual(self.read(config).get("costUsd"), 5)
+
+    def test_long_only_anthropic_card_prices_its_base_model(self):
+        tier = "demo-over-100000"
+        config = self.configured({"sources": {
+            "agents": {"longPromptThresholdTokens": {"demo": 100000},
+                       "inputPricePerMTok": {tier: 7}, "outputPricePerMTok": {tier: 30},
+                       "cacheReadPricePerMTok": {tier: 1}},
+            "rates": {"cards": {tier: "anthropic https://example.org model=haiku-5-5-over-100000"}}
+        }})
+        self.transcript([turn("long", model="demo", input_tokens=1_000_000, output=0)])
+        self.assertEqual(self.read(config).get("costUsd"), 7)
+        self.transcript([turn("short", model="demo", input_tokens=100_000, output=0)])
+        self.assertNotIn("costUsd", self.read(config))
+        self.transcript([turn("different-model", model=tier, input_tokens=1_000_000, output=0)])
+        self.assertNotIn("costUsd", self.read(config))
+
+    def test_only_a_used_write_lifetime_needs_a_published_rate(self):
+        model = "gpt-6.2-astra"
+        del self.config["sources"]["agents"]["cacheWrite12hPricePerMTok"][model]
+        self.transcript([turn("short", model=model, input_tokens=0, write=100_000, output=0)])
+        self.assertEqual(self.read()["costUsd"], 1.0)
+        for name, lifetime in ((model, "12h"), ("gemini-3.5-flash-lite", "1h")):
+            with self.subTest(model=name):
+                self.transcript([turn("unknown", model=name, input_tokens=0, write=100_000,
+                                      write_1h=100_000, output=0)])
+                figures = self.read()
+                self.assertNotIn("costUsd", figures)
+                self.assertIn(name, figures["reason"])
+                self.assertIn(lifetime, figures["reason"])
+
+    def test_cardless_cache_write_multipliers_follow_the_model_identifier(self):
+        family = "opus-7"
+        config = self.configured({"sources": {"agents": {
+            "inputPricePerMTok": {family: 4}, "outputPricePerMTok": {family: 20},
+            "cacheReadPricePerMTok": {family: .2},
+        }}})
+        for model in ("anthropic/claude-opus-7", "notclaude-opus-7"):
+            with self.subTest(model=model):
+                self.transcript([turn("write", model=model, input_tokens=0, output=0,
+                                      write=1_000_000, write_1h=400_000)])
+                figures = self.read(config)
+                if model.startswith("anthropic/"):
+                    self.assertEqual(figures.get("costUsd"), 6.2)
+                else:
+                    self.assertNotIn("costUsd", figures)
+                    self.assertIn(model, figures["reason"])
+
+    def test_openai_unknown_missing_and_malformed_cache_write_lifetimes_refuse(self):
+        model = "gpt-6.2-astra"
+        for split, reason in (
+            (None, "lifetime"), ({"ephemeral_24h_input_tokens": 100}, "24h"),
+            ({"ephemeral_1h_input_tokens": -1}, "1h"),
+            ({"ephemeral_5m_input_tokens": 90}, "total"),
+            ({"ephemeral_1h_input_tokens": 100, "ephemeral_12h_input_tokens": 100}, "12h"),
+        ):
+            with self.subTest(split=split):
+                entry = turn("bad-write", model=model, write=100)
+                entry["message"]["usage"]["cache_creation"] = split
+                self.transcript([entry])
+                figures = self.read()
+                self.assertNotIn("costUsd", figures)
+                self.assertIn(reason, figures["reason"])
+                self.assertIn(model, figures["reason"])
+
+    def test_openai_native_write_lifetimes_and_unsplit_anthropic_writes(self):
+        self.config["sources"]["rates"]["cards"]["gpt-6.2-astra"] = "openai\thttps://example.com/prices"
+        entry = turn("native", model="gpt-6.2-astra", input_tokens=0, write=200_000, output=0)
+        entry["message"]["usage"]["cache_creation"] = {
+            "ephemeral_30m_input_tokens": 50_000, "ephemeral_12h_input_tokens": 150_000}
+        self.transcript([entry])
+        self.assertEqual(self.read()["costUsd"], 3.5)
+        entry = turn("unsplit", model="claude-opus-5-5", input_tokens=0, write=200_000, output=0)
+        del entry["message"]["usage"]["cache_creation"]
+        self.transcript([entry])
+        self.assertEqual(self.read()["costUsd"], 1.0)
+
+    def test_only_a_covering_host_cost_can_replace_a_refused_dated_or_write_price(self):
+        for bad in (turn("no-date", model="gemini-3.8-flash", stamp=None),
+                    turn("no-write-rate", model="kimi-k2.7-code", write=100)):
+            for case, records in (("covered", [bad, cost_state(42)]),
+                                  ("guessed", [bad, cost_state(42, unknown=True)]),
+                                  ("resumed", [cost_state(42), bad])):
+                with self.subTest(bad=bad["message"]["id"], case=case):
+                    self.transcript(records)
+                    figures = self.read()
+                    if case == "covered":
+                        self.assertEqual((figures.get("costUsd"), figures.get("costSource")),
+                                         (42, "host"))
+                    else:
+                        self.assertNotIn("costUsd", figures)
+                    self.assertIn(bad["message"]["model"], figures["reason"])
+
+    def test_openai_prices_the_entire_request_above_272000_prompt_tokens(self):
+        model = "gpt-6.2-astra"
+        self.transcript([
+            turn("at", model=model, input_tokens=270_000, read=2_000, output=1_000_000),
+            turn("above", model=model, input_tokens=270_000, read=2_001, output=1_000_000),
+        ])
+        short = (270_000 * 8 + 2_000 * .4) / 1e6 + 40
+        long = (270_000 * 16 + 2_001 * .8) / 1e6 + 60
+        self.assertEqual(self.read()["costUsd"], round(short + long, 4))
+
+    def test_openai_card_requires_the_published_threshold_for_each_generation(self):
+        added = "custom-generation"
+        starter = "gpt-6.2-sol"
+        prices = self.config["sources"]["agents"]
+        cards = self.config["sources"]["rates"]["cards"]
+        cards[added] = cards[starter] + " model=" + starter
+        cards["card-only"] = cards[added]
+        cards["tier-only-over-272000"] = cards[added]
+        for field in ("inputPricePerMTok", "outputPricePerMTok", "cacheReadPricePerMTok"):
+            prices[field][added] = prices[field][starter]
+        prices["longPromptThresholdTokens"][starter] = 300000
+        for model in (added, starter, "card-only", "tier-only"):
+            with self.subTest(model=model):
+                self.transcript([turn("long", model=model, input_tokens=300001)])
+                figures = self.read()
+                self.assertNotIn("costUsd", figures)
+                reason = f"sources.agents.longPromptThresholdTokens.{model} must be 272000"
+                self.assertIn(reason, figures["reason"])
+                with self.assertRaises(agents.RateError) as refused:
+                    agents.price_key(model, 1, dict(prices, rateCardSpecs=cards))
+                self.assertEqual(str(refused.exception), reason)
+
+    def test_new_generations_never_borrow_openai_or_gemini_prices(self):
+        for model in ("gpt-6.3-astra", "gpt-6-sol-preview", "notgpt-6-sol",
+                      "gemini-3.8-flash-lite", "gemini-3.5-flash-lite-preview"):
+            with self.subTest(model=model):
+                self.transcript([turn("unknown", model=model, input_tokens=1_000_000)])
+                self.assertNotIn("costUsd", self.read())
+
+    def test_a_tier_row_cannot_name_a_transcript_model(self):
+        for key in ("custom-over-272000", "custom-over-300000"):
+            with self.subTest(key=key):
+                prices = {"rateCardSpecs": {key: "openai https://example.org model=gpt-6.2-sol"},
+                          "inputPricePerMTok": {key: 4}}
+                families = agents.price_families(prices)
+                self.assertEqual(agents.family_of(key, families), "other")
+                self.assertEqual(agents.family_of("custom", families), "custom")
+
+    def test_gemini_flash_and_lite_have_distinct_published_rates(self):
+        for model, expected in (("gemini-3.8-flash", 4.575), ("gemini-3.5-flash-lite", 2.83)):
+            with self.subTest(model=model):
+                self.transcript([turn("flash", model=model, input_tokens=1_000_000,
+                                      read=1_000_000, output=1_000_000)])
+                self.assertEqual(self.read()["costUsd"], expected)
+
+    def test_haiku_prices_each_whole_prompt_at_its_own_tier(self):
+        model = "claude-haiku-5-5"
+        self.transcript([
+            turn("base", model=model, input_tokens=70_000, write=20_000, write_1h=10_000,
+                 read=10_000, output=1_000_000),
+            turn("cache-read-crossing", model=model, input_tokens=100_000, read=1, output=10_000),
+            turn("cache-write-crossing", model=model, input_tokens=80_001, write=20_000,
+                 write_1h=10_000, output=10_000),
+        ])
+        base = (70_000 * .1 + 10_000 * .125 + 10_000 * .2 + 10_000 * .01) / 1e6 + .5
+        read_crossing = (100_000 * .5 + .05 + 10_000 * 2.5) / 1e6
+        write_crossing = (80_001 * .5 + 10_000 * .625 + 10_000 + 10_000 * 2.5) / 1e6
+        self.assertEqual(self.read()["costUsd"], round(base + read_crossing + write_crossing, 4))
+
+    def test_haiku_card_names_the_source_of_the_tiers_used(self):
+        model = "claude-haiku-5-5"
+        live = {"state": "live", "checkedAt": 123}
+        table = {"state": "table", "checkedAt": None}
+        prices = self.config["sources"]["agents"]
+        prices["rateCards"] = {"haiku-5-5": live, "haiku-5-5-over-100000": table}
+        high = turn("high", model=model, input_tokens=100_001)
+        self.transcript([high])
+        figures = self.read()
+        self.assertEqual(figures["rates"], table)
+        self.assertEqual(figures["models"][0]["rates"], table)
+        self.transcript([turn("low", model=model), high])
+        mixed = self.read()
+        self.assertNotIn("rates", mixed)
+        self.assertNotIn("rates", mixed["models"][0])
+
+    def test_fable_52_and_51_use_separate_rates(self):
+        self.transcript([turn("new", model="claude-fable-5-2", input_tokens=1_000_000,
+                              write=2_000_000, write_1h=1_000_000, read=1_000_000,
+                              output=1_000_000),
+                         turn("old", model="claude-fable-5-1", input_tokens=1_000_000, output=0)])
+        self.assertEqual(self.read()["costUsd"], 8 + 10 + 16 + .2 + 40 + 10)
+
+    def test_long_prompt_uses_the_write_rates_from_its_card(self):
+        key = "haiku-5-5-over-100000"
+        prices = self.config["sources"]["agents"]
+        prices["cacheWrite5mPricePerMTok"] = {key: 0}
+        prices["cacheWrite1hPricePerMTok"] = {key: 3}
+        self.transcript([turn("m1", model="claude-haiku-5-5", input_tokens=0, write=2_000_000,
+                              write_1h=1_000_000, output=0)])
+        self.assertEqual(self.read()["costUsd"], 3)
+
     def test_a_response_written_as_several_records_counts_once(self):
         self.transcript([turn("m1", read=1000), turn("m1", read=1000), turn("m1", read=1000),
                          turn("m2", read=2000)])
@@ -151,10 +401,50 @@ class FiguresTests(AgentCase):
         self.assertEqual((figures["costUsd"], figures["costSource"]), (2.0, "floor"))
 
     def test_a_non_claude_session_the_host_priced_whole_keeps_the_hosts_figure(self):
-        # Only a figure the host says it could not price is set aside.
-        self.transcript([turn("m1", model="deepseek-flash"), cost_state(1.5)])
+        self.transcript([turn("m1", model="kimi-k2.7-code"), cost_state(1.5)])
         figures = self.read()
         self.assertEqual((figures["costUsd"], figures["costSource"]), (1.5, "host"))
+
+    def test_deepseek_card_uses_only_the_worker_rate(self):
+        for flag in (False, True):
+            with self.subTest(host_unknown=flag):
+                self.transcript([turn("m1", model="deepseek-flash", input_tokens=1_000_000,
+                                      output=0), cost_state(2.61, unknown=flag)])
+                figures = self.read()
+                self.assertEqual((figures["costUsd"], figures["costSource"]), (0.30, "estimate"))
+                self.assertEqual(figures["models"][0]["costUsd"], 0.30)
+
+    def test_unpriced_deepseek_card_never_uses_the_host_floor(self):
+        for flag in (False, True):
+            with self.subTest(host_unknown=flag):
+                self.transcript([turn("m1", model="deepseek-unpriced"), cost_state(2.61, unknown=flag)])
+                figures = self.read()
+                self.assertNotIn("costUsd", figures)
+                self.assertNotIn("costSource", figures)
+                self.assertIsNone(figures["models"][0]["costUsd"])
+
+    def test_unpriced_deepseek_keeps_claude_cost_separate(self):
+        self.transcript([turn("claude", input_tokens=1_000_000, output=0),
+                         turn("worker", model="deepseek-unpriced"), cost_state(2.61)])
+        figures = self.read()
+        self.assertEqual(figures["models"], [
+            {"model": "claude-opus-5-5", "costUsd": 4.0, "turns": 1},
+            {"model": "deepseek-unpriced", "costUsd": None, "turns": 1}])
+        self.assertNotIn("costUsd", figures)
+
+    def test_missing_response_model_stays_unnamed_and_unpriced(self):
+        missing = turn("m2", input_tokens=2_000_000, output=0)
+        del missing["message"]["model"]
+        self.transcript([turn("m1", input_tokens=1_000_000, output=0), missing])
+        for table in ("inputPricePerMTok", "outputPricePerMTok", "cacheReadPricePerMTok"):
+            self.config["sources"]["agents"][table]["other"] = 2
+        figures = self.read()
+        self.assertEqual(figures["models"], [
+            {"model": "claude-opus-5-5", "turns": 1, "costUsd": 4.0},
+            {"model": None, "turns": 1, "costUsd": None}])
+        self.assertIsNone(figures["model"])
+        self.assertNotIn("costUsd", figures)
+        self.assertEqual(figures["tokens"]["input"], 3_000_000)
 
     def test_the_card_names_where_its_rates_came_from(self):
         self.transcript([turn("m1", model="deepseek-flash")])
@@ -176,6 +466,15 @@ class FiguresTests(AgentCase):
         self.transcript([turn("m1"), {"type": "cost-state", "totalCostUSD": 1.5,
                                       "hasUnknownModelCost": False}])
         self.assertEqual(self.read()["costSource"], "floor")
+
+    def test_a_host_cost_past_the_float_range_is_no_host_cost(self):
+        # A JSON integer can be larger than a float holds. It is money this
+        # layer cannot draw, so the record is ignored and the priced turn's
+        # own estimate stands rather than the read ending.
+        self.transcript([turn("m1"), {"type": "cost-state", "totalCostUSD": 10 ** 400,
+                                      "hasUnknownModelCost": False}])
+        figures = self.read()
+        self.assertEqual(figures["costSource"], "estimate")
 
     def test_a_host_record_in_a_tail_is_a_floor(self):
         records = [turn("m{0}".format(index)) for index in range(200)] + [cost_state(99.0)]
@@ -308,6 +607,17 @@ class FiguresTests(AgentCase):
                 self.assertEqual(figures["costSource"], "estimate")
                 self.assertAlmostEqual(figures["costUsd"], 9.0)
 
+    def test_the_longest_key_wins_in_every_order_the_families_arrive_in(self):
+        # price_families hands the keys over from a set, so the order the list
+        # arrives in is not the one the configuration was written in. The
+        # longest key naming the whole model has to win whichever place the
+        # shorter one takes, or the set's order would decide the price.
+        for families in (["mythos-5", "claude-mythos-5"],
+                         ["claude-mythos-5", "mythos-5"]):
+            with self.subTest(families=families):
+                self.assertEqual(agents.family_of("claude-mythos-5", families),
+                                 "claude-mythos-5")
+
     def test_a_date_stamped_identifier_prices_its_generation(self):
         # The host stamps a release date onto some identifiers. The date is not
         # a generation, so it does not stop the key before it from matching.
@@ -377,6 +687,28 @@ class FiguresTests(AgentCase):
         self.assertEqual(figures["title"], "Renamed later")
         self.assertEqual((figures["model"], figures["effort"]), ("claude-sonnet-5-5", "max"))
         self.assertEqual(figures["lastActivity"] - figures["firstActivity"], 3600)
+
+    def test_transcript_title_uses_the_name_bound_and_masks_first(self):
+        long_title = "  review  " + "x" * 215
+        self.transcript([turn("m1"), {"type": "custom-title",
+                                     "customTitle": long_title + "\u034f\x07"}])
+        config = self.configured({"limits": {"questionCharacters": 10, "nameCharacters": 240}})
+        self.assertEqual(self.read(config)["title"], long_title)
+        self.transcript([turn("m1"), {"type": "custom-title", "customTitle": "token=abc12345"}])
+        config = self.configured({"limits": {"questionCharacters": 10, "nameCharacters": 12}})
+        self.assertEqual(self.read(config)["title"], "[masked]")
+
+    def test_a_transcript_title_of_spaces_alone_keeps_the_earlier_name(self):
+        self.transcript([{"type": "custom-title", "customTitle": "First"}, turn("m1"),
+                         {"type": "custom-title", "customTitle": "   "}])
+        self.assertEqual(self.read()["title"], "First")
+
+    def test_the_host_guess_sees_any_other_vendor_not_only_the_last_model(self):
+        self.assertTrue(agents.host_guessed(
+            True, {"deepseek-v4-flash": {}, "claude-opus-5-5": {}}))
+        self.assertFalse(agents.host_guessed(
+            True, {"claude-opus-5-5": {}, "claude-haiku-5-5": {}}))
+        self.assertFalse(agents.host_guessed(False, {"deepseek-v4-flash": {}}))
 
     def test_damaged_records_are_counted_and_the_rest_still_read(self):
         self.transcript(['{"type": "assistant", "message": ', "[1, 2]", turn("m1")])
@@ -461,9 +793,9 @@ class SubagentTests(AgentCase):
     def subagent(self, name, records, session=SESSION, folder="-work-project"):
         path = self.home / "projects" / folder / session / "subagents" / (name + ".jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("\n".join(
+        path.write_bytes(("\n".join(
             record if isinstance(record, str) else json.dumps(record) for record in records)
-            + "\n", encoding="utf-8")
+            + "\n").encode("utf-8"))
         return path
 
     def test_each_model_a_session_ran_is_priced_and_shown_at_its_own_rate(self):
@@ -477,11 +809,11 @@ class SubagentTests(AgentCase):
                                   output=0)])
         figures = self.read()
         self.assertEqual(figures["model"], "claude-opus-5-5")
-        self.assertAlmostEqual(figures["costUsd"], 0.3 + 4 + 0.1)
+        self.assertAlmostEqual(figures["costUsd"], 0.3 + 4 + 0.5)
         self.assertEqual(figures["models"], [
             {"model": "claude-opus-5-5", "turns": 1, "costUsd": 4.0},
-            {"model": "deepseek-flash", "turns": 1, "costUsd": 0.3},
-            {"model": "claude-haiku-5-5", "turns": 1, "costUsd": 0.1}])
+            {"model": "claude-haiku-5-5", "turns": 1, "costUsd": 0.5},
+            {"model": "deepseek-flash", "turns": 1, "costUsd": 0.3}])
 
     def test_a_model_no_rate_prices_is_unpriced_in_the_split_and_listed_last(self):
         self.transcript([turn("m1", model="vendorx-large"),
@@ -615,6 +947,22 @@ class SubagentTests(AgentCase):
         figures = self.read()
         self.assertTrue(figures["lowerBound"])
         self.assertIn("1 subagent transcript could not be read", figures["reason"])
+
+    def test_a_linked_session_folder_is_not_followed_for_subagents(self):
+        self.transcript([turn("m1", input_tokens=1_000_000, output=0)])
+        # A subagent transcript reachable only through a session folder that is
+        # a link must be refused and named, never read from outside the home.
+        outside = self.root / "outside"
+        (outside / "subagents").mkdir(parents=True)
+        (outside / "subagents" / "agent-a1.jsonl").write_bytes(
+            (json.dumps(turn("s1", model="claude-haiku-5-5",
+                             input_tokens=1_000_000, output=0)) + "\n").encode("utf-8"))
+        sandbox.symlink(outside, self.home / "projects" / "-work-project" / SESSION,
+                        target_is_directory=True)
+        figures = self.read()
+        self.assertTrue(figures["lowerBound"])
+        self.assertIn("1 subagent transcript could not be read", figures["reason"])
+        self.assertAlmostEqual(figures["costUsd"], 4.0)
 
     def test_more_subagent_transcripts_than_one_read_opens_are_named(self):
         self.transcript([turn("m1")])

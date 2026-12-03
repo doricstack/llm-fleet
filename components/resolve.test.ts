@@ -77,6 +77,23 @@ test("a .js import with a query or a hash still finds the .ts and keeps the suff
   assert.equal(result.out, "?v=1|#part");
 });
 
+test("the pane suite is handed to the host's runner only under Node's test runner", async () => {
+  const { HOST_RUNNER, HOST_SUITE, hostSuiteHandoff } = await import("./resolve.ts");
+  const saved = process.env.NODE_TEST_CONTEXT;
+  try {
+    delete process.env.NODE_TEST_CONTEXT;
+    assert.equal(hostSuiteHandoff(HOST_SUITE), false, "not under a test runner");
+    process.env.NODE_TEST_CONTEXT = "child";
+    assert.equal(hostSuiteHandoff(HOST_SUITE), true, "Node started the suite");
+    assert.equal(hostSuiteHandoff(new URL("./resolve.test.ts", import.meta.url).href), false,
+                 "only the pane suite is swapped");
+    assert.match(HOST_RUNNER, /host-pane-runner\.ts$/);
+  } finally {
+    if (saved === undefined) delete process.env.NODE_TEST_CONTEXT;
+    else process.env.NODE_TEST_CONTEXT = saved;
+  }
+});
+
 test("a bare package name is left to Node", () => {
   const result = run({
     "entry.ts": 'import { sep } from "node:path";\nexport const value: string = typeof sep;\n',

@@ -7,6 +7,13 @@
       "maxAgeSeconds": 9007199254740993
     },
     "agents": {
+      "pricePeriods": {
+        "example": [{"from": "2027-02-29", "through": null, "rates": {"input": 1, "output": 2, "cacheRead": 0.1}}],
+        "overlap": [
+          {"from": null, "through": "2027-01-01", "rates": {"input": 1, "output": 2, "cacheRead": 0.1}},
+          {"from": "2027-01-01", "through": null, "rates": {"input": 2, "output": 4, "cacheRead": 0.2}}
+        ]
+      },
       "inputPricePerMTok": {
         "mythos-1": 1e400
       }

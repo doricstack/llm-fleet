@@ -11,7 +11,7 @@
  */
 
 import { hisSkill, isOwnJob } from "./band.js";
-import { mask } from "./mask.js";
+import { DEFAULT_NAME_CHARACTERS, mask } from "./mask.js";
 import type { Snapshot } from "./state.js";
 
 export type FleetEvent = {
@@ -24,7 +24,7 @@ export type FleetEvent = {
 
 /** What a value says once anything secret in it is masked. */
 function said(value: string | null | undefined): string {
-  return mask(value ?? "").text;
+  return mask(value, DEFAULT_NAME_CHARACTERS).text;
 }
 
 /** Everything in a reading worth one alert, each under a key that names it once. */

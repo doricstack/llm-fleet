@@ -41,6 +41,11 @@ LISTING = """\
 """
 
 
+# The two live reads check that this machine's own `top` output parses, not how
+# fast it arrives: a run at reduced priority on a busy machine took 15 seconds.
+LIVE_TOP_SECONDS = 60
+
+
 class LoadCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="fleet-load-"))
@@ -62,12 +67,15 @@ class LoadCase(unittest.TestCase):
             "#!/bin/sh\n"
             "cat '" + str(self.cwds) + "'\n"))
 
-    def config(self, **load_overrides):
+    def config(self, command_seconds=None, **load_overrides):
         source = {"enabled": True, "command": [sys.executable, str(self.lister),
                                                str(self.output)]}
         source.update(load_overrides)
         path = self.root / "config.json"
-        path.write_text(json.dumps({"sources": {"load": source}}), encoding="utf-8")
+        document = {"sources": {"load": source}}
+        if command_seconds is not None:
+            document["timeouts"] = {"commandSeconds": command_seconds}
+        path.write_text(json.dumps(document), encoding="utf-8")
         environment = sandbox.home_environment(self.root)
         environment["PATH"] = str(self.bin) + os.pathsep + environment.get("PATH", "")
         # The reader resolves its commands on the environment it is handed, and
@@ -93,6 +101,11 @@ class ListingTests(LoadCase):
         self.assertEqual(load.elapsed_seconds("03:04"), 184.0)
         self.assertEqual(load.elapsed_seconds("12"), 12.0)
         self.assertIsNone(load.elapsed_seconds("later"))
+
+    def test_the_stored_command_is_masked_before_the_display_cut(self):
+        prefix = "x" * (load.COMMAND_CHARACTERS - 12) + " --"
+        row = load.process_line("101 42.5 204800 01:02:03 " + prefix + "token=example123456")
+        self.assertEqual(row["command"], prefix + "[masked]")
 
     def test_a_line_that_does_not_read_is_refused(self):
         for line in ("101 42.5 204800 01:02:03",
@@ -173,6 +186,19 @@ class ProjectTests(LoadCase):
                          ("example-repo", str(root)))
         # A process lsof did not name carries no project rather than a guess.
         self.assertNotIn("project", rows[202])
+
+    @unittest.skipIf(os.name == "nt", "Windows has no lsof working-directory lookup")
+    def test_load_cleans_the_project_name_and_retains_its_path(self):
+        root = self.root / ("a  b\u034f\u202e" + "p" * 20)
+        (root / ".git").mkdir(parents=True)
+        self.cwds.write_bytes(("p101\nn" + str(root) + "\n").encode("utf-8"))
+        config = self.config()
+        config["limits"]["nameCharacters"] = 12
+        result = load.read_load(config, now=NOW, environ=self.environment)
+        row = next(row for row in result["processes"] if row["pid"] == 101)
+        self.assertEqual(row["project"], "a  b" + "p" * 8)
+        self.assertEqual(row["project_root"], str(root).replace("\u034f", "").replace("\u202e", ""))
+        self.assertEqual(result["state"], "ready")
 
     def test_a_machine_that_cannot_read_folders_draws_no_projects(self):
         (self.bin / "lsof").unlink()
@@ -347,7 +373,7 @@ PhysMem: 126G used (9887M wired, 0B compressor), 1634M unused.
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS is what states these in top")
     def test_the_machine_this_runs_on_reports_its_own_load(self):
-        system = load.system_load(dict(os.environ), 10.0)
+        system = load.system_load(dict(os.environ), LIVE_TOP_SECONDS)
         self.assertIsNotNone(system, "top printed nothing this parser could read")
         assert system is not None
         self.assertGreaterEqual(system["cpuPercent"], 0.0)
@@ -441,7 +467,7 @@ class UnreadableProcessListTests(LoadCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "top is what states these on this Mac")
     def test_the_machine_still_states_its_own_figures(self):
-        result = self.read(command=["not-a-command"])
+        result = self.read(command=["not-a-command"], command_seconds=LIVE_TOP_SECONDS)
         self.assertEqual(result["state"], "unavailable")
         self.assertIsNotNone(result["system"], "the meters went with the process list")
         assert result["system"] is not None

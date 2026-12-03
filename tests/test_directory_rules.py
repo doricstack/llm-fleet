@@ -15,8 +15,12 @@ readers run; a script added to the entry table without a line there fails here.
 """
 
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 from test_plugin_contract import code_positions
@@ -24,17 +28,19 @@ from test_plugin_contract import code_positions
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins" / "llm-fleet"
+SHIELD = ROOT / "plugins" / "secret-shield"
 HOOKS = PLUGIN / "hooks" / "llm-fleet.ts"
 README = PLUGIN / "README.md"
 ENTRIES = PLUGIN / "components" / "entries.ts"
-REGISTER = re.compile(r"export const register: Register = \((?P<on>\w+),")
+REGISTER = re.compile(r"export const register: Register = \((?P<on>\w+)\s*[,)]")
 HOOK = re.compile(r"\bon\(\s*\"[\w.]+\"\s*,(?:\s*\{[^}]*\}\s*,)?\s*async\s*\((?P<params>[^)]*)\)\s*=>")
+GUARD = re.compile(r"\}\)\.catch\(\((?P<params>[^()]*)\)\s*=>")
 DECLARED = re.compile(r"\b(?:const|let|var)\s+(?P<name>[\w$]+)\b")
 DESTRUCTURED = re.compile(r"\b(?:const|let|var)\s*[\[{](?P<names>[^\]}=]*)[\]}]")
 SIGNATURE = re.compile(r"\bfunction\s*[\w$]*\s*\((?P<params>[^)]*)\)")
-ARROW = re.compile(r"\((?P<params>[^()]*)\)\s*(?::\s*[^=]+)?=>")
-ENTRY = re.compile(r"^\s+\w+:\s*\"(?P<path>readers/\w+\.py)\",$", re.MULTILINE)
-FIXED_PROGRAMS = ("claude", "ps", "git", "lsof", "gh", "tmux")
+ARROW = re.compile(r"\((?P<params>[^()]*)\)\s*(?::[ \t]*[^=\r\n]+)?=>")
+ENTRY = re.compile(r"^\s+\w+:\s*\"(?P<path>(?:readers|bin)/\w+\.py)\",$", re.MULTILINE)
+FIXED_PROGRAMS = ("claude", "ps", "git", "lsof", "gh", "tmux", "cmd.exe")
 PRIVACY_URL = "https://doricstack.com/privacy"
 # The README states the module's call list as the listing's answer to what the
 # mod touches, so a member added to the module without a line there is a claim
@@ -87,6 +93,7 @@ def reuses(source: str) -> list[str]:
     code = code_only(source)
     reserved = reserved_names(source)
     hook_lists = {match.start("params") for match in HOOK.finditer(source)}
+    hook_lists.update(match.start("params") for match in GUARD.finditer(source))
     register = REGISTER.search(source)
     found = []
     for match in DECLARED.finditer(code):
@@ -144,6 +151,13 @@ class ReservedNameReading(unittest.TestCase):
         source = '// const on = 1\nconst said = "const next = 2";\n' + self.MODULE
         self.assertEqual(reuses(source), [])
 
+    def test_one_argument_registration_reserves_on_and_allows_its_guard(self):
+        source = self.MODULE.replace("(on, options)", "(on)").replace(
+            "  });", '  }).catch(($, event, next) => next(event));')
+        self.assertEqual(reserved_names(source), {"on", "$", "event", "next"})
+        self.assertEqual(reuses(source), [])
+        self.assertEqual(reuses("const on = 1;\n" + source), ["1: declares on"])
+
     def test_a_helper_taking_the_engine_as_dollar_is_allowed(self):
         source = "async function look($: Engine, state: State) {\n  return state;\n}\n" + self.MODULE
         self.assertEqual(reuses(source), [])
@@ -170,6 +184,34 @@ class FleetDirectoryRules(unittest.TestCase):
         readme = README.read_text(encoding="utf-8")
         missing = [program for program in FIXED_PROGRAMS if "`" + program not in readme]
         self.assertEqual(missing, [])
+
+    def test_the_program_table_discloses_windows_batch_speech(self):
+        readme = README.read_text(encoding="utf-8")
+        self.assertRegex(readme, r"(?m)^\| `cmd\.exe` \|.*Windows.*standard input")
+        speech_row = next(line for line in readme.splitlines() if line.startswith("| `cmd.exe` "))
+        self.assertNotIn("taskkill", speech_row.lower())
+        stopping = [line for line in readme.splitlines()
+                    if line.startswith("| ") and "taskkill" in line.lower()]
+        self.assertEqual(len(stopping), 1, "the table names the one program that stops a reader")
+        self.assertIn("reader", stopping[0].lower())
+
+    def test_the_readme_names_no_speech_variable_it_does_not_read(self):
+        readme = README.read_text(encoding="utf-8")
+        environment = next(line for line in readme.splitlines()
+                           if line.startswith("The hooks module reads terminal identity only"))
+        self.assertIn("`PATHEXT`", environment)
+        for variable in ("SystemRoot", "COMSPEC"):
+            with self.subTest(variable=variable):
+                self.assertNotIn(variable.casefold(), environment.casefold())
+
+    def test_batch_speech_docs_keep_untrusted_text_out_of_command_expansion(self):
+        for path in (README, ROOT / "docs" / "configuration.md"):
+            with self.subTest(path=path):
+                document = path.read_text(encoding="utf-8")
+                self.assertIn("`set /p`", document)
+                self.assertIn("`%LINE%`", document)
+                self.assertIn("command injection", document)
+                self.assertIn('"%~dp0synth.exe" %*', document)
 
     def test_the_readme_says_nothing_leaves_the_machine(self):
         self.assertIn("Nothing about you or your sessions leaves your machine through the plugin.",
@@ -216,13 +258,14 @@ class FleetDirectoryRules(unittest.TestCase):
 
     def test_no_module_reads_an_object_kind_by_reflection(self):
         found = []
-        for path in sorted(PLUGIN.rglob("*.ts")):
-            if ".claude-plugin" in path.parts:
-                continue
-            code = code_only(path.read_text(encoding="utf-8"))
-            for word in ("getPrototypeOf", "Reflect.", "new Proxy", "eval(", "new Function"):
-                if word in code:
-                    found.append("{0}: {1}".format(path.relative_to(PLUGIN), word))
+        for folder in (PLUGIN, SHIELD):
+            for path in sorted(folder.rglob("*.ts")):
+                if ".claude-plugin" in path.parts:
+                    continue
+                code = code_only(path.read_text(encoding="utf-8"))
+                for word in ("getPrototypeOf", "Reflect.", "new Proxy", "eval(", "new Function"):
+                    if word in code:
+                        found.append("{0}: {1}".format(path.relative_to(folder.parent), word))
         self.assertEqual(found, [])
 
     def test_no_module_imports_a_file_by_its_ts_name(self):
@@ -231,13 +274,14 @@ class FleetDirectoryRules(unittest.TestCase):
         # and the directory runs that check: one such import fails the listing.
         found = []
         scanned = 0
-        for path in sorted(PLUGIN.rglob("*.ts")):
-            if ".claude-plugin" in path.parts or path.name.endswith(".d.ts"):
-                continue
-            scanned += 1
-            text = path.read_text(encoding="utf-8")
-            for match in TS_IMPORT.finditer(text):
-                found.append("{0}: {1}".format(path.relative_to(PLUGIN), match.group("spec")))
+        for folder in (PLUGIN, SHIELD):
+            for path in sorted(folder.rglob("*.ts")):
+                if ".claude-plugin" in path.parts or path.name.endswith(".d.ts"):
+                    continue
+                scanned += 1
+                text = path.read_text(encoding="utf-8")
+                for match in TS_IMPORT.finditer(text):
+                    found.append("{0}: {1}".format(path.relative_to(folder.parent), match.group("spec")))
         self.assertGreater(scanned, 10)
         self.assertEqual(found, [])
 
@@ -249,6 +293,98 @@ class FleetDirectoryRules(unittest.TestCase):
         for line in ('import { a } from "./a.js";', 'import type { R } from "claude-code";',
                      'const name = "./a.ts";'):
             self.assertIsNone(TS_IMPORT.search(line), line)
+
+
+def posix_bash() -> str | None:
+    """The bash that runs this repository's scripts here, or None when none does.
+
+    Windows keeps a `bash` on the PATH that is the WSL launcher, which starts no
+    distribution and exits 1 without running the script. The shell these scripts
+    run under there is the Git Bash installed beside git, so it is found that
+    way, and a candidate is believed only when it can see this checkout's own
+    script through its own path rules.
+    """
+    script = (ROOT / ".cits" / "test-impact.sh").as_posix()
+    candidates: list[Path] = []
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            root = Path(git).resolve().parent.parent
+            candidates += [root / "bin" / "bash.exe", root / "usr" / "bin" / "bash.exe",
+                           root / "mingw64" / "bin" / "bash.exe"]
+        program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        candidates.append(Path(program_files) / "Git" / "bin" / "bash.exe")
+    found = shutil.which("bash")
+    if found:
+        candidates.append(Path(found))
+    for candidate in candidates:
+        try:
+            probe = subprocess.run([str(candidate), "-c", 'test -f "$1" && printf ok', "-",
+                                    script],
+                                   capture_output=True, text=True)
+        except OSError:
+            continue
+        if probe.returncode == 0 and probe.stdout == "ok":
+            return str(candidate)
+    return None
+
+
+class ShieldDirectoryRules(unittest.TestCase):
+    def test_impact_plan_discloses_unrun_host_suites(self):
+        script = ROOT / ".cits" / "test-impact.sh"
+        self.assertTrue(script.is_file(), "the impact script is missing")
+        shell = posix_bash()
+        if shell is None:
+            self.skipTest("no bash here can run this checkout's script")
+        with tempfile.TemporaryDirectory() as folder:
+            command = [shell, script.as_posix(), "--repo",
+                       Path(folder).as_posix(), "--tier", "commit", "--dry-run"]
+
+            def plan(host):
+                done = subprocess.run(command, env={**os.environ, "HOST_CLI": host},
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                return done.stdout
+            unavailable = plan("")
+            configured = plan("echo")
+        for name in ("llm-fleet", "secret-shield"):
+            self.assertIn(f"plugins/{name} runs through the host's test kit; not run", unavailable)
+        self.assertNotIn("CI covers it", unavailable)
+        self.assertIn("  $ make test-pane", configured.splitlines())
+        self.assertNotIn("not run", configured)
+
+    def test_host_targets_cover_both_marketplace_plugins(self):
+        marketplace = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_bytes())
+        plugins = [entry["source"].removeprefix("./") for entry in marketplace["plugins"]]
+        self.assertIn("plugins/secret-shield", plugins)
+        for target, args in (("test-pane", "test"), ("plugin-validate", "validate --strict")):
+            with self.subTest(target=target):
+                result = subprocess.run(
+                    ["make", "--no-print-directory", "-s", target, "HOST_CLI=echo"],
+                    cwd=ROOT, capture_output=True, text=True, check=True,
+                )
+                self.assertCountEqual(result.stdout.splitlines(),
+                                      [f"plugin {args} {path}" for path in plugins])
+
+    def test_shield_hooks_reserve_host_names_without_reusing_them(self):
+        source = (SHIELD / "hooks" / "shield.ts").read_text(encoding="utf-8")
+        self.assertEqual(reserved_names(source), {"on", "$", "e", "next"})
+        self.assertEqual(reuses(source), [])
+        self.assertEqual(BRACKET.findall(code_only(source)), [])
+
+    def test_shield_program_table_names_every_entry_and_interpreter(self):
+        readme = (SHIELD / "README.md").read_text(encoding="utf-8")
+        section = re.search(r"^## Programs it runs\n(?P<body>.*?)(?=^## |\Z)", readme, re.M | re.S)
+        self.assertIsNotNone(section)
+        table = section.group("body") if section else ""
+        self.assertIn("| Program | Arguments | Purpose |", table)
+        entries = (SHIELD / "components" / "entries.ts").read_text(encoding="utf-8")
+        scripts = ENTRY.findall(entries)
+        self.assertTrue(scripts, "the shield must declare its Python entry")
+        for script in scripts:
+            self.assertIn("<plugin root>/" + script, table)
+        self.assertIn("/usr/bin/python3", table)
+        self.assertIn("FLEET_SHIELD_PYTHON", table)
 
 
 if __name__ == "__main__":

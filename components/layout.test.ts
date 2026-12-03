@@ -18,7 +18,7 @@ import { test } from "node:test";
 import type { Group, Pane, Row } from "../plugins/llm-fleet/components/layout.ts";
 import type { Tree } from "../plugins/llm-fleet/components/host.ts";
 import {
-  ageText, barCells, countLabel, elementTypes, fit, fitSlots, groupMessage, groupTone,
+  ageText, barCells, cells, countLabel, elementTypes, fit, fitSlots, groupMessage, groupTone,
   renderGroup, renderPane, renderRow, renderedText,
 } from "../plugins/llm-fleet/components/layout.ts";
 import { ACCENT } from "../plugins/llm-fleet/components/cards.ts";
@@ -123,13 +123,15 @@ test("a section names the figures in its columns, once, above its rows", () => {
   const run = open.slice(names).filter((entry) => entry.includes("CPU") || entry.includes("MEM"));
   assert.deepEqual(run.map((entry) => entry.length), [8, 11]);
   // The names end where the figures end: the rows are drawn three cells in,
-  // behind their rail, so the 115 cells the section holds leave the names 112
-  // and a spacer of 96. A header measured without the rail spends those three
-  // cells and stands past the figures its names.
+  // behind their rail, so the 115 cells the section holds leave the names 112,
+  // and `line` spends one of those on the cell before the first name. A header
+  // measured without the rail spends three cells and stands past the figures it
+  // names; one measured without that cell spends a fourth and is cut at the
+  // card's edge, where the names are.
   const spacer = open[names - 1] ?? "";
   assert.equal(spacer.trim(), "");
-  assert.equal(spacer.length + run[0]!.length + run[1]!.length, 96 + 8 + 11);
-  assert.equal(spacer.length, 96);
+  assert.equal(spacer.length + 1 + run[0]!.length + run[1]!.length, 115);
+  assert.equal(spacer.length, 95);
   // Folded, the section draws no rows, so it names no columns above them.
   const folded = renderedText(renderPane(pane({ groups: [group({ columns, collapsed: true })] })));
   assert.equal(folded.some((entry) => entry.includes("CPU")), false);
@@ -324,6 +326,24 @@ test("a row the width has room for keeps the right slot on the same line", () =>
   assert.equal(props.includes("row"), true);
 });
 
+test("an emoji fills two cells, and a name wearing one is never cut through it", () => {
+  // The ranges this module listed covered the faces and the newest blocks and
+  // missed the ones a session name actually wears: a rocket, a star, a watch
+  // and a bolt are drawn two cells wide by every terminal, and counted as one
+  // they ran a line two cells past the pane it was drawn in. A glyph that draws
+  // as text by default keeps its one cell, which is what a terminal does.
+  for (const glyph of ["\u{1F680}", "\u{1F6F8}", "\u{2B50}", "\u{231A}", "\u{26A1}"]) {
+    assert.equal(cells(glyph), 2, glyph);
+    assert.equal(cells("x" + glyph), 3, glyph);
+  }
+  assert.equal(cells("☀"), 1);
+  // A cut over a name made of them lands between whole glyphs and says it cut.
+  const cut = fit("\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}", 9);
+  assert.equal(cells(cut) <= 9, true, cut);
+  assert.equal(cut.endsWith("..."), true, cut);
+  assert.equal(cut.startsWith("\u{1F680}"), true, cut);
+});
+
 test("a row carries what could not be read about it", () => {
   const tree = renderRow(row({ note: { text: "held by 2 processes", color: "warning" } }),
                          WIDE, NARROW_AT);
@@ -456,6 +476,32 @@ test("the dot is the row's state, and a row with no state draws the quiet one", 
   assert.deepEqual([...new Set(colorsIn(working))].sort(), ["success"]);
   const plain = renderRow({ title: "x", meta: [], slot: [] }, WIDE, NARROW_AT);
   assert.deepEqual([...new Set(colorsIn(plain))].sort(), ["subtle"]);
+});
+
+test("a table's column names draw no state dot", () => {
+  // Every other row carries a dot in its state's colour, and a row with no state
+  // at all carries the quiet one. Column names are not an item and are in no
+  // state, so they hold the dot's cell with nothing in it: a dot on a header is
+  // a mark for something that does not exist.
+  const header = renderedText(renderRow({ title: "REPO", header: true, meta: [], slot: [] },
+                                        WIDE, NARROW_AT));
+  assert.equal(header.join("").includes("\u25cf"), false);
+  const row = renderedText(renderRow({ title: "REPO", meta: [], slot: [] }, WIDE, NARROW_AT));
+  assert.equal(row.join("").includes("\u25cf"), true);
+  // The header keeps the cell, so the names under it still line up with the
+  // dot and the space every row between them draws: one cell each, and the same
+  // line width, so a wider blank cannot shift the table's columns.
+  assert.equal((header[0] ?? "").startsWith(" "), true);
+  assert.equal((row[0] ?? "").startsWith("\u25cf"), true);
+  assert.equal(cells(header[0] ?? ""), cells(row[0] ?? ""));
+  assert.equal(cells(header.join("")), cells(row.join("")));
+  // The stacked line below the narrow width holds the same blank.
+  const stacked = renderedText(renderRow({ title: "REPO", header: true, meta: [], slot: [] },
+                                          20, 40));
+  const stackedRow = renderedText(renderRow({ title: "REPO", meta: [], slot: [] }, 20, 40));
+  assert.equal(stacked.join("").includes("\u25cf"), false);
+  assert.equal(stackedRow.join("").includes("\u25cf"), true);
+  assert.equal(cells(stacked[0] ?? ""), cells(stackedRow[0] ?? ""));
 });
 
 test("a section is given the pane's width rather than sized to its contents", () => {
@@ -1482,4 +1528,64 @@ test("the rows a ceiling held back are drawn under the section, hidden until poi
     && node.props.hover !== undefined);
   assert.ok(holder !== undefined, "the held rows are not drawn in a hover-only box");
   assert.equal(renderedText(holder as never).some((value) => value.includes("Held item")), true);
+});
+
+test("session figures hold their right columns when a longer whole name moves them below", () => {
+  const title = "project/" + "release-".repeat(15) + "A";
+  const metrics = (age: string, cost: string): Row => row({
+    title: "build", wholeName: true, meta: [],
+    figures: [{ text: age, width: 8, align: "right" }, { text: cost, width: 9, align: "right" }],
+  });
+  const short = restingLines(renderRow(metrics("8s", "$0.01"), 80, 40));
+  const long = renderRow({ ...metrics("3h39m", "$123.00"), title }, 80, 40);
+  const lines = restingLines(long);
+  assert.ok(short[0]?.endsWith("      8s     $0.01"), short.join("|"));
+  assert.ok(lines[0]?.includes(title), lines.join("|"));
+  assert.ok(lines[1]?.endsWith("   3h39m   $123.00"), lines.join("|"));
+  assert.ok(nodesIn(long).some(node => node.props.justifyContent === "flex-end"));
+  assert.ok(nodesIn(long).some(node => node.props.wrap === "wrap" && node.children.includes(title)));
+});
+
+test("reason headings and the entire masked project root are visible above their rows", () => {
+  const root = "/build/" + "nested/".repeat(18) + "project";
+  const tree = renderGroup(group({ rows: [row({ title: "checkout", wholeName: true,
+    before: [{ text: "Held by a running process" }],
+    project: { root, count: 2, last: true } })] }), 42, 30);
+  const content = renderedText(tree);
+  assert.ok(content.indexOf(root) >= 0);
+  assert.ok(content.indexOf("Held by a running process") > content.indexOf(root));
+  assert.ok(content.indexOf("checkout") > content.indexOf("Held by a running process"));
+});
+
+test("a full cost column uses the same separator as a shorter priced value", () => {
+  const metrics = (cost: string) => renderRow(row({ wholeName: true, meta: [], figures: [
+    { text: "41s", width: 8, align: "right" }, { text: cost, width: 15, align: "right" },
+  ] }), 80, 40);
+  const short = restingLines(metrics("$0.01"))[0]!;
+  const missing = restingLines(metrics("cost not priced"))[0]!;
+  assert.equal(short.length, missing.length);
+  assert.ok(missing.includes("41s cost not priced"));
+});
+
+test("the partial-spend explanation names every affected session on a narrow pane", () => {
+  const reason = "+ excludes unpriced sessions: " + "long-checkout-".repeat(12) + "A, worker B";
+  const tree = renderGroup(group({ wrapNotes: true, notes: [[{ text: reason }]] }), 40, 60);
+  assert.ok(nodesIn(tree).some(node => node.props.wrap === "wrap" && node.children.includes(reason)));
+});
+
+test("the inbox and headroom rows keep their own keys under the pane's root", () => {
+  const tree = renderPane(pane({
+    inbox: { count: 1, state: "ready", rows: [
+      row({ key: "inbox:waiting", title: "Background job waiting" }) ] },
+    headroom: { rows: [
+      row({ key: "headroom:claude", title: "Claude" }),
+      row({ key: "headroom:codex", title: "Codex" }) ] },
+  }));
+  const keys = nodesIn(tree)
+    .map((node) => node.props.key)
+    .filter((key): key is string => typeof key === "string");
+  assert.equal(new Set(keys).size, keys.length, "duplicate keys: " + keys.join(", "));
+  for (const expected of ["inbox:waiting", "headroom:claude", "headroom:codex"]) {
+    assert.ok(keys.includes(expected), expected + " missing from " + keys.join(", "));
+  }
 });

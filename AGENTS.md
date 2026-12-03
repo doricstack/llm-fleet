@@ -35,14 +35,11 @@
 | `tests/test_render_review.py` | Review-page leak refusal tests | Present |
 | `tests/test_statusline_demo.py` | Statusline preview contract: the sample drawn through Node, a recorded payload named as one, a refused configuration, and a missing payload file | Present |
 | `tests/test_runner_entry.py` | Runner start contract: each Node runner draws when started through a link whose name holds a space, refuses bad input there, does nothing when imported, and the preview refuses a render that printed nothing | Present |
-| `tests/test_config_loader.py` | Config contract, resolution, state, and parity tests | Present |
+| `tests/test_config_loader.py` | Config contract, resolution, state, and fixture-corpus tests | Present |
 | `.github/workflows/ci.yml` | On a pull request, `make quality build` and the push-tier impact selection; on main and a `v*` tag, `make test-ci`; Linux and Windows | Present |
 | `plugins/llm-fleet/config/schema.json` | Versioned contract: fields, defaults, source rules, error codes; in the plugin folder because an install copies that folder alone | Present |
 | `plugins/llm-fleet/config/loader.py` | Python loader: validate, resolve, derive source state | Present |
-| `config/loader.ts` | TypeScript loader over the same contract, no build step | Present |
-| `config/parity-runner.ts` | Runs one fixture through the TypeScript loader for the parity suite | Present |
-| `config/loader.test.ts` | TypeScript loader behavior suite, run by `node --test` | Present |
-| `config/fixtures/` | Shared corpus both loaders must agree on | Present |
+| `config/fixtures/` | Shared corpus the loader is tested against | Present |
 | `config/examples/` | A custom section to copy: its configuration and a command that prints rows with bars | Present |
 | `personal/` | The owner's own configuration, linked from the default config path; private, refused by the export | Present |
 | `scripts/typescript-suite.py` | Node runtime check and TypeScript suite runner, writing a JUnit report into the folder a gate names | Present |
@@ -58,10 +55,11 @@
 | `tests/paths.py` | The one place the suites put the plugin root on the import path | Present |
 | `tests/test_plugin_standalone.py` | Proof the plugin folder runs alone: the entry table, the modules that run as a command or work when loaded, and the run cases are the same set, and every entry is run from a lone copy in an unrelated directory with every source on and none allowed to come back failed | Present |
 | `plugins/llm-fleet/components/entries.ts` | The entry table: every Python script the plugin has, and `entryArgv`, the one way a command that starts one is built | Present |
-| `plugins/llm-fleet/readers/` | The seven readers, the host statusline payload and the transcript economics, the machine surface they read through, the read command, the alerts helper (focus, the machine-wide claim, and the voice), and the custom-section reader that runs a person's own commands, the doctor that says what the pane is missing, the setup that writes a starter configuration, and the rate-card refresh (`rates.py`, with its page parsers in `rate_cards.py`), the one request the plugin makes of its own, run detached and never inside a read, and the pacer reader (`pacer.py`), which reads the machine's run slots through pacer's own status command and moves its switch | Present |
+| `plugins/llm-fleet/readers/` | The seven readers, the host statusline payload and the transcript economics, the machine surface they read through, the read command, the alerts helper (focus, the machine-wide claim, and the voice), and the custom-section reader that runs a person's own commands, the doctor that says what the pane is missing, the setup that writes a starter configuration, and the rate-card refresh (`rates.py`, with its page parsers in `rate_cards.py` and Gemini price periods in `gemini_rates.py`), the one request the plugin makes of its own, run detached and never inside a read, the pacer reader (`pacer.py`), which reads the machine's run slots through pacer's own status command, asks its watchdog for the held slots' liveness, and moves its switch, and the payload writer (`payload.py`), which records the statusline payload the host hands the person's statusline command | Present |
 | `plugins/llm-fleet/hooks/`, `plugins/llm-fleet/tests/` | The engine entry, the subset it declares, its suite, and the pane mounted through the host's own test kit | Present |
 | `plugins/llm-fleet/types/` | The hand-written types contract `plugin.json` names as "types": every `$.state` key the entry reads or writes, declared in `PluginState`, and every `$.store` key, declared in `FleetStore` | Present |
 | `tests/test_reader_rates.py`, `tests/test_rate_cards.py`, `tests/fixtures/rate-cards/` | Rate-card contract: each parser against a saved page, a moved column or missing model refused by name, a read that never waits on the network, a failed page kept dated, and a refresh against a closed local port; `FLEET_LIVE_RATE_CARDS=1` reads the real pages | Present |
+| `tests/test_reader_payload.py` | Payload writer contract: the bytes recorded exactly as they arrived, the `{session}` path filled from the payload, an identifier that could climb out refused, one byte over the configured limit refused with the last recording kept, an empty stream recorded as empty, and two writers at once leaving one whole payload | Present |
 | `tests/test_plugin_contract.py` | Contract test: every literal `$.state` key in the plugin's modules is declared in that contract under the manifest's own name, a key that is not a literal is refused, and the entry's store keys and `FleetStore` name the same set | Present |
 | `tests/test_directory_rules.py` | Directory source reading: the hooks module gives `on`, `$`, an event or `next` no other meaning, no module reads an object's kind by reflection, and the README names every script and fixed program the plugin runs | Present |
 | `.claude-plugin/marketplace.json` | The marketplace the install line names: the one plugin, at `./plugins/llm-fleet` | Present |
@@ -72,7 +70,8 @@
 | `components/resolve.ts`, `components/resolve.test.ts` | The resolver every Node run here starts with under `--import`: a relative `./name.js` import that names no file finds `name.ts`, as the host does, and a `.js` that exists is loaded as written | Present |
 | `components/entry.ts` | Whether a runner was started rather than imported: the started path and the module URL compared as real paths on disk, never as strings, since a Windows path, a space and a link each make the strings differ | Present |
 | `plugins/typing/` | Independent input mod | Planned |
-| `plugins/secret-shield/` | Independent masking mod | Planned |
+| `plugins/secret-shield/` | Independent masking mod: the collector `bin/secret_values.py` and its bundled contract, the masker and refusal rules in `hooks/logic.ts`, the hooks in `hooks/shield.ts`, the session reading in `hooks/session.ts`, and its host suite in `tests/`; designed in docs/architecture.md, section Secret Shield collection and masking | Present |
+| `tests/test_secret_shield.py`, `components/secret-shield.test.ts` | Shield contract: the collector against real files and a real process, and the masker and hooks against a stub engine | Present |
 | `plugins/context-keeper/` | Compaction mod | Planned |
 | `plugins/reply-fold/` | Display mod | Planned |
 | `statusline/` | Independent session renderer | Planned |
@@ -84,7 +83,7 @@
 | `Makefile` | Shared setup, fragment index, generated help, includes |
 | `make/config.mk` | Machine/CI paths, runtime root, state, provider homes, Python/Node, export destination |
 | `make/dev.mk` | Setup, build, install/link availability, cache cleanup |
-| `make/test.mk` | Unit/checker, export, config contract and parity, readers, components, TypeScript suite, engine availability, whole CI verification |
+| `make/test.mk` | Unit/checker, export, config contract and fixtures, readers, components, engine availability, whole CI verification |
 | `make/quality.mk` | Indentation lint, typecheck availability, publication violations, doc-format |
 | `make/export.mk` | Dry run, real export, leak check |
 | `make/scripts.mk` | One target per runnable script |
@@ -101,9 +100,8 @@
 | `make test-impacted` | Run only the test files this branch's changes reach, diffed against `origin/main` |
 | `make test-unit` | Run checker tests |
 | `make test-export` | Run exporter tests |
-| `make test-config` | Run the config contract, resolution, and state suites |
+| `make test-config` | Run the config contract, resolution, state and fixture-corpus suites |
 | `make test-readers` | Run the reader suites against real stub commands and job files |
-| `make test-config-parity` | Refuse unless both loaders agree on the shared fixture corpus |
 | `make test-components` | Run the shared layout, pane view model, band, masking, snapshot, and review suites, plus the declared binding check |
 | `make test-components-drift` | Refuse when the engine drops a prop this layout writes; reads the declaration the engine scaffolded into the plugin folder, and takes another engine with `HOST_DECLARATION=<path>` |
 | `make review` | Read the machine and write a pane review page; name its place with `REVIEW_OUT` |
@@ -111,8 +109,7 @@
 | `make configure` | Write a starter configuration where the plugin reads it; one already there is left as it is |
 | `make doctor` | Say what the pane is missing on this machine, and the setting that fixes each |
 | `make host-update` | Bring every Claude home's installed copy up to this tree's version through the host's own update, and prove it took; `HOST_UPDATE_CHECK=1` only reports drift |
-| `make test-typescript` | Run the TypeScript loader suite; report unavailable without Node 22.6+ |
-| `make test-ci` | Run quality, tests, readers, components, the engine-declaration check, TypeScript suite, config parity, build, isolated export checks, and exported-tree round trip |
+| `make test-ci` | Run quality, tests, readers, components, the engine-declaration check, build, isolated export checks, and exported-tree round trip |
 | `make test-export-roundtrip` | Export into a scratch folder, run the exported tree's own checks there, and export it again |
 | `make build` | Compile Python; not a plugin package build |
 | `make quality` | Run indentation lint, doc-format, and publication-policy checks |
@@ -121,9 +118,9 @@
 | `make export PUBLIC_TREE=/tmp/fleet-public-tree` | Preview, validate, and write the selected export |
 | `make clean` | Remove the configured generated build cache |
 | `make test-engine` | Run the plugin entry against a stub of the declared engine subset |
-| `make test-pane HOST_CLI='<command>'` | Draw the pane through the host's own test kit; unavailable without a command |
+| `make test-pane HOST_CLI='<command>'` | Run the Fleet and Secret Shield plugin suites through the host's own test kit; unavailable without a command |
 | `make plugin-boundary` | Refuse a plugin module that imports outside its own folder |
-| `make plugin-validate HOST_CLI='<command>'` | Validate the manifest, hooks, types contract and every module's types through the host with `--strict`, so a warning fails; unavailable without a command |
+| `make plugin-validate HOST_CLI='<command>'` | Validate the manifest, hooks, types contract and every module's types of both plugins, Fleet and Secret Shield, through the host with `--strict`, so a warning fails; unavailable without a command |
 | `make install-check HOST_CLI='<command>'` | Validate the repository as the marketplace the install line names, through the host; unavailable without a command |
 | `make mutants` | Measure what changed through the receipt store and judge it; a slice proved green under the same bytes is reused, and a survivor fails |
 | `make mutants-measure MUTANTS='<id> <id>'` | The harness alone, for one mutant or a few, with no receipt written; `MUTATION_SUITE_TIMEOUT=<seconds>` raises the 300s bound on each suite run, here and under `make mutants`, which hands its environment to every slice |
@@ -134,7 +131,7 @@
 
 | ID | Condition | Required action |
 | --- | --- | --- |
-| DEV-1 | Scaffold development | Require Python 3.11+, Make, and a POSIX shell (Git Bash or WSL on Windows); require Node 22.6+ to run the TypeScript loader tests. |
+| DEV-1 | Scaffold development | Require Python 3.11+, Make, and a POSIX shell (Git Bash or WSL on Windows); require Node 22.6+ to run the TypeScript suites. |
 | DEV-2 | Planned runtime directories | Do not add placeholder plugin source to imply implementation. |
 | DEV-3 | Repository phase | The scaffold phase is over: commits are expected, under the Concurrency and Git section. |
 | TEST-1 | Changed behavior | Test behavior and error paths. |
@@ -172,9 +169,9 @@
 | CFG-6 | Progress | Never invent a denominator or call an interrupted run complete. |
 | CFG-7 | Shared visual primitives | Use Box and Text for what is drawn, Button for a press, Link for a page, and Input for a reply; never Raster or Image. Svg reaches the pane only through a node's `vector`, and Input only where `mount.ts` binds a surface by name as one that draws fields. |
 | CFG-8 | Contract changes | Change `plugins/llm-fleet/config/schema.json` first, with the field's default, its source-state rule when it gates a source, and its test in the same change. |
-| CFG-9 | Loader parity | Put no per-key logic in a single loader: both read the schema, and the shared fixture corpus fails when they disagree. |
-| CFG-10 | Cross-field checks | Declare the check in the schema rules and implement it once per loader; never decide policy inside a language layer. |
-| CFG-11 | Security invariants | Keep the credential, path-identifier, and read-bound invariants outside configuration: a document may extend the stripped variable sets and may never remove a baseline entry. |
+| CFG-9 | Loader contract | Keep per-key logic out of the loader: it reads the schema, and the shared fixture corpus fails when its output drifts from the expected result. |
+| CFG-10 | Cross-field checks | Declare the check in the schema rules and implement it in the one loader; never decide policy inside a language layer. |
+| CFG-11 | Security invariants | Keep the credential, path-identifier, and read-bound invariants outside configuration: a document may extend the stripped variable sets and may never remove a baseline entry; the statusline renderer is the one child that keeps the inherited environment, credential variables included, because it is the person's own status line started as the host starts it. |
 | CFG-12 | Command configuration | Configure a command as an argv array when a reader appends its own arguments; resolve a bare name on the PATH the child receives. |
 | CFG-14 | Read command | Run every reader once and print one object; a reader that raises keeps its slot as a failed source rather than removing a document. `--only <source>` runs that reader alone, for a part the pane folds into the reading it holds, and refuses a source no reader reads. `--settings` runs no reader and prints the configuration's parts alone, for a session that has held no reading and so does not yet know its read times. |
 | CFG-15 | Custom sections | Keep the owner's configuration and sections in `personal/` of the private checkout, which the export refuses by path; ship only the documented example, and draw a section's rows from its command's output with nothing filled in. |

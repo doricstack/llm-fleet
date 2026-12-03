@@ -249,6 +249,11 @@ class WideningTests(FixtureRepository):
         self.assertEqual(self.lines("plugins/llm-fleet/tests/pane.test.ts"),
                          ["host-kit plugins/llm-fleet/tests/pane.test.ts"])
 
+    def test_the_independent_shield_host_kit_suite_is_named(self) -> None:
+        path = "plugins/secret-shield/tests/shield.test.ts"
+        self.write(path, "// host kit\n")
+        self.assertEqual(self.lines(path), ["host-kit " + path])
+
     def test_nothing_changed_selects_nothing(self) -> None:
         self.assertEqual(self.lines(), [])
         self.assertEqual(self.lines("", "  "), [])
@@ -351,14 +356,14 @@ class TypeScriptReachTests(FixtureRepository):
                          ["python-test tests/test_load.py", "ts-suite components/entries.test.ts"])
 
     def test_a_python_test_that_starts_a_typescript_runner_reaches_its_imports(self) -> None:
-        self.write("config/parity-runner.ts", """
+        self.write("config/runner.ts", """
             import { layout } from "../plugins/llm-fleet/components/layout.ts";
             """)
-        self.write("tests/test_parity.py", """
+        self.write("tests/test_runner.py", """
             from pathlib import Path
-            RUNNER = Path(__file__).resolve().parents[1] / "config" / "parity-runner.ts"
+            RUNNER = Path(__file__).resolve().parents[1] / "config" / "runner.ts"
             """)
-        self.assertIn("python-test tests/test_parity.py",
+        self.assertIn("python-test tests/test_runner.py",
                       self.lines("plugins/llm-fleet/components/palette.ts"))
 
     def test_a_declaration_file_is_not_typescript_to_run(self) -> None:
@@ -427,10 +432,10 @@ class ThisRepositoryTests(unittest.TestCase):
     def test_the_sandbox_helper_runs_the_whole_python_suite(self) -> None:
         self.assertIn("python-all tests/sandbox.py", self.lines("tests/sandbox.py"))
 
-    def test_the_schema_reaches_both_loaders(self) -> None:
+    def test_the_schema_reaches_the_loader(self) -> None:
         lines = self.lines("plugins/llm-fleet/config/schema.json")
         self.assertIn("python-test tests/test_config_loader.py", lines)
-        self.assertIn("ts-suite config/loader.test.ts", lines)
+        self.assertFalse([line for line in lines if line.startswith("ts-suite config/")])
 
     def test_every_suite_and_test_file_is_known(self) -> None:
         tests = {path for path in self.repository.files if selector.PYTHON_TESTS.match(path)}

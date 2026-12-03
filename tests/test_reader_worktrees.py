@@ -44,20 +44,80 @@ def run(argv, cwd=None):
                           timeout=60)
 
 
+def origin_repository(repository: Path) -> str:
+    """Write the one-commit repository every case reads, and return its root commit."""
+    def git(*argv):
+        completed = run(["git", *argv], cwd=repository)
+        if completed.returncode != 0:
+            raise RuntimeError(completed.stderr)
+        return completed
+
+    git("init", "-b", "main")
+    git("config", "user.email", "reader@example.invalid")
+    git("config", "user.name", "Reader")
+    (repository / "file.txt").write_bytes(b"one\n")
+    git("add", "file.txt")
+    git("commit", "-m", "first")
+    git("remote", "add", "origin", REMOTE)
+    return git("rev-list", "--max-parents=0", "HEAD").stdout.strip()
+
+
+def absolute_remote(repository: Path) -> str | None:
+    """The remote URL when it names an absolute local path, else None."""
+    answered = run(["git", "config", "--get", "remote.origin.url"], cwd=repository)
+    url = answered.stdout.strip()
+    return url if url and Path(url).is_absolute() else None
+
+
+def relocate_remote(repository: Path, template: Path, url: str) -> None:
+    """Point a copied repository's absolute remote at its own copy.
+
+    Each case reads a copy of the class template. A remote recorded as an
+    absolute path inside the template would send a fetch back to the shared tree,
+    so it is rewritten to the same place inside this copy. A remote outside the
+    template is a shared source the copy may read, and is left as it is.
+    """
+    try:
+        inside = Path(url).relative_to(template)
+    except ValueError:
+        return
+    completed = run(["git", "config", "remote.origin.url",
+                     str(repository / inside)], cwd=repository)
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr)
+
+
 class WorktreeCase(unittest.TestCase):
+    template_origin: Path
+    template_root_oid: str
+    template_remote: str | None
+
+    @classmethod
+    def setUpClass(cls):
+        # The repository every case starts from is built once here, not once per
+        # case: it is the same three objects and one commit each time, and a case
+        # that wants its own history commits into its own copy.
+        super().setUpClass()
+        template = tempfile.TemporaryDirectory(prefix="fleet-worktrees-template-")
+        cls.addClassCleanup(template.cleanup)
+        cls.template_root = template.name
+        cls.template_origin = Path(cls.template_root) / "origin"
+        cls.template_origin.mkdir()
+        cls.template_root_oid = origin_repository(cls.template_origin)
+        cls.template_remote = absolute_remote(cls.template_origin)
+
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="fleet-worktrees-"))
-        self.addCleanup(shutil.rmtree, self.root, True)
+        temporary = tempfile.TemporaryDirectory(prefix="fleet-worktrees-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        # A copy, not a shared tree: the cases merge, commit and register
+        # worktrees, and none of that may reach the template or another case.
         self.origin = self.root / "origin"
-        self.origin.mkdir()
-        self.git("init", "-b", "main", cwd=self.origin)
-        self.git("config", "user.email", "reader@example.invalid", cwd=self.origin)
-        self.git("config", "user.name", "Reader", cwd=self.origin)
-        (self.origin / "file.txt").write_text("one\n", encoding="utf-8")
-        self.git("add", "file.txt", cwd=self.origin)
-        self.git("commit", "-m", "first", cwd=self.origin)
-        self.git("remote", "add", "origin", REMOTE, cwd=self.origin)
-        self.root_oid = self.git("rev-list", "--max-parents=0", "HEAD", cwd=self.origin).stdout.strip()
+        shutil.copytree(type(self).template_origin, self.origin)
+        if type(self).template_remote:
+            relocate_remote(self.origin, type(self).template_origin,
+                            type(self).template_remote)
+        self.root_oid = type(self).template_root_oid
         self.roots = self.root / "worktrees"
         self.roots.mkdir()
         self.state = self.root / "state"
@@ -156,15 +216,73 @@ class WorktreeCase(unittest.TestCase):
         """
         original = worktrees.git
 
-        def answer(argv, where, seconds, env):
+        def answer(argv, where, seconds, env, **kwargs):
             if argv[0] == "for-each-ref":
                 return 128, "", "fatal: the archive lookup failed"
-            return original(argv, where, seconds, env)
+            return original(argv, where, seconds, env, **kwargs)
 
         return mock.patch.object(worktrees, "git", answer)
 
 
+class GitRunTests(unittest.TestCase):
+    def test_git_output_is_read_as_utf_8_and_a_lost_stream_is_unknown(self):
+        # Git writes UTF-8, and decoding it with the runner's code page lost a
+        # branch name whose bytes that code page leaves undefined. The call
+        # asks for UTF-8 now; a stream that still arrives empty is an unknown
+        # answer, never a clean one.
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append(kwargs)
+            return subprocess.CompletedProcess(args=args, returncode=128,
+                                               stdout=None, stderr=None)
+
+        with self.assertRaises(worktrees.ReaderFailure):
+            worktrees.git(["symbolic-ref"], Path("."), 1.0, {}, run_process=fake)
+        self.assertEqual(calls[0]["encoding"], "utf-8")
+        self.assertEqual(calls[0]["errors"], "replace")
+
+
 class ProbeTests(WorktreeCase):
+    def test_integrated_committed_work_is_finished_only_with_a_clean_checkout(self):
+        landed = self.worktree("landed", commit=True)
+        self.merge("landed")
+        self.worktree("new")
+        config = self.config(commands={"cleanup": ["fleet-clean"]})
+        # Supply the observed empty holder list so this tests Git on every platform.
+        def probe(path):
+            row, _ = worktrees.probe_worktree(config, path, self.environment(), [])
+            return row.get("merge_evidence")
+        self.assertEqual(probe(landed), "finished")
+        self.assertEqual(probe(self.roots / "new"), "new")
+        (landed / "still-working").write_bytes(b"unfinished")
+        self.assertEqual(probe(landed), "local-changes")
+        dirty, _ = worktrees.probe_worktree(config, landed, self.environment(), [])
+        self.assertEqual(dirty["cleanup_command"], "")
+        (landed / "still-working").unlink()
+        self.git("reflog", "expire", "--expire=now", "refs/heads/landed")
+        uncertain, _ = worktrees.probe_worktree(config, landed, self.environment(), [])
+        self.assertEqual(uncertain["merge_evidence"], "unconfirmed")
+        self.assertEqual(uncertain["cleanup_command"], "")
+
+    def test_a_held_checkout_never_offers_its_configured_cleanup(self):
+        path = self.worktree("busy", "feat/busy")
+        config = self.config(commands={"cleanup": ["fleet-clean"]})
+        row, _ = worktrees.probe_worktree(config, path, self.environment(),
+                                          [("editor", str(path))])
+        self.assertEqual(row["state"], "held")
+        self.assertEqual(row["error"], "held by editor")
+        self.assertEqual(row["cleanup_command"], "")
+
+    def test_colliding_masked_paths_keep_separate_checkout_and_project_identities(self):
+        self.worktree("org_123456")
+        self.worktree("org_654321")
+        rows = self.read()["worktrees"]
+        self.assertEqual([row["name"] for row in rows], ["[masked]", "[masked]"])
+        self.assertEqual(len({row.get("id") for row in rows}), 2)
+        self.assertEqual(len({row.get("project_id") for row in rows}), 1)
+        self.assertTrue(all(row.get("project_id") for row in rows))
+
     def test_a_branch_that_is_not_in_the_base_ref_is_active(self):
         self.worktree("one", "feat/one", commit=True)
         result = self.read()
@@ -183,6 +301,43 @@ class ProbeTests(WorktreeCase):
         # git answers with the resolved path, which on macOS spells the temporary
         # folder through /private; the two names one folder either way.
         self.assertEqual(Path(row["project_root"]).resolve(), self.origin.resolve())
+
+    def test_two_branches_differing_only_in_the_last_character_stay_two(self):
+        # A branch is a name, not a question: the row carries all of it, so two
+        # branches that share a long prefix are still two branches. The prefix
+        # is long enough to share a namespace and short enough that the ref
+        # file under the repository still fits the path bound Windows sets. The
+        # question limit is put below the name here, so a branch cut at that
+        # limit instead of the name limit would show as two branches gone.
+        prefix = "feat/" + "b" * 120
+        self.worktree("left", prefix + "a")
+        self.worktree("right", prefix + "b")
+        result = self.read(config=self.config(limits={"questionCharacters": 100}))
+        branches = {row["name"]: row["branch"] for row in result["worktrees"]}
+        self.assertEqual(branches["left"], prefix + "a")
+        self.assertEqual(branches["right"], prefix + "b")
+
+    def test_fresh_and_reused_worktree_names_are_cleaned(self):
+        raw_name = "a  b\u034f\u202e" + "n" * 20
+        branch = "feature/to\u034fken=abc12345"
+        renamed = self.origin.with_name("or\u202eigin")
+        self.origin.rename(renamed)
+        self.origin = renamed
+        path = self.worktree(raw_name, branch)
+        config = self.config(limits={"nameCharacters": 18},
+                             timeouts={**HEADROOM, "liveHoldersSeconds": 1})
+        for refresh in (False, False, True):
+            result = self.read(config=config, refresh=refresh)
+            row = result["worktrees"][0]
+            self.assertEqual(row["name"], "a  b" + "n" * 14)
+            self.assertEqual(row["branch"], "feature/[masked]")
+            self.assertEqual(row["path"], str(path).replace("\u034f", "").replace("\u202e", ""))
+            self.assertEqual(Path(row["project_root"]), self.origin.resolve().with_name("origin"))
+            self.assertEqual(result["errors"], [])
+        cache = json.loads((self.state / worktrees.CACHE_NAME).read_bytes())
+        self.assertTrue(cache["probes"], "Git must inspect the real project root")
+        self.assertEqual(list(cache["rowsByPath"].values()), result["worktrees"])
+        self.assertNotIn(str(path), cache["rowsByPath"])
 
     def test_a_branch_contained_in_the_base_ref_is_merged(self):
         self.worktree("one", "feat/one")
@@ -209,6 +364,25 @@ class ProbeTests(WorktreeCase):
         self.assertEqual(row["error"], "detached worktree has no cleanup branch")
         # With no branch there is nothing to compare, so whether it is merged is unknown.
         self.assertIsNone(row["merged"])
+
+    def test_a_common_dir_lookup_that_fails_does_not_call_the_branch_detached(self):
+        # Git before 2.31 does not know --path-format, so the common-dir call
+        # fails while symbolic-ref still names the branch. The branch is known
+        # and only the project is not; the row must not borrow the common-dir
+        # call's exit code and call an attached checkout detached.
+        path = self.worktree("one", "feat/one", commit=True)
+        config = self.config()
+
+        def answer(argv, **kwargs):
+            if "--path-format=absolute" in argv:
+                return subprocess.CompletedProcess(argv, 129, "", "fatal: unknown option")
+            return subprocess.run(argv, **kwargs)
+
+        body, _ = worktrees.probe_worktree(
+            config, path, self.environment(), [], run_process=answer)
+        self.assertEqual(body["branch"], "feat/one")
+        self.assertNotIn("detached", body.get("error") or "")
+        self.assertNotIn("project_root", body)
 
     def test_a_base_ref_that_is_not_there_is_reported_rather_than_assumed(self):
         self.worktree("one", "feat/one", commit=True)
@@ -370,10 +544,12 @@ class ProbeTests(WorktreeCase):
 class CleanupCommandTests(WorktreeCase):
     def test_a_configured_cleanup_command_is_offered_with_the_worktree_and_branch(self):
         path = self.worktree("one", "feat/one")
-        config = self.config(**{"commands": {"cleanup": ["fleet-clean", "--quiet"]}})
+        config = self.config(commands={"cleanup": ["fleet-clean", "--quiet"]},
+                             limits={"nameCharacters": 6})
         with self.holders_free(), mock.patch.object(worktrees, "PLATFORM", "posix"):
             row = self.row(worktrees.read_worktrees(config, environ=self.environment(), now=NOW),
                            "one")
+        self.assertEqual(row["branch"], "feat/o")
         self.assertEqual(shlex.split(row["cleanup_command"]),
                          ["fleet-clean", "--quiet", "cleanup", "--worktree", str(path),
                           "--branch", "feat/one"])
@@ -515,10 +691,10 @@ class StoreTests(WorktreeCase):
         original = worktrees.git
         calls: list[str] = []
 
-        def slow(argv, where, seconds, env):
+        def slow(argv, where, seconds, env, **kwargs):
             calls.append(argv[0])
             time.sleep(0.35)
-            return original(argv, where, seconds, env)
+            return original(argv, where, seconds, env, **kwargs)
 
         worktrees.git = slow
         try:
@@ -565,13 +741,13 @@ class StoreTests(WorktreeCase):
         # A probe the budget ended never got an answer from merge-base, so its
         # row may claim neither merged nor not merged, and says which bound
         # stopped it.
-        self.worktree("one", "feat/one", commit=True)
+        path = self.worktree("o\u202ene", "feat/one", commit=True)
         config = self.config(**{"timeouts": {"worktreeProbeSeconds": 1, "gitSeconds": 1}})
         original = worktrees.git
 
-        def slow(argv, where, seconds, env):
+        def slow(argv, where, seconds, env, **kwargs):
             time.sleep(0.35)
-            return original(argv, where, seconds, env)
+            return original(argv, where, seconds, env, **kwargs)
 
         worktrees.git = slow
         try:
@@ -579,6 +755,7 @@ class StoreTests(WorktreeCase):
         finally:
             worktrees.git = original
         [row] = result["worktrees"]
+        self.assertEqual(row["path"], str(path.with_name("one")))
         self.assertIsNone(row["merged"])
         self.assertEqual(row["state"], "unknown")
         self.assertEqual(row["cleanup_command"], "")
@@ -603,6 +780,28 @@ class CacheTests(WorktreeCase):
         self.worktree("two", "feat/two")
         again = self.read(refresh=True)
         self.assertEqual(sorted(row["name"] for row in again["worktrees"]), ["one", "two"])
+
+    def test_a_fresh_cache_from_before_path_cleaning_is_rebuilt(self):
+        self.worktree("one", "feat/one")
+        self.state.mkdir(parents=True, exist_ok=True)
+        legacy = {"at": NOW, "nameCharacters": self.config()["limits"]["nameCharacters"],
+                  "worktrees": [{"name": "old", "path": "o\u202eld"}]}
+        (self.state / worktrees.CACHE_NAME).write_bytes(json.dumps(legacy).encode("utf-8"))
+        self.assertEqual([row["name"] for row in self.read()["worktrees"]], ["one"])
+
+    def test_a_fresh_cache_whose_rows_are_not_a_map_is_rebuilt(self):
+        # A cache written after identity cleaning but before rows became a map
+        # passes the identity check, so only the row shape sends it back for a
+        # probe. Served as fresh it would answer empty with worktrees on disk.
+        self.worktree("one", "feat/one")
+        self.state.mkdir(parents=True, exist_ok=True)
+        legacy = {"at": NOW, "nameCharacters": self.config()["limits"]["nameCharacters"],
+                  "identityVersion": 1,
+                  "rowsByPath": [{"name": "old", "path": "o" + chr(0x202E) + "ld"}]}
+        (self.state / worktrees.CACHE_NAME).write_bytes(json.dumps(legacy).encode("utf-8"))
+        result = self.read()
+        self.assertEqual([row["name"] for row in result["worktrees"]], ["one"])
+        self.assertEqual(result["state"], "ready")
 
     def test_a_cache_that_is_not_readable_is_ignored(self):
         self.worktree("one", "feat/one")
@@ -726,9 +925,9 @@ class ProbeReuseTests(WorktreeCase):
         seen: list[str] = []
         original = worktrees.git
 
-        def recording(argv, where, seconds, env):
+        def recording(argv, where, seconds, env, **kwargs):
             seen.append(argv[0])
-            return original(argv, where, seconds, env)
+            return original(argv, where, seconds, env, **kwargs)
 
         return seen, mock.patch.object(worktrees, "git", recording)
 
@@ -1021,7 +1220,9 @@ class HolderTests(WorktreeCase):
                 self.assertIs(row["held"], held)
                 self.assertEqual(row["state"], state)
                 self.assertEqual(row.get("error", ""), error)
-                if held is None:
+                # docs/pane-design.md U1-07: a held or indeterminate checkout
+                # offers no cleanup command; only one the check proved free does.
+                if held is None or held:
                     self.assertEqual(row["cleanup_command"], "")
                 else:
                     self.assertNotEqual(row["cleanup_command"], "")
@@ -1080,6 +1281,92 @@ class HolderTests(WorktreeCase):
 
     def test_the_holder_list_does_not_call_a_sleeping_holder_a_user(self):
         self.assertEqual(sorted(worktrees.INERT_HOLDERS), ["caffeinat", "caffeinate"])
+
+
+class TemplateTests(WorktreeCase):
+    def test_readonly_git_objects_do_not_keep_temporary_repositories(self):
+        class DisposableCase(WorktreeCase):
+            pass
+
+        DisposableCase.setUpClass()
+        case = DisposableCase()
+        roots = [Path(DisposableCase.template_root)]
+        try:
+            case.setUp()
+            roots.append(case.root)
+            for repository in (DisposableCase.template_origin, case.origin):
+                objects = repository / ".git" / "objects"
+                files = [path for path in objects.glob("??/*") if path.is_file()]
+                self.assertTrue(files, "the fixture has no loose Git objects")
+                for path in files:
+                    path.chmod(stat.S_IREAD)
+                    if os.name != "nt":
+                        # POSIX removes read-only files unless their parent is read-only too.
+                        path.parent.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        finally:
+            case.doCleanups()
+            DisposableCase.doClassCleanups()
+        try:
+            for root in roots:
+                with self.subTest(root=root):
+                    self.assertFalse(root.exists(), f"temporary repository was left at {root}")
+        finally:
+            # Recover permissions and clean up if the assertion caught a leak.
+            for root in roots:
+                if root.exists():
+                    for path in root.rglob("*"):
+                        path.chmod(stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+                    shutil.rmtree(root)
+
+    def assert_template_history(self, template: Path) -> None:
+        history = run(["git", "log", "--all", "--format=%s"], cwd=template)
+        self.assertEqual(history.returncode, 0, "could not read template history: " + history.stderr)
+        self.assertEqual(history.stdout.splitlines(), ["first"],
+                         "template must contain its one seed commit")
+
+    def test_each_case_reads_its_own_copy_of_one_class_template(self):
+        template = type(self).template_origin
+        self.assertTrue((template / ".git").is_dir())
+        self.assertNotEqual(template.resolve(), self.origin.resolve())
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir").stdout.strip())
+        self.assertEqual(git_dir.resolve(), (self.origin / ".git").resolve(),
+                         "the case reads the shared template's Git directory")
+        self.assertEqual(self.git("rev-list", "--max-parents=0", "HEAD").stdout.strip(),
+                         self.root_oid)
+        # A commit made here belongs to this case's copy only, so the next case
+        # starts from the same template instead of from this one's history.
+        self.git("commit", "--allow-empty", "-m", "case-only")
+        self.assert_template_history(template)
+
+    def test_an_unreadable_template_history_fails_the_isolation_check(self):
+        not_a_repo = self.root / "missing-repository"
+        not_a_repo.mkdir()
+        with self.assertRaisesRegex(AssertionError, "could not read template history"):
+            self.assert_template_history(not_a_repo)
+
+    def test_an_empty_template_history_fails_the_isolation_check(self):
+        empty = self.root / "empty-repository"
+        empty.mkdir()
+        self.git("init", cwd=empty)
+        with self.assertRaisesRegex(AssertionError, "template must contain its one seed commit"):
+            self.assert_template_history(empty)
+
+    def test_an_absolute_remote_is_pointed_at_the_copy_not_the_template(self):
+        template = self.root / "template-with-path-remote"
+        template.mkdir()
+        origin_repository(template)
+        inside = template / "parts" / "shared.git"
+        inside.mkdir(parents=True)
+        self.assertEqual(run(["git", "config", "remote.origin.url", str(inside)],
+                             cwd=template).returncode, 0)
+        copied = self.root / "copy"
+        shutil.copytree(template, copied)
+        url = absolute_remote(copied)
+        if url is None:
+            self.fail("a remote recorded as an absolute path was not read back")
+        relocate_remote(copied, template, url)
+        answered = run(["git", "config", "--get", "remote.origin.url"], cwd=copied)
+        self.assertEqual(Path(answered.stdout.strip()), copied / "parts" / "shared.git")
 
 
 if __name__ == "__main__":

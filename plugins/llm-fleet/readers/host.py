@@ -24,6 +24,8 @@ if __package__ in (None, ""):
     import plugin_root  # noqa: F401  (puts the plugin root on the import path)
 
 from config.loader import ConfigError, load_config
+from readers.runtime import clean_name, read_byte_limit
+from readers.session import parse_payload
 
 STATE_READY = "ready"
 STATE_EMPTY = "empty"
@@ -71,6 +73,7 @@ def read_payload(stream: IO[bytes], max_bytes: int) -> bytes:
     """Read at most `max_bytes`; one byte more is a refusal, never a truncation."""
     if max_bytes < 1:
         raise HostPayloadError("the byte limit must be positive")
+    max_bytes = read_byte_limit(max_bytes)
     data = stream.read(max_bytes + 1)
     if data is None:
         raise HostPayloadError("the stream returned no bytes")
@@ -125,7 +128,7 @@ def limit_block(payload: dict[str, Any], *path: str) -> dict[str, Any]:
     return result
 
 
-def read_statusline(stream: IO[bytes], *, max_bytes: int) -> dict[str, Any]:
+def read_statusline(stream: IO[bytes], *, max_bytes: int, name_limit: int) -> dict[str, Any]:
     """The host payload as a document, with every absent field named."""
     try:
         data = read_payload(stream, max_bytes)
@@ -136,8 +139,10 @@ def read_statusline(stream: IO[bytes], *, max_bytes: int) -> dict[str, Any]:
         # not a failure, and it is not an empty session either.
         return {"state": STATE_EMPTY, "absent": []}
     try:
-        payload = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        payload = parse_payload(data)
+    except RecursionError:
+        return {"state": STATE_FAILED, "reason": "JSON nesting limit exceeded", "absent": []}
+    except ValueError as error:
         return {"state": STATE_FAILED, "reason": type(error).__name__, "absent": []}
     if not isinstance(payload, dict):
         return {"state": STATE_FAILED, "reason": "the payload is not an object", "absent": []}
@@ -147,7 +152,8 @@ def read_statusline(stream: IO[bytes], *, max_bytes: int) -> dict[str, Any]:
         document[key] = {}
 
     for source, name in TEXT_PATHS:
-        value = text(payload.get(source))
+        raw = payload.get(source)
+        value = (clean_name(raw, name_limit) or None) if source == "session_name" else text(raw)
         if value is None:
             document["absent"].append(name)
         else:
@@ -185,6 +191,11 @@ def read_statusline(stream: IO[bytes], *, max_bytes: int) -> dict[str, Any]:
     for source, name in PASSTHROUGH:
         value = payload.get(source)
         if isinstance(value, dict) and value:
+            if source == "worktree":
+                value = dict(value)
+                for key in ("name", "branch"):
+                    if key in value:
+                        value[key] = clean_name(value[key], name_limit)
             document[name] = value
         else:
             document["absent"].append(name)
@@ -199,17 +210,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="override the configured byte limit, for a test with a small payload")
     parser.add_argument("--pretty", action="store_true")
     args = parser.parse_args(argv)
-    if args.max_bytes is not None:
-        limit = args.max_bytes
-    else:
-        try:
-            config = load_config(args.config)
-        except ConfigError as refusal:
-            json.dump({"configErrors": refusal.errors}, sys.stdout, indent=2)
-            sys.stdout.write("\n")
-            return 2
-        limit = config["limits"]["hostPayloadBytes"]
-    document = read_statusline(sys.stdin.buffer, max_bytes=limit)
+    try:
+        config = load_config(args.config)
+    except ConfigError as refusal:
+        json.dump({"configErrors": refusal.errors}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 2
+    limits = config["limits"]
+    limit = limits["hostPayloadBytes"] if args.max_bytes is None else args.max_bytes
+    document = read_statusline(sys.stdin.buffer, max_bytes=limit,
+                               name_limit=limits["nameCharacters"])
     json.dump(document, sys.stdout, indent=2 if args.pretty else None, sort_keys=False)
     sys.stdout.write("\n")
     return 0 if document["state"] == STATE_READY else 1

@@ -28,30 +28,34 @@ Run with: python3 plugins/llm-fleet/readers/session.py --config <path>
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, suppress
 import json
 import math
 import os
 from pathlib import Path
-import re
+import stat
 import sys
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 if __package__ in (None, ""):
     import plugin_root  # noqa: F401  (puts the plugin root on the import path)
 
 from config.loader import ConfigError, load_config
-from readers.runtime import read_bounded_json
+from readers.codex_usage import ENTRY_LIMIT, rollout_files
+from readers.runtime import (READ_FLAGS, clean_name, read_bounded_json, read_byte_limit,
+                             read_with_sentinel)
+from readers.session_usage import SESSION_ID, session_usage
 
-# A session identifier names a file in the status line's own folder. Nothing
-# that could climb out of it is accepted, which is the same rule the job reader
-# applies to an identifier that names its folder.
-SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 # The name the status line gives each priced session's file.
 SPEND_FILE = "*-session-*.json"
 # A window the resolved configuration cannot have produced still has to draw
 # something, and the declared default is the one the schema documents.
 DEFAULT_SPEND_SECONDS = 86400
+
+# A test's hook, run once the payload is measured and before it is read, so a
+# file that grows after it is opened can be staged without a timing race.
+_grew: Callable[[], None] | None = None
 
 STATE_READY = "ready"
 STATE_EMPTY = "empty"
@@ -106,7 +110,7 @@ def number(value: Any) -> float | int | None:
     """A number, or nothing. A boolean is not a number, however Python counts it."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value
+    return value if -sys.float_info.max <= value <= sys.float_info.max else None
 
 
 def at(payload: Mapping[str, Any], *path: str) -> Any:
@@ -126,7 +130,7 @@ def named(value: Any) -> Any:
     of an object at somebody. What the pane wants to know about a worktree or a
     pull request is that there is one.
     """
-    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+    if isinstance(value, str):
         return value
     if isinstance(value, bool):
         return "yes" if value else "no"
@@ -134,7 +138,7 @@ def named(value: Any) -> Any:
         return "present" if value else None
     if isinstance(value, list):
         return str(len(value)) + " set" if value else None
-    return None
+    return number(value)
 
 
 def priced_cost(document: Any) -> float | None:
@@ -148,7 +152,12 @@ def priced_cost(document: Any) -> float | None:
     cost = usage.get("cost") if isinstance(usage, dict) else None
     if isinstance(cost, bool) or not isinstance(cost, (int, float)):
         return None
-    if not math.isfinite(cost) or cost < 0:
+    try:
+        if not math.isfinite(cost) or cost < 0:
+            return None
+    except OverflowError:
+        # An integer past the range a float can hold is no figure this layer
+        # can price, and drawing it would be a cost nobody can pay.
         return None
     return float(cost)
 
@@ -213,19 +222,127 @@ def spend_in_window(source: Mapping[str, Any], limit: int, *,
 SESSION_PLACEHOLDER = "{session}"
 
 
-def payload_path(declared: str, session_id: str) -> Path | None:
-    """The file this session's payload is in, or None when it cannot be named.
+# Keep payload nesting consistent across versions of Python's JSON parser.
+MAX_PAYLOAD_JSON_DEPTH = 512
 
-    One renderer serves every session on the machine, so a single file holds
-    whichever session rendered last. A declared path holding the placeholder is
-    filled with the identifier this read was asked about, and an identifier that
-    is absent or could climb out of its folder names nothing at all.
-    """
-    if SESSION_PLACEHOLDER not in declared:
-        return Path(declared)
-    if not session_id or not SESSION_ID.fullmatch(str(session_id)):
-        return None
-    return Path(declared.replace(SESSION_PLACEHOLDER, str(session_id)))
+
+def parse_payload(raw: bytes | bytearray) -> Any:
+    # The host reader also passes through nested objects. Filter floating-point
+    # overflow while decoding so even a nested value stays serializable.
+    def finite_float(text: str) -> float | None:
+        value = float(text)
+        return value if math.isfinite(value) else None
+
+    document = json.loads(raw.decode("utf-8"), parse_float=finite_float, parse_constant=finite_float)
+    pending = [(document, 1)] if isinstance(document, (dict, list)) else []
+    while pending:
+        item, depth = pending.pop()
+        if depth > MAX_PAYLOAD_JSON_DEPTH:
+            raise RecursionError("statusline JSON nesting limit exceeded")
+        children = item.values() if isinstance(item, dict) else item
+        pending.extend((child, depth + 1) for child in children
+                       if isinstance(child, (dict, list)))
+    return document
+
+
+def payload_path(declared: str, session_id: str, *, writing: bool = False
+                 ) -> tuple[Path | None, str | None]:
+    """Resolve the same session target for both sides of the recording."""
+    uses_session = SESSION_PLACEHOLDER in declared
+    if uses_session and (not session_id or not SESSION_ID.fullmatch(str(session_id))):
+        return None, "the payload path names a session and there is no usable session_id"
+
+    try:
+        if "\0" in declared:
+            raise ValueError("embedded null character in the configured payload path")
+        target = Path(declared.replace(SESSION_PLACEHOLDER, str(session_id)))
+        # The writer uses the resolved parent and replaces the final entry.
+        destination = target.parent.resolve() / target.name
+        if not uses_session:
+            return (destination if writing else destination.resolve()), None
+
+        folder_parts = []
+        for part in Path(declared).parent.parts:
+            if SESSION_PLACEHOLDER in part:
+                break
+            folder_parts.append(part)
+        folder = Path(*folder_parts).resolve()
+        resolved = destination.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None, "the configured payload path could not be resolved"
+
+    if (not destination.is_relative_to(folder)
+            or not resolved.is_relative_to(folder) or resolved == folder):
+        return None, "the payload target resolves outside the configured folder"
+    return (destination if writing else resolved), None
+
+
+class RecordingDirectory:
+    """Open and replace entries in the canonical parent returned by payload_path."""
+
+    def __init__(self, parent: Path, fd: int | None):
+        self.parent = parent
+        self.fd = fd
+        self.identity = parent.stat() if fd is None else None
+
+    def _checked_path(self, name: str) -> Path:
+        if (self.parent.resolve(strict=True) != self.parent
+                or not os.path.samestat(self.identity, self.parent.stat())):
+            raise OSError("the recording directory changed")
+        return self.parent / name
+
+    def open(self, name: str, flags: int) -> int:
+        flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if self.fd is None:
+            path = self._checked_path(name)
+            if path.resolve() != path:
+                raise OSError("the recording entry changed")
+            return os.open(path, flags, 0o600)
+        return os.open(name, flags, 0o600, dir_fd=self.fd)
+
+    def replace(self, source: str, target: str) -> None:
+        if self.fd is None:
+            os.replace(self._checked_path(source), self._checked_path(target))
+        else:
+            os.replace(source, target, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+
+    def unlink(self, name: str) -> None:
+        if self.fd is None:
+            os.unlink(self._checked_path(name))
+        else:
+            os.unlink(name, dir_fd=self.fd)
+
+
+@contextmanager
+def recording_directory(path: Path, *, create: bool = False) -> Iterator[RecordingDirectory]:
+    """Walk the checked absolute path without following a replacement link."""
+    parent = path.parent
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_DIRECTORY"):
+        # Python on Windows has no directory-relative open or rename. Prove
+        # the canonical parent before creating it and again at each use.
+        if parent.resolve() != parent:
+            raise OSError("the recording directory changed")
+        if create:
+            parent.mkdir(parents=True, exist_ok=True)
+        yield RecordingDirectory(parent, None)
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(parent.anchor, flags)
+    try:
+        for part in parent.parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield RecordingDirectory(parent, fd)
+    finally:
+        os.close(fd)
 
 
 def provider_cost(source: Mapping[str, Any], session_id: str, model: str,
@@ -267,27 +384,51 @@ CODEX_MODELS = ("codex", "gpt-")
 # last rate-limit line is what this reads, so it reads the end of the file and
 # never more than the byte bound the caller names.
 ROLLOUT_SCAN_LINES = 2000
-ROLLOUT = "rollout-*.jsonl"
 
 
 def read_tail(path: Path, limit: int) -> str | None:
     """The last `limit` bytes of a file, as text, or nothing it could not read.
 
     A tail that starts mid-line drops that partial line: it is not a record, and
-    parsing half a record is how a figure gets invented.
+    parsing half a record is how a figure gets invented. The file is opened the
+    way every other reader opens one: never through a link, never waiting on a
+    pipe, and only when the descriptor turns out to be a regular file.
     """
-    try:
-        with path.open("rb") as handle:
-            size = handle.seek(0, os.SEEK_END)
-            start = max(0, size - limit)
-            handle.seek(start)
-            data = handle.read(limit)
-    except (OSError, ValueError):
+    if os.path.islink(path):
         return None
+    try:
+        handle = os.open(path, READ_FLAGS)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        start = max(0, info.st_size - limit)
+        os.lseek(handle, start, os.SEEK_SET)
+        chunks = []
+        remaining = min(limit, info.st_size - start)
+        while remaining > 0:
+            chunk = os.read(handle, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(handle)
     if start > 0:
         cut = data.find(b"\n")
         data = data[cut + 1:] if cut >= 0 else b""
     return data.decode("utf-8", errors="replace")
+
+
+# The label the headroom table prints beside a figure, so a person reading it
+# knows which evidence it came from: the host's own report, the file the status
+# line writes for the account, or the newest rollout Codex wrote.
+CODEX_SOURCE = "Codex rollout"
 
 
 def codex_window(name: str, entry: Any) -> dict[str, Any] | None:
@@ -330,13 +471,33 @@ def codex_credit(credits: Any) -> float | None:
     return float(balance) if balance is not None and math.isfinite(balance) else None
 
 
-def codex_limits(folder: str | Path | None, limit: int) -> dict[str, Any]:
+def _regular_file(path: Path) -> os.stat_result | None:
+    """The file's own metadata when it is a regular file, or nothing.
+
+    `lstat` never follows a link and a file that vanished since the walk saw it
+    is only a skipped rollout. A directory, a pipe or a link is not a rollout,
+    and reading one would be this layer trusting a name the session owns.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def codex_limits(folder: str | Path | None, limit: int, files: int,
+                 scan: Any = os.scandir) -> dict[str, Any]:
     """The rate-limit windows the newest Codex rollout reports, or unavailable.
 
     Codex writes one rollout per session under `~/.codex/sessions`, and the last
     `token_count` event in it carries the windows the person is metered by. A
     folder that is not there, or a rollout whose tail holds no parseable limits,
     is a state that says so: nothing here is reported as a nought.
+
+    Discovery is the same bounded walk session attribution uses, so a sessions
+    folder holding more entries than the configured limit costs this read only
+    the entries the bound admits. `scan` is the folder listing, named by a test
+    that counts what a read visits.
     """
     def unavailable(reason: str) -> dict[str, Any]:
         return {"state": STATE_UNAVAILABLE,
@@ -344,21 +505,28 @@ def codex_limits(folder: str | Path | None, limit: int) -> dict[str, Any]:
 
     if not folder:
         return unavailable("no folder is configured for Codex sessions")
-    directory = Path(str(folder))
+    try:
+        directory = Path(str(folder)).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return unavailable("the Codex sessions folder is not there")
     if not directory.is_dir():
         return unavailable("the Codex sessions folder is not there")
     newest: Path | None = None
     newest_at = -1.0
+    problems: set[str] = set()
     try:
-        for candidate in directory.rglob(ROLLOUT):
-            if not candidate.is_file():
+        for candidate in rollout_files(directory, files, problems, scan=scan):
+            info = _regular_file(candidate)
+            if info is None:
                 continue
-            modified = candidate.stat().st_mtime
+            modified = info.st_mtime
             if modified > newest_at:
                 newest, newest_at = candidate, modified
     except OSError:
         return unavailable("the Codex sessions folder could not be read")
     if newest is None:
+        if ENTRY_LIMIT in problems:
+            return unavailable("the Codex sessions folder holds no rollout within the entry limit")
         return unavailable("the Codex sessions folder holds no rollout")
     tail = read_tail(newest, limit)
     if tail is None:
@@ -383,7 +551,7 @@ def codex_limits(folder: str | Path | None, limit: int) -> dict[str, Any]:
         if not windows:
             continue
         found: dict[str, Any] = {"state": STATE_READY, "provider": "codex",
-                                 "windows": windows}
+                                 "source": CODEX_SOURCE, "windows": windows}
         balance = codex_credit(limits.get("credits"))
         if balance is not None:
             found["creditsBalance"] = balance
@@ -392,14 +560,9 @@ def codex_limits(folder: str | Path | None, limit: int) -> dict[str, Any]:
 
 
 def codex_folder(source: Mapping[str, Any]) -> Path | None:
-    """Where Codex keeps its rollouts: the configured folder, or the default."""
+    """Where Codex keeps its rollouts: the configured folder, and no other."""
     declared = source.get("codexSessions")
-    if declared:
-        return Path(str(declared))
-    home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
-    if not home:
-        return None
-    return Path(home) / ".codex" / "sessions"
+    return Path(str(declared)) if declared else None
 
 
 # A Claude session whose payload carries no windows still has an account behind
@@ -409,6 +572,16 @@ CLAUDE_MODELS = ("claude",)
 # file, the name the pane draws it under, and the minutes it spans.
 CLAUDE_LIMITS_FILE = "claude-rate-limits.json"
 CLAUDE_WINDOWS = (("five_hour", "five_hour", 300), ("weekly", "weekly", 10080))
+
+# The payload fields that report each of those windows, by the length it spans:
+# a field present here is this session's own report of that window, and the
+# account's file is read for the window it did not report. A reset alone is a
+# report: the file must not stand over a timestamp the host itself sent.
+CLAUDE_WINDOW_FIELDS = (("fiveHourUsedPercent", 300), ("fiveHourResetsAt", 300),
+                        ("sevenDayUsedPercent", 10080), ("weekResetsAt", 10080))
+
+
+CLAUDE_FILE_SOURCE = "Status line limits file"
 
 
 def claude_window(name: str, minutes: float, entry: Any) -> dict[str, Any] | None:
@@ -466,10 +639,11 @@ def claude_limits(source: Mapping[str, Any], limit: int) -> dict[str, Any] | Non
                if (window := claude_window(name, minutes, document.get(key))) is not None]
     if not windows:
         return unavailable("the Claude rate limits file carries no windows")
-    return {"state": STATE_READY, "provider": "claude", "windows": windows}
+    return {"state": STATE_READY, "provider": "claude", "source": CLAUDE_FILE_SOURCE,
+            "windows": windows}
 
 
-def session_limits(source: Mapping[str, Any], model: str, limit: int,
+def session_limits(source: Mapping[str, Any], model: str, limit: int, files: int,
                    document: Mapping[str, Any] | None = None) -> Any:
     """The provider's own windows for this session, and nothing for any other.
 
@@ -483,16 +657,30 @@ def session_limits(source: Mapping[str, Any], model: str, limit: int,
     if not source.get("enabled"):
         return None
     if str(model).lower().startswith(CODEX_MODELS):
-        found = codex_limits(codex_folder(source), limit)
+        found = codex_limits(codex_folder(source), limit, files)
         if found.get("state") == STATE_READY and "creditsBalance" in found:
             found["credits"] = found.pop("creditsBalance")
         return found
     if not str(model).lower().startswith(CLAUDE_MODELS):
         return None
-    carried = document or {}
-    if "fiveHourUsedPercent" in carried or "sevenDayUsedPercent" in carried:
+    carried = document if document and document.get("state") == STATE_READY else {}
+    # Per window, not per provider: the payload stands over the file for each
+    # window it reported, and only that one. Dropping the file because one
+    # window came back lost the other window entirely.
+    reported = {minutes for field, minutes in CLAUDE_WINDOW_FIELDS if field in carried}
+    found = claude_limits(source, limit)
+    if found is None:
         return None
-    return claude_limits(source, limit)
+    if found.get("state") != STATE_READY:
+        # The file saying it cannot be read is news the payload already covers
+        # when it carried a window; drawn beside a figure the host did send, it
+        # is a state about a file nobody needed.
+        return None if reported else found
+    windows = [window for window in found["windows"]
+               if window.get("windowMinutes") not in reported]
+    if not windows:
+        return None
+    return {**found, "windows": windows}
 
 
 def read_session(config: Mapping[str, Any], *, session_id: str = "",
@@ -503,9 +691,15 @@ def read_session(config: Mapping[str, Any], *, session_id: str = "",
     alone, so it is attached to whatever the session's own figures report. A
     session whose payload is missing still has a machine behind it, and the
     card beside its cost has a figure to draw while the rest waits for the
-    engine. A switched-off source has no figure of either kind.
+    engine. Linked provider usage has its own switch and transcript source.
     """
-    document = session_figures(config, session_id=session_id, model=model)
+    document = session_figures(config, session_id=session_id, model=model, now=now)
+    # The working directory that names the parent transcript's project folder
+    # is the payload's own field, and a routed session's priced figure keeps it
+    # beside the cost it replaced.
+    cwd = document.get("cwd")
+    document["sessionUsage"] = session_usage(
+        config, session_id, cwd=cwd if isinstance(cwd, str) else None, now=now)
     source = config["sources"]["statusline"]
     if source["enabled"]:
         spend = spend_in_window(source, int(config["limits"]["jobStateBytes"]), now=now)
@@ -515,90 +709,103 @@ def read_session(config: Mapping[str, Any], *, session_id: str = "",
 
 
 def session_figures(config: Mapping[str, Any], *, session_id: str = "",
-                    model: str = "") -> dict[str, Any]:
+                    model: str = "", now: float | None = None) -> dict[str, Any]:
     """This session's figures, or the state that says why there are none."""
-    document = figures(config, session_id=session_id, model=model)
+    document = figures(config, session_id=session_id, model=model, now=now)
     document["limits"] = session_limits(config["sources"]["statusline"], model,
-                                        int(config["limits"]["jobStateBytes"]), document)
+                                        int(config["limits"]["jobStateBytes"]),
+                                        int(config["limits"]["sessionUsageFiles"]),
+                                        document)
     return document
 
 
 def figures(config: Mapping[str, Any], *, session_id: str = "",
-            model: str = "") -> dict[str, Any]:
+            model: str = "", now: float | None = None) -> dict[str, Any]:
     """The payload's figures, or the state that says why there are none."""
     source = config["sources"]["statusline"]
     if not source["enabled"]:
         return {"state": STATE_DISABLED, "errors": []}
     priced = provider_cost(source, session_id, model, int(config["limits"]["jobStateBytes"]))
-    document = payload_figures(config, session_id)
+    document = payload_figures(config, session_id, now=now)
     if priced is not None:
         # The provider's own figure replaces the host's: both are costs, and one
         # of them is the money this session actually spends. The payload's other
         # figures are kept beside it, so a routed session still knows its model
         # and its context from what the renderer recorded.
-        if document.get("state") == STATE_READY:
-            document["providerCostUsd"] = priced
-            document["costSource"] = "provider"
-            return document
-        return {"state": STATE_READY, "errors": [], "absent": [], "parameters": {},
-                "providerCostUsd": priced, "costSource": "provider"}
+        document["providerCostUsd"] = priced
+        document["costSource"] = "provider"
+        if document["state"] in (STATE_UNAVAILABLE, STATE_EMPTY):
+            # The priced figure makes this a ready session, and the reason it
+            # was not one was that the payload was missing. That reason is the
+            # state the document just left, not a warning to draw beside the
+            # money the transcript proves: keeping it would put "no payload
+            # path is configured" on a pane that is showing a priced session.
+            document["state"] = STATE_READY
+            document["errors"] = []
     return document
 
 
-def payload_figures(config: Mapping[str, Any], session_id: str) -> dict[str, Any]:
+def missing_payload(state: str, reason: str | None = None) -> dict[str, Any]:
+    return {"state": state, "parameters": {},
+            "absent": [name for name, _ in (*FIELDS, *TEXTS, *PARAMETERS)],
+            "errors": [{"source": "session", "reason": reason}] if reason else []}
+
+
+def payload_figures(config: Mapping[str, Any], session_id: str, *,
+                    now: float | None = None) -> dict[str, Any]:
     """What the renderer recorded for this session, or the state saying why not."""
     source = config["sources"]["statusline"]
     declared = source.get("payload")
     if not declared:
-        return {"state": STATE_UNAVAILABLE, "errors": [
-            {"source": "session", "reason": "no payload path is configured"}]}
-    path = payload_path(str(declared), session_id)
+        return missing_payload(STATE_UNAVAILABLE, "no payload path is configured")
+    path, reason = payload_path(str(declared), session_id)
     if path is None:
-        # A path naming the session says which file to read; with no identifier
-        # there is no file, and reading whichever one exists would draw another
-        # session's figures under this session's name.
-        return {"state": STATE_UNAVAILABLE, "errors": [
-            {"source": "session", "reason": "the payload path names a session and none is known"}]}
-    if not path.is_file():
-        return {"state": STATE_UNAVAILABLE, "errors": [
-            {"source": "session", "reason": "the renderer has not written a payload"}]}
-    limit = int(config["limits"]["hostPayloadBytes"])
+        return missing_payload(STATE_UNAVAILABLE, reason)
+    limit = read_byte_limit(int(config["limits"]["hostPayloadBytes"]))
     try:
-        size = path.stat().st_size
-    except OSError:
-        return {"state": STATE_FAILED, "errors": [
-            {"source": "session", "reason": "the payload could not be read"}]}
-    if size > limit:
-        # One byte over is a refusal, never a truncation: a payload cut off is a
-        # different document, and the fields missing from it are missing because
-        # of this layer rather than because the host did not send them.
-        return {"state": STATE_FAILED, "errors": [
-            {"source": "session",
-             "reason": "the payload is larger than the configured limit"}]}
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as caught:
-        return {"state": STATE_FAILED, "errors": [
-            {"source": "session", "reason": type(caught).__name__}]}
+        # The descriptor supplies both the file type and the bytes. The
+        # sentinel catches growth after opening and regular files with size 0.
+        with recording_directory(path) as directory:
+            handle = directory.open(path.name, READ_FLAGS)
+        with os.fdopen(handle, "rb", buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise FileNotFoundError
+            if _grew is not None:
+                _grew()
+            raw = read_with_sentinel(stream, limit) if info.st_size <= limit else b""
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return missing_payload(STATE_UNAVAILABLE, "the renderer has not written a payload")
+    except OSError as caught:
+        return missing_payload(STATE_FAILED, type(caught).__name__)
+    if info.st_size > limit or len(raw) > limit:
+        return missing_payload(STATE_FAILED, "the payload is larger than the configured limit")
     if not raw.strip():
-        # The renderer ran without a session behind it and wrote nothing. That is
-        # the state the statusline command already reports for an empty payload,
-        # and it is not a failure: nothing was refused, there was nothing to say.
-        return {"state": STATE_EMPTY, "errors": []}
+        return missing_payload(STATE_EMPTY)
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as caught:
-        return {"state": STATE_FAILED, "errors": [
-            {"source": "session", "reason": type(caught).__name__}]}
-    return document_of(payload)
+        payload = parse_payload(raw)
+    except ValueError as caught:
+        return missing_payload(STATE_FAILED, type(caught).__name__)
+    except RecursionError:
+        return missing_payload(STATE_FAILED, "JSON nesting limit exceeded")
+    document = document_of(payload, int(config["limits"]["nameCharacters"]))
+    if document["state"] == STATE_READY:
+        if (session_id and SESSION_PLACEHOLDER not in str(declared)
+                and document.get("sessionId") != session_id):
+            return missing_payload(STATE_UNAVAILABLE, "the recording does not identify this session")
+        clock = time.time() if now is None else now
+        if clock - info.st_mtime > config["cache"]["snapshotSeconds"]:
+            document["state"] = "stale"
+            document["errors"].append({"source": "session", "reason": "the recording is stale"})
+    return document
 
 
-def document_of(payload: Any) -> dict[str, Any]:
+def document_of(payload: Any, name_limit: int) -> dict[str, Any]:
     """The payload as the pane's own document, with every absent field named."""
-    if not isinstance(payload, dict) or not payload:
-        # A file holding nothing is a renderer that ran without a session behind
-        # it, which is a state rather than a failure and not an empty one either.
-        return {"state": STATE_EMPTY, "errors": []}
+    if not isinstance(payload, dict):
+        return missing_payload(STATE_FAILED, "the JSON payload must be an object")
+    if not payload:
+        return missing_payload(STATE_EMPTY)
     document: dict[str, Any] = {"state": STATE_READY, "errors": [], "absent": []}
     for name, path in FIELDS:
         value = number(at(payload, *path))
@@ -608,6 +815,8 @@ def document_of(payload: Any) -> dict[str, Any]:
             document[name] = value
     for name, path in TEXTS:
         value = at(payload, *path)
+        if name == "sessionName":
+            value = clean_name(value, name_limit)
         if isinstance(value, str) and value:
             document[name] = value
         else:

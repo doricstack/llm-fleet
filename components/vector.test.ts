@@ -335,3 +335,13 @@ test("the Svg is bound by the surface's name, never by the table holding one", (
   assert.deepEqual(elementTypes(mounted), ["Box", "Text"]);
   assert.ok(renderedText(mounted).includes("Cost"));
 });
+
+test("a VS Code title button can shrink to wrap a whole checkout name", () => {
+  const title = "review-".repeat(20);
+  const row = renderRow({ title, wholeName: true, meta: [], slot: [],
+    press: { key: "checkout", label: title, onPress: () => undefined } }, 40, 60);
+  const tree = mount(row, bindPrimitives(recordingPrimitives(), "vscode")) as Node;
+  const wrapper = nodes(tree).find(node =>
+    node.children.some(child => typeof child !== "string" && child.type === "Button"));
+  assert.equal((wrapper?.props as { flexShrink?: number })?.flexShrink, 1);
+});

@@ -110,13 +110,18 @@ class SnapshotCase(unittest.TestCase):
                          "Worktree preservation state. A cleanup command can be copied; "
                          "fleet does not run it.")
         self.assertIn("sessions", sessions["legend"])
+        # The largest reading the pane draws from the store travels with the
+        # rest of the configuration, from the schema's default.
+        self.assertEqual(pane["storedReadingBytes"], 8 * 1024 * 1024)
 
     def test_a_person_s_own_pane_choices_are_the_ones_that_travel(self):
         config = self.config({"pane": {
             "sectionOrder": ["warnings", "sessions"],
             "sections": {"sessions": {"visible": False, "collapsed": True},
-                         "warnings": {"visible": True, "collapsed": True, "off": True}}}})
+                         "warnings": {"visible": True, "collapsed": True, "off": True}}},
+            "limits": {"storedReadingBytes": 65536}})
         pane = snapshot.read_snapshot(config, now=1_700_000_000.0)["pane"]
+        self.assertEqual(pane["storedReadingBytes"], 65536)
         # The order a person chose, not the packaged one: the pane reads its
         # sections out of this list.
         self.assertEqual(pane["order"], ["warnings", "sessions"])
@@ -141,7 +146,7 @@ class SnapshotCase(unittest.TestCase):
         # default, so a value invented here would be one it could not tell from
         # a person's own choice.
         self.assertEqual(pane["keys"],
-                         {"tipsEnabled": True, "tips": [], "close": None,
+                         {"tipsEnabled": True, "tips": [], "tmuxTips": [], "close": None,
                           "collapse": None, "expand": None})
         # The measurements travel as their own block for the same reason: the
         # surface takes the width from them, and a pane drawing at its own
@@ -352,10 +357,12 @@ class SnapshotCase(unittest.TestCase):
         # describing the packaged bindings over a configuration that changed
         # them, which is a pane telling a person the wrong key.
         config = self.config({"keys": {"tipsEnabled": False, "tips": [],
+                                       "tmuxTips": ["Ctrl-a | splits side by side."],
                                        "close": "q", "collapse": "z", "expand": "a"}})
         keys = snapshot.read_snapshot(config, now=1_700_000_000.0)["pane"]["keys"]
-        self.assertEqual(keys, {"tipsEnabled": False, "tips": [], "close": "q",
-                                "collapse": "z", "expand": "a"})
+        self.assertEqual(keys, {"tipsEnabled": False, "tips": [],
+                                "tmuxTips": ["Ctrl-a | splits side by side."],
+                                "close": "q", "collapse": "z", "expand": "a"})
 
     def test_a_reader_is_handed_only_what_its_own_signature_takes(self):
         # A reader with no clock in its work, or none of it reading the filesystem

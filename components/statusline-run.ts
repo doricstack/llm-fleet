@@ -61,6 +61,7 @@ async function main(): Promise<number> {
     transcript: request.transcript ?? { state: "unavailable" },
     branch: request.branch ?? null,
     project: request.project ?? null,
+    nameCharacters: request.nameCharacters,
     width,
     now: request.now,
   };

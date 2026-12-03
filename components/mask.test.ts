@@ -8,17 +8,152 @@
  * The values here are invented. A real one written into a test would be a real
  * one published by this repository.
  *
- * Run with: node --test plugins/llm-fleet/components/mask.test.ts
+ * Run with: node --import ./components/resolve.ts --test components/mask.test.ts
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
+import * as masker from "../plugins/llm-fleet/components/mask.ts";
 import { hides, MASK, mask } from "../plugins/llm-fleet/components/mask.ts";
 
 function didMask(value: string): boolean {
   return mask(value).rules.length > 0;
 }
+
+type Case = {case: string; parts: string[]; expected?: string; unchanged?: boolean;
+             fired: string[]; nearMiss?: string[]; limit?: number};
+const corpus = new URL("../config/fixtures/masking.json", import.meta.url);
+const cases: Case[] = JSON.parse(readFileSync(corpus, "utf8"));
+
+test("the pane agrees with the reader masking corpus on text and fired ids", () => {
+  for (const row of cases) {
+    const input = row.parts.join("");
+    const expected = row.unchanged ? input : row.expected;
+    assert.deepEqual(mask(input, row.limit), { text: expected, rules: row.fired }, row.case);
+  }
+});
+
+test("masking the displayed reader text is idempotent", () => {
+  for (const row of cases) {
+    const shown = row.unchanged ? row.parts.join("") : row.expected;
+    assert.deepEqual(mask(shown, row.limit), { text: shown, rules: [] }, row.case);
+  }
+});
+
+test("generated names match the reader on text and fired ids and remain masked", () => {
+  const generator = fileURLToPath(new URL("../tests/test_name_mask.py", import.meta.url));
+  const python = process.env["PYTHON"] ||(process.platform === "win32" ? "python" : "python3");
+  const result = spawnSync(python, ["-B", generator, "--generated"], {
+    encoding: "utf8", maxBuffer: 8 * 1024 * 1024,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const readings: [string, number, string, string[]][] = JSON.parse(result.stdout);
+  assert.equal(readings.length, 3072);
+  for (const [value, limit, text, rules] of readings) {
+    const detail = JSON.stringify([value, limit]);
+    assert.deepEqual(mask(value, limit), { text, rules }, detail);
+    assert.equal(mask(text, limit).text, text, detail);
+  }
+});
+
+test("rule order changes nothing", () => {
+  const reverse = [...masker.MASK_RULES].reverse();
+  for (const row of cases) {
+    const input = row.parts.join("");
+    assert.deepEqual(mask(input, row.limit, reverse), mask(input, row.limit), row.case);
+  }
+});
+
+test("every rule has a firing case and a near miss", () => {
+  const ids = new Set(masker.MASK_RULES.map(rule => rule.name));
+  assert.deepEqual(new Set(cases.flatMap(row => row.fired)), ids);
+  const misses = cases.filter(row => row.unchanged && row.fired.length === 0);
+  assert.deepEqual(new Set(misses.flatMap(row => row.nearMiss ?? [])), ids);
+});
+
+test("mask reads no further than the window", () => {
+  const padding = "\u{E0041}".repeat(16384 + 7);
+  assert.deepEqual(mask(padding + " A", 8), { text: " ", rules: [] });
+  assert.deepEqual(mask(padding + "A", 8), { text: "A", rules: [] });
+});
+
+test("the fallback display limit equals the schema default", () => {
+  const schema = new URL("../plugins/llm-fleet/config/schema.json", import.meta.url);
+  const fields: {path: string; default: number}[] = JSON.parse(readFileSync(schema, "utf8")).fields;
+  const limit = fields.find(field => field.path === "limits.nameCharacters")!.default;
+  assert.equal(masker.DEFAULT_NAME_CHARACTERS, limit);
+  assert.equal(mask("x".repeat(limit + 1)).text.length, limit);
+});
+
+test("a value cut by the window is hidden", () => {
+  const limit = 15;
+  const prefix = "name token=ab";
+  const padding = "\x00".repeat(limit + 16384 - prefix.length);
+  assert.deepEqual(mask(padding + prefix + "cdef12345", limit), {text: "name [masked]", rules: []});
+});
+
+test("mask cuts by code point after masking", () => {
+  assert.equal(mask("\u{1f680} token=fixture12345", 5).text, "\u{1f680} [ma");
+});
+
+test("overlapping labels within one rule cannot expose the second value", () => {
+  assert.equal(mask("token=token= fixture12345").text, "token=[masked]");
+  assert.equal(mask("login=login= sample9pass").text, MASK);
+  assert.equal(mask("login password sample9pass").text, "login password [masked]");
+});
+
+test("an unfinished nested private key extends beyond the first footer", () => {
+  const text = shapedKey("-----BEGIN ", "PRIVATE KEY----- ", "-----BEGIN ", "RSA PRIVATE KEY----- ",
+                         "-----END ", "PRIVATE KEY----- sample");
+  assert.equal(mask(text).text, MASK);
+});
+
+test("adversarial input at the full window finishes within one second", () => {
+  const limit = 1024;
+  const size = limit + 16384;
+  const samples = [shapedKey("-----BEG", "IN PRIVATE", " KEY-----"), "login password ", "key=", "token "]
+    .map(part => part.repeat(Math.ceil(size / part.length)).slice(0, size));
+  samples.push("token=" + "a".repeat(size - 7) + "1");
+  const start = performance.now();
+  for (const value of samples) mask(value, limit);
+  const chain = "MID-1234" + "org_1".repeat(Math.floor((size - 8) / 5));
+  const result = mask(chain, limit);
+  assert.ok(performance.now() - start < 1000);
+  assert.deepEqual(result, { text: MASK, rules: ["organization", "merchant identifier"] });
+});
+
+// A group with an unbounded repetition cannot itself repeat without a bound.
+function nestsUnbounded(source: string): boolean {
+  const groups = [false];
+  const tokens = source.match(/\\.|\[(?:\\.|[^\]\\])*\]|\{\d+,\}|./g) ?? [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token === "(") groups.push(false);
+    else if (token === ")") {
+      const inner = groups.pop();
+      if (inner && /^(?:[+*]|\{\d+,\})$/.test(tokens[i + 1] ?? "")) return true;
+      if (inner) groups[groups.length - 1] = true;
+    } else if (/^(?:[+*]|\{\d+,\})$/.test(token)) groups[groups.length - 1] = true;
+  }
+  return false;
+}
+
+test("no rule nests unbounded quantifiers", () => {
+  assert.equal(nestsUnbounded(/((?:a{2,})b)+/.source), true);
+  for (const rule of masker.MASK_RULES) {
+    assert.equal(nestsUnbounded(rule.pattern.source), false, rule.name);
+  }
+});
+
+test("an unfinished PEM is reported as a private key", () => {
+  assert.deepEqual(mask(shapedKey("-----BEGIN ", "PRIVATE KEY-----", "sample")),
+                   { text: MASK, rules: ["private key"] });
+});
 
 test("an organization or location identifier is hidden", () => {
   assert.equal(didMask("key for the MID behind org_300382"), true);
@@ -146,6 +281,7 @@ test("text that is not a string is nothing to mask", () => {
   for (const value of [null, undefined, 7, true, {}, []]) {
     assert.deepEqual(mask(value), { text: "", rules: [] });
   }
+  assert.deepEqual(mask("org_1", 0), { text: "", rules: [] });
   assert.equal(mask("").text, "");
   assert.equal(hides(""), false);
   assert.equal(hides("org_1"), true);

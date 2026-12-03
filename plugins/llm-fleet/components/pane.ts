@@ -11,9 +11,13 @@ import type { Control, Group, Pane, PickerItem, Row, RowLine, GroupState, Slot,
               Spark } from "./layout.js";
 import { ageText, durationText, fit } from "./layout.js";
 import { stateColor } from "./cards.js";
-import { mask, MASK } from "./mask.js";
+import { DEFAULT_NAME_CHARACTERS, mask, MASK } from "./mask.js";
 import { THEME, worktreeToken, type Theme } from "./palette.js";
-import { money, pricedCost, spendWindowTile } from "./session.js";
+import { money, pricedCost, shareOf, spendWindowTile, totalLabel,
+         type UsageCard, type UsageRow } from "./session.js";
+import { headroom, type Headroom } from "./session.js";
+import { attentionCount, attentionItems, attentionState,
+         type AttentionItem } from "./attention.js";
 import { FOOTER_TEXT } from "./version.js";
 
 // The money rule lives with the session figures it prices; this module drew it
@@ -22,7 +26,7 @@ export { money };
 import type {
   AgentFigures, Job, Load, LoadProcess, PullRequest, PullRequests, Roster,
   SessionFigures, SkillItem, Skills, Snapshot, SpendSeries, Worktree,
-  Worktrees, CustomRow, CustomSection, Pacer, PacerRun, PacerSlot } from "./state.js";
+  Worktrees, CustomRow, CustomSection, Pacer, PacerLiveness, PacerRun, PacerSlot } from "./state.js";
 
 /** The prefix a section a person added is named by in the order. */
 export const CUSTOM_PREFIX = "custom:";
@@ -37,10 +41,24 @@ export const CUSTOM_PREFIX = "custom:";
 export type PaneKeys = {
   tipsEnabled: boolean;
   tips: string[];
+  /**
+   * The terminal multiplexer's bindings, drawn under their own label.
+   *
+   * The pane lives in a terminal, and on the machines that run tmux the keys
+   * that split, zoom and move between panes are the ones a person wants beside
+   * the pane's own. They are kept apart from `tips` because they belong to the
+   * terminal rather than to this pane or the prompt, and a person who wants
+   * only one of the two lists should not have to take both.
+   */
+  tmuxTips: string[];
   close: string;
   collapse: string;
   expand: string;
 };
+
+/** The label over the pane's own rows, and over the terminal's bindings. */
+export const PANE_HEADING = "This pane";
+export const TMUX_HEADING = "tmux";
 
 /**
  * The packaged default, which is the schema's own, for a reading carrying none.
@@ -57,6 +75,16 @@ export const DEFAULT_KEYS: PaneKeys = {
     "Option+Delete, or Ctrl+W, deletes the previous word.",
     "Escape twice clears the draft; Ctrl+_ and Ctrl+Y undo and redo.",
     "/diff reviews the changes in this session.",
+  ],
+  // The tmux set, packaged so a machine that runs tmux gets the bindings that
+  // split and move panes without anyone having to write them into a config.
+  tmuxTips: [
+    "Prefix is Ctrl-a. Ctrl-a ? lists every binding; Ctrl-a h opens the cheatsheet.",
+    "Ctrl-a | splits side by side; Ctrl-a - splits top and bottom.",
+    "Ctrl-arrow moves between panes; Ctrl-a z zooms the pane.",
+    "Ctrl-a c starts a new window; Ctrl-a 1..9 switches windows; Ctrl-a x closes a pane.",
+    "Ctrl-a d detaches; Ctrl-a L resets the layout; Ctrl-a X restarts the pane.",
+    "Ctrl-a [ scrolls back (q quits); in scroll mode v then y copies.",
   ],
   close: "x",
   collapse: "c",
@@ -117,7 +145,7 @@ export function emptyGroup(group: Group): boolean {
  */
 export type PaneActions = {
   /** Copy `text`; `what` names it in the toast that says so. */
-  copy: (text: string, what: string) => void;
+  copy: (text: string, what: string, display?: string) => void;
   /** Say why a press has nothing to act on. */
   refuse: (why: string) => void;
   /** Send a waiting job what was typed, or its suggestion when nothing was. */
@@ -128,6 +156,14 @@ export type PaneActions = {
   clearAnswered?: () => void;
   /** Clear a reply's record that does not read, so the question can take a reply. */
   clearUnreadable?: (job: Job) => void;
+  /**
+   * Narrow the pane to one state's rows, as a press on the band's figure does.
+   *
+   * An inbox row also names the section it came from, because its state is not
+   * where it is drawn: a worktree that needs a decision waits for its person,
+   * and no view of the rows that are waiting holds it.
+   */
+  focus?: (filter: Focus, section?: string) => void;
 };
 
 /**
@@ -183,6 +219,8 @@ export type PaneOptions = {
    * fold press outranks the configured fold.
    */
   shownAll?: Record<string, boolean>;
+  /** Counted subgroups opened in this session, independent of section folds. */
+  expandedGroups?: Record<string, boolean>;
   /**
    * The switches a person pressed in this session, by section name: true off,
    * false on. Presses only, which outrank the configuration's `off`.
@@ -244,6 +282,12 @@ export type PaneOptions = {
   focusAuto?: boolean;
   /** The rows a person pressed open, by the key the row carries. */
   details?: Record<string, true>;
+  /** The item keys a person dismissed from the band, so the inbox hides the same ones. */
+  dismissed?: readonly string[];
+  /** This session's own id, so its own job is not counted as needing the person. */
+  sessionId?: string;
+  /** How long a blocked job waits before it is parked rather than waiting (`band.waitingJobSeconds`). */
+  waitingJobSeconds?: number;
 };
 
 /** The three states a headline figure narrows the pane to. */
@@ -255,6 +299,7 @@ export const FOCUS_PREFIX = "fleet.focus.";
 export const FOCUS_CLEAR = "fleet.focus.clear";
 /** The address of a press that opens the rest of a row. */
 export const DETAILS_PREFIX = "fleet.details.";
+export const SUBGROUP_PREFIX = "fleet.subgroup.";
 
 /**
  * Whether a row is one the focused figure counted.
@@ -478,8 +523,8 @@ const DEFAULT_TITLES: Record<string, string> = {
 const TERMINAL_STATES = new Set(["done", "failed", "cancelled", "error", "stopped"]);
 
 export function titleOf(name: string, options: PaneOptions): string {
-  return options.titles?.[name] ?? options.sections[name]?.title
-    ?? DEFAULT_TITLES[name] ?? name;
+  return shown(options.titles?.[name] ?? options.sections[name]?.title
+    ?? DEFAULT_TITLES[name] ?? name).text;
 }
 
 /** A reader's state, as a group state. */
@@ -489,6 +534,7 @@ function groupState(state: string): GroupState {
     case "disabled":
     case "empty":
     case "failed":
+    case "stale":
     case "unavailable":
       return state;
     case "unconfigured":
@@ -515,9 +561,13 @@ function partial(rows: Row[], state: string): GroupState {
  * to show, and it says on the row that something was hidden rather than hiding it
  * silently.
  */
-function shown(value: string | null | undefined): { text: string; masked: boolean } {
-  const result = mask(value ?? "");
+function shown(value: string | null | undefined, limit = DEFAULT_NAME_CHARACTERS): { text: string; masked: boolean } {
+  const result = mask(value, limit);
   return { text: result.text, masked: result.rules.length > 0 };
+}
+
+function projectLabel(project: string | null | undefined): string {
+  return project?.trim() ? project : "no project";
 }
 
 export function waiting(job: Job): boolean {
@@ -615,13 +665,14 @@ function replyLines(job: Job, options: PaneOptions): { lines: RowLine[]; field?:
   const suggested = (job.suggested_reply ?? "").trim();
   const canSend = options.fields === true && Boolean(job.session_id) && options.actions !== undefined;
   if (suggested) {
-    const words: Slot[] = [{ text: "suggests:", dim: true }, { text: shown(suggested).text }];
+    const display = shown(job.suggested_reply_display ?? suggested).text;
+    const words: Slot[] = [{ text: "suggests:", dim: true }, { text: display }];
     lines.push(canSend ? { slots: words, italic: true } : {
       slots: [...words, { text: " \u00b7 press to copy", dim: true }],
       italic: true,
       press: { key: SUGGEST_PREFIX + job.provider + "." + job.id,
                label: "Copy the suggested reply",
-               onPress: () => options.actions?.copy(suggested, "the reply " + job.name + " suggests") },
+               onPress: () => options.actions?.copy(suggested, "the reply " + job.name + " suggests", display) },
     });
   }
   if (!canSend) {
@@ -676,7 +727,7 @@ const SHELL_WORDS = new Set(["until", "while", "for", "if", "cd", "echo", "expor
  * a shell is running.
  */
 export function shortCommand(label: string): string {
-  let text = label.trim();
+  let text = shown(label).text.trim();
   // A leading assignment configures the command rather than naming it, and a
   // value may be quoted with spaces in it.
   for (;;) {
@@ -772,7 +823,7 @@ function fanLines(job: Job, options: PaneOptions): RowLine[] {
 
 /** A live job's press, reply lines and subagent tasks, added to the row it draws as. */
 function withJobActions(row: Row, job: Job, options: PaneOptions): Row {
-  const lines: RowLine[] = [];
+  const lines: RowLine[] = [...(row.lines ?? [])];
   let field: Row["field"];
   if (waiting(job)) {
     const reply = replyLines(job, options);
@@ -790,8 +841,7 @@ function withJobActions(row: Row, job: Job, options: PaneOptions): Row {
  * when it finished and what it left as its last word. It has no bar, since a
  * finished job's context share says nothing about anything still to do.
  */
-function finishedRow(job: Job, options: PaneOptions): Row {
-  const row = job.agent ? agentRow(job, job.agent, options) : jobRow(job, options);
+function finishedRow(row: Row, job: Job, options: PaneOptions): Row {
   const meta = row.meta.filter((slot) => !/^ \u00b7 (\d|waiting|mid-turn|between)/.test(slot.text));
   const ended = job.since === null || job.since === undefined ? null : options.now - job.since;
   if (ended !== null) {
@@ -799,10 +849,11 @@ function finishedRow(job: Job, options: PaneOptions): Row {
   }
   return {
     ...row,
-    key: "done:" + job.provider + ":" + job.id,
+    key: sessionRowKey(job),
+    ...(job.attach_command ? { press: attachPress(job, row.title, options) } : {}),
     dim: true,
     meta,
-    slot: [{ text: job.state, dim: true }],
+    slot: [{ text: shown(job.state).text, dim: true }],
     figures: row.figures?.map((slot) => ({ ...slot, dim: true })),
     bar: undefined,
   };
@@ -818,17 +869,17 @@ function finishedRow(job: Job, options: PaneOptions): Row {
  * provider and the age.
  */
 function withProject(job: Job, text: string): string {
-  const project = (job.project ?? "").trim();
-  return project === "" ? text : shown(project).text + " · " + text;
+  const project = job.project ? projectLabel(job.project) : "";
+  return project === "" ? text : shown(project, project.length).text + " · " + text;
 }
 
 function jobRow(job: Job, options: PaneOptions): Row {
-  const name = shown(job.name);
+  const name = shown(job.name, job.name.length);
   const question = shown(job.needs);
   const detail = shown(job.detail);
   const meta: Slot[] = [{ text: withProject(job, shown(job.label).text) }];
   if (job.session_id) {
-    meta.push({ text: " \u00b7 session " + job.session_id.slice(0, 8) });
+    meta.push({ text: " \u00b7 session " + shown(job.session_id, 8).text });
   }
   const age = job.since === null || job.since === undefined
     ? null
@@ -849,8 +900,8 @@ function jobRow(job: Job, options: PaneOptions): Row {
     : working(job)
       ? [{ text: "Working", color: "success" as const }]
       : active(job)
-        ? [{ text: job.state, color: "success" as const }]
-        : [{ text: job.state, dim: true }];
+        ? [{ text: shown(job.state).text, color: "success" as const }]
+        : [{ text: shown(job.state).text, dim: true }];
   // The state word, where every row of the section ends: the project leads the
   // row's words instead of holding a column that was empty for most sessions.
   const slot: Slot[] = [...saying];
@@ -862,17 +913,18 @@ function jobRow(job: Job, options: PaneOptions): Row {
     opened.push({ text: "folder " + shown(job.cwd).text });
   }
   opened.push({ text: "provider " + shown(job.provider).text
-                      + (job.session_id ? " \u00b7 session " + job.session_id : "") });
+                      + (job.session_id ? " \u00b7 session " + shown(job.session_id).text : "") });
   if (job.since !== null && job.since !== undefined) {
     opened.push({ text: "in this state for " + durationText(options.now - job.since) });
   }
   if (job.attach_command) {
-    opened.push({ text: job.attach_command });
+    opened.push({ text: shown(job.attach_command).text });
   }
   return {
     // The row is named across readings, so a press that opens it survives a
     // filter or a fresh reading rather than landing on another row's place.
-    key: "job:" + job.id,
+    key: sessionRowKey(job),
+    wholeName: true,
     title: name.text,
     // The job's own state word, which is what the dot beside the name is for:
     // the slot at the right says the same thing in words for a reader who
@@ -889,7 +941,7 @@ function jobRow(job: Job, options: PaneOptions): Row {
 
 /** A model identifier the way a person says it: `claude-opus-5-5` as `opus 5.5`. */
 export function modelName(model: string): string {
-  return model.replace(/^claude-/, "").replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, " $1.$2")
+  return shown(model).text.replace(/^claude-/, "").replace(/-\d{8}$/, "").replace(/-(\d+)-(\d+)$/, " $1.$2")
     .replace(/-(\d+)$/, " $1");
 }
 
@@ -1002,8 +1054,8 @@ function elapsedOf(job: Job, agent: AgentFigures | undefined, now: number): numb
   if (!starts.length) {
     return null;
   }
-  const end = TERMINAL_STATES.has(job.state) && agent?.lastActivity ? agent.lastActivity : now;
-  return Math.max(0, end - Math.min(...starts));
+  const end = TERMINAL_STATES.has(job.state) ? agent?.lastActivity ?? job.since : now;
+  return end == null ? null : Math.max(0, end - Math.min(...starts));
 }
 
 /**
@@ -1019,86 +1071,58 @@ function agentRow(job: Job, agent: AgentFigures, options: PaneOptions): Row {
   const base = jobRow(job, options);
   if (agent.state !== "ready") {
     const reason = agent.state === "empty" ? "No turns recorded yet."
-      : "Figures unreadable: " + (agent.reason ?? agent.state) + ".";
+      : "Figures unreadable: " + shown(agent.reason ?? agent.state).text + ".";
     return { ...base, note: { text: reason, color: agent.state === "failed" ? "warning" : undefined,
                               dim: agent.state !== "failed" || undefined } };
   }
-  const title = agent.title ? shown(agent.title) : null;
+  const title = agent.title ? shown(agent.title, agent.title.length) : null;
   // Who runs it, under the title: the provider, the model and the effort.
   const meta: Slot[] = [{ text: withProject(job, shown(job.label).text) }];
   if (agent.model) {
     meta.push({ text: " \u00b7 " + modelName(agent.model) });
   }
   if (agent.effort) {
-    meta.push({ text: " \u00b7 " + agent.effort, color: EFFORT_COLORS[agent.effort] ?? "text" });
+    meta.push({ text: " \u00b7 " + shown(agent.effort).text, color: EFFORT_COLORS[agent.effort] ?? "text" });
   }
   const steps = agent.steps;
   const listed = steps !== null && steps !== undefined && steps.total > 0;
   const share = contextShare(agent);
-  // What it measured, at the right of the bar's line. A line too long for its
-  // card is cut from the end, so the figures run from the one a person looks for
-  // first to the one the strip repeats. The context share is stated here only
-  // when the bar is the session's steps: otherwise the bar is the share and its
-  // label already says it.
-  const figures: Slot[] = [];
-  const add = (slot: Slot) => figures.push(
-    figures.length ? { ...slot, text: " \u00b7 " + slot.text } : slot);
-  const spent = spentText(agent);
-  add(spent === null ? { text: "cost not priced", dim: true } : { text: spent });
+  const details: Slot[] = [];
+  const lines: RowLine[] = [];
+  const phase = steps?.phase ? shown(steps.phase).text : "";
+  const progress = listed && steps
+    ? steps.done + " / " + steps.total + " steps" + (phase ? " · " + phase : "")
+    : share !== null ? share.toFixed(0) + "% of the context window" : "";
+  if (progress) lines.push({ slots: [{ text: progress, dim: true }] });
+  if (!listed && phase) lines.push({ slots: [{ text: "Now: " + phase }] });
   if (share !== null && listed) {
-    add({ text: share.toFixed(0) + "% context" });
+    details.push({ text: share.toFixed(0) + "% context" });
   } else if (share === null && agent.contextTokens !== undefined) {
-    add({ text: tokens(agent.contextTokens) + " in context" });
+    details.push({ text: tokens(agent.contextTokens) + " in context" });
   }
   const moved = tokensOf(agent);
   if (moved !== null) {
-    add({ text: (agent.lowerBound ? "at least " : "") + tokens(moved) + " tokens" });
+    details.push({ text: (agent.lowerBound ? "at least " : "") + tokens(moved) + " tokens" });
   }
-  const elapsed = elapsedOf(job, agent, options.now);
-  if (elapsed !== null) {
-    add({ text: durationOf(elapsed * 1000) });
-  }
-  // Last, so a narrow card cuts it first: what the cost was priced from.
   const rates = ratesText(agent, options.now);
-  if (rates !== null) {
-    add({ text: rates, dim: true });
-  }
-  // A session that ran more than one model says what each cost, on a line of
-  // its own under the reply lines, so the card's one figure is not read as one
-  // model's spend.
+  if (rates !== null) details.push({ text: rates, dim: true });
+  if (details.length) lines.push({ slots: details });
   const split = modelSplitText(agent);
-  const lines = split === null ? base.lines
-    : [...(base.lines ?? []), { slots: [{ text: split, dim: true }] }];
-  const question = shown(job.needs);
-  const phase = steps?.phase ? shown(steps.phase).text : "";
-  // The step in hand is the bar's own label when there is a list to count it in;
-  // a phase with no list behind it is said on a line of its own.
-  const detail = question.text || (!listed && phase ? "Now: " + phase : "") || base.detail;
-  // How far along it is is a word beside the other facts, not a bar across the
-  // card: a bar and a timeline on every session made each one five lines tall,
-  // and a person reads the line for the same number.
-  const progress = listed && steps
-    ? `${steps.done} / ${steps.total} steps` + (phase ? " \u00b7 " + phase : "")
-    : share !== null ? share.toFixed(0) + "% of the context window" : "";
-  if (progress !== "") {
-    add({ text: progress, dim: true });
-  }
+  if (split !== null) lines.push({ slots: [{ text: split, dim: true }] });
   return {
     ...base,
     title: title ? title.text : base.title,
     meta,
-    figures,
-    lines,
+    lines: lines.length ? lines : undefined,
     slot: title?.masked && !base.slot.some((slot) => slot.text.includes(MASK))
       ? [...base.slot, { text: " \u00b7 " + MASK, dim: true }] : base.slot,
-    detail: detail || undefined,
     // Why the totals are a floor, in the reader's own words where it gave them:
     // a transcript longer than the bound and a subagent transcript nobody could
     // read are different reasons, and the sentence for one would name the wrong
     // cause for the other.
     note: agent.lowerBound
       ? { text: agent.reason
-          ? "Totals are a floor: " + agent.reason + "."
+          ? "Totals are a floor: " + shown(agent.reason).text + "."
           : "Totals are from the end of a long transcript.", dim: true } : undefined,
   };
 }
@@ -1183,6 +1207,7 @@ function pullRequestRow(pull: PullRequest): Row {
     slots.unshift({ text: "draft", dim: true });
   }
   const page = prUrl(pull);
+  const repo = shown(pull.repo_display ?? pull.repo).text;
   return {
     key: "pr:" + pull.repo + "#" + String(pull.number),
     title: (pull.number === null ? "" : "#" + pull.number + " ") + shown(pull.title).text,
@@ -1192,18 +1217,18 @@ function pullRequestRow(pull: PullRequest): Row {
         : pull.checks === "pending" ? "pending" : "unknown",
     // The project the pull request belongs to is the root above it, drawn
     // once for its rows rather than repeated on every one.
-    meta: [...(pull.branch ? [{ text: pull.branch }] : [])],
+    meta: [...(pull.branch ? [{ text: shown(pull.branch).text }] : [])],
     // The owner the row could not spend its width on is one hover away, so
     // nothing the repository states is lost.
-    ...(pull.repo.includes("/") ? { note: { text: pull.repo, dim: true } } : {}),
+    ...(pull.repo.includes("/") ? { note: { text: repo, dim: true } } : {}),
     slot: slots,
     // A reading from before checks were listed one by one has no dots to draw.
     ...(runs === undefined ? {}
       : { checks: { states: runs.map((run) => run.state), more: pull.check_runs_more ?? 0 } }),
     details: [
-      ...(pull.repo ? [{ text: "repository " + pull.repo }] : []),
-      ...(pull.branch ? [{ text: "branch " + pull.branch }] : []),
-      ...(page ? [{ text: page }] : []),
+      ...(pull.repo ? [{ text: "repository " + repo }] : []),
+      ...(pull.branch ? [{ text: "branch " + shown(pull.branch).text }] : []),
+      ...(page ? [{ text: shown(page).text }] : []),
       ...(runs === undefined ? []
         : [{ text: runs.length + " check" + (runs.length === 1 ? "" : "s") + " read"
                   + (failing.length ? ", " + failing.length + " failing" : "")
@@ -1219,7 +1244,7 @@ const SKILL_SCOPES: Record<string, string> = {
 
 /** One skill finding: its target, its score, and whether a read found it new. */
 function skillRow(item: SkillItem, isNew: boolean): Row {
-  const meta: Slot[] = [{ text: item.target }];
+  const meta: Slot[] = [{ text: shown(item.target).text }];
   if (item.score !== null) {
     meta.push({ text: " \u00b7 score " + item.score });
   }
@@ -1232,7 +1257,7 @@ function skillRow(item: SkillItem, isNew: boolean): Row {
   return {
     title: (isNew ? "* " : "") + shown(item.name).text,
     meta,
-    slot: [{ text: item.verdict, color: item.verdict === "flagged" ? "error" : "warning" }],
+    slot: [{ text: shown(item.verdict).text, color: item.verdict === "flagged" ? "error" : "warning" }],
     note: item.issue ? { text: shown(item.issue).text, color: "warning" } : undefined,
   };
 }
@@ -1245,13 +1270,19 @@ export function worktreeNextStep(tree: Worktree): string {
     case "held":
       return "a running process has it open; cleaned after it exits";
     case "merged":
+      if (tree.merge_evidence === "local-changes") return "local changes remain in this checkout";
+      if (tree.merge_evidence === "unconfirmed") return "could not confirm this checkout is finished";
+      if (tree.merge_evidence === "finished" && !tree.change_state) return "branch changes are in the base branch";
       return tree.change_state === "MERGED"
         ? "cleaned automatically at the next daily prune"
         : "no changes yet; press to copy cleanup if unused";
     case "preserved":
       return "not merged; archived copy kept; press to copy cleanup if abandoned";
-    case "unknown":
-      return "could not check: " + (tree.error ? shown(tree.error).text : "probe unavailable");
+    case "unknown": {
+      const why = tree.error ? shown(tree.error).text
+        : cleanupWithheld(tree) ?? "probe unavailable";
+      return why.startsWith("could not ") ? why : "could not check: " + why;
+    }
   }
 }
 
@@ -1293,6 +1324,14 @@ export function worktreeOwnerNote(tree: Worktree, now: number): string {
  * nobody could tell leaves nothing saying the work is safe to remove.
  */
 function cleanupWithheld(tree: Worktree): string | null {
+  if (tree.merge_evidence === "local-changes") return "local changes remain in this checkout";
+  if (tree.merge_evidence === "unconfirmed") return "could not confirm this checkout is finished";
+  if (tree.recheck_error) {
+    return shown(tree.recheck_error).text;
+  }
+  if (tree.held || tree.state === "held") {
+    return "a running process has it open";
+  }
   if (tree.merged === null) {
     return "could not tell whether it is merged";
   }
@@ -1311,7 +1350,7 @@ function cleanupCopyable(tree: Worktree): boolean {
 }
 
 /** What a press on a worktree does: copy its cleanup line, or say why it has none. */
-function cleanupPress(tree: Worktree, title: string, options: PaneOptions): Control {
+function cleanupPress(tree: Worktree, title: string, id: string, options: PaneOptions): Control {
   const withheld = cleanupWithheld(tree);
   const command = withheld === null ? tree.cleanup_command : "";
   const why = tree.error ? shown(tree.error).text
@@ -1319,7 +1358,7 @@ function cleanupPress(tree: Worktree, title: string, options: PaneOptions): Cont
       : tree.branch ? "no cleanup command is configured (commands.cleanup)"
         : "its branch is unknown";
   return {
-    key: WORKTREE_PREFIX + tree.path,
+    key: WORKTREE_PREFIX + id,
     label: title,
     onPress: () => command
       ? options.actions?.copy(command, "cleanup for " + title)
@@ -1327,62 +1366,60 @@ function cleanupPress(tree: Worktree, title: string, options: PaneOptions): Cont
   };
 }
 
-function worktreeRow(tree: Worktree, options: PaneOptions): Row {
-  // Which project's checkout this is comes first: a machine with three projects
-  // on it draws the same branch name under each, and the row that does not say
-  // where it belongs is one a person has to open to find out.
-  const meta: Slot[] = [];
-  if (tree.project) {
-    meta.push({ text: shown(tree.project).text });
+/** The printable name in a bounded worktree record may exceed the default display limit. */
+function worktreeName(value: string): string {
+  return shown(value, Math.max(DEFAULT_NAME_CHARACTERS, value.length)).text;
+}
+
+/** Reader documents supply opaque identifiers. Older records have only paths. */
+function worktreeIdentity(tree: Worktree): string {
+  return tree.id ?? tree.path;
+}
+
+/** Old direct readings lack the reader's opaque IDs. Give colliding, unsafe
+ * spellings distinct addresses without handing any of those spellings to the host. */
+function worktreeAddresses(ids: string[]): Map<string, string> {
+  const addresses = new Map<string, string>();
+  const used = new Set(ids);
+  let serial = 0;
+  for (const id of [...used].sort()) {
+    let address = id;
+    if (worktreeName(id) !== id) {
+      do { address = "masked-" + serial++; } while (used.has(address));
+    }
+    addresses.set(id, address);
   }
-  if (tree.branch) {
-    meta.push({ text: (meta.length ? " · " : "") + shown(tree.branch).text });
-  }
-  const failure = tree.recheck_error ?? tree.error;
-  const trouble = failure ? shown(failure).text : failure;
-  const quiet = tree.state === "merged" || tree.state === "preserved";
-  const title = shown(tree.name).text;
-  // A tree the reader could offer no safe line for, as on Windows for a name cmd
-  // would read, says so where the press would be offered, and offers no press:
-  // a press there could only copy nothing or a line that runs part of the name.
-  const byHand = tree.cleanup_note ? shown(tree.cleanup_note).text : null;
-  const step = byHand === null ? worktreeNextStep(tree)
-    : worktreeNextStep(tree).replace(/; press to copy cleanup.*$/, "");
-  // The tone the configuration picks for the state; the theme's own token for
-  // that tone is laid over the finished tree.
+  return addresses;
+}
+
+function worktreeRow(tree: Worktree, id: string, options: PaneOptions): Row {
+  const title = worktreeName(tree.name);
   const tone = worktreeToken(options.theme ?? THEME, tree.state);
+  const withheld = cleanupWithheld(tree);
+  const byHand = tree.cleanup_note ? shown(tree.cleanup_note).text : null;
+  const reason = tree.recheck_error ? "Could not recheck: " + shown(tree.recheck_error).text
+    : tree.error && tree.state !== "unknown" ? shown(tree.error).text : worktreeNextStep(tree);
+  const step = byHand || withheld ? reason.replace(/; press to copy cleanup.*$/, "") : reason;
+  const owner = worktreeOwnerNote(tree, options.now).trim();
   return {
-    key: "worktree:" + tree.path,
-    title,
-    state: tree.state,
-    meta,
-    ...(byHand === null ? { press: cleanupPress(tree, title, options) } : {}),
-    // What happens to it next, and who moved it last, at rest under the title.
-    lines: [{ slots: [{ text: step + worktreeOwnerNote(tree, options.now)
-                                + (byHand === null ? "" : "; " + byHand),
-                        color: tone, ...(quiet ? { dim: true } : {}) }] }],
+    key: "worktree:" + id,
+    title, wholeName: true, state: tree.state,
+    meta: tree.branch ? [{ text: worktreeName(tree.branch) }] : [],
+    before: [{ text: step + (byHand ? "; " + byHand : ""), color: tone,
+               ...(tree.state === "merged" || tree.state === "preserved" ? { dim: true } : {}) }],
+    ...(owner ? { lines: [{ slots: [{ text: owner, dim: true }] }] } : {}),
+    ...(byHand === null ? { press: cleanupPress(tree, title, id, options) } : {}),
     slot: [{ text: tree.state, color: tone }],
-    // What a person who is about to clean it needs: where it is, which checkout
-    // it belongs to, and the line that removes it. A row the reader could offer
-    // no safe line for stays a row with nothing to press, which is the whole of
-    // what it says.
     ...(byHand === null ? {
       details: [
-        { text: "path " + tree.path },
-        ...(tree.project_root ? [{ text: "project root " + tree.project_root }] : []),
-        ...(tree.cleanup_command ? [{ text: tree.cleanup_command }] : []),
+        { text: "path " + worktreeName(tree.path) },
+        ...(tree.project_root ? [{ text: "project root " + worktreeName(tree.project_root) }] : []),
+        ...(tree.cleanup_command && !withheld ? [{ text: shown(tree.cleanup_command).text }] : []),
       ],
     } : {}),
-    // A stale row says so, with the age of the read it is carrying. Nothing
-    // wrong with it, the hover card carries the project's own root, which is
-    // more of a path than a row at rest should spend.
-    note: trouble
-      ? { text: trouble + (tree.checked_at === undefined
-        ? "" : " \u00b7 not rechecked since " + ageText(options.now - tree.checked_at)),
-          color: "warning" }
-      // The project root is the heading this row hangs under, drawn once above
-      // it, so the row does not spend its hover on saying it again.
-      : undefined,
+    ...(tree.recheck_error && tree.checked_at !== undefined
+      ? { note: { text: "not rechecked since " + ageText(options.now - tree.checked_at), color: "warning" } }
+      : {}),
   };
 }
 
@@ -1547,7 +1584,7 @@ function sectionGroup(name: string, rows: Row[], state: GroupState, summarySlots
     // Every section draws its own legend, in the one place that knows which
     // section it is: a legend configured and drawn by one section only is a
     // legend seven sections were promised and never got.
-    legend: choice?.legend ?? null,
+    legend: choice?.legend == null ? null : shown(choice.legend).text,
     // Every section whose rows end in a figure names that figure once, above
     // them: a word like "passed" or "merged" says what it is, and a bare
     // percentage or a check's verdict does not. The line is drawn at the rows'
@@ -1604,6 +1641,100 @@ function percentOf(value: number): string {
 /** The word a figure the payload did not carry is drawn with. */
 const NOT_REPORTED: Slot = { text: "not reported", dim: true };
 
+/** The token and call counts under a model row, at the precision the mockup draws. */
+function usageCounts(row: UsageRow): string[] {
+  const counts: string[] = [];
+  if (row.calls !== null) {
+    counts.push(row.calls + (row.calls === 1 ? " call" : " calls"));
+  }
+  const prefix = row.measured ? "" : "at least ";
+  for (const [name, label] of [["newInput", "new"], ["cacheRead", "cached"],
+                               ["output", "out"], ["cacheWrite", "written"],
+                               ["reasoning", "reasoning"]] as const) {
+    const count = row.tokens[name];
+    if (count !== undefined) {
+      counts.push(prefix + tokens(count) + " " + label);
+    }
+  }
+  return counts;
+}
+
+/**
+ * This session at API list price, grouped by provider, as the mockup draws it.
+ *
+ * Every provider the reader answered gets a subtotal, and every model-role
+ * under it gets a row: a model used for two roles is two rows, because what the
+ * main conversation cost and what it delegated are two figures a person acts on
+ * differently. A provider nobody could read keeps its name and says why, and a
+ * provider whose check found nothing says `no runs`, which is a result and not
+ * the same claim as an empty section.
+ */
+function usageCardRows(card: UsageCard | undefined): Row[] {
+  if (card === undefined) {
+    return [];
+  }
+  if (card.state === "disabled") {
+    return [{ title: "This session's models",
+              meta: [{ text: "usage reading switched off", dim: true }], slot: [] }];
+  }
+  const rows: Row[] = [];
+  for (const block of card.blocks) {
+    if (block.state === "disabled") {
+      continue;
+    }
+    const subtotal = block.subtotalUsd === null
+      ? "unavailable"
+      : (block.complete ? "" : "at least ") + money(block.subtotalUsd);
+    rows.push({
+      title: block.provider,
+      meta: block.reason !== null ? [{ text: shown(block.reason).text, dim: true }] : [],
+      slot: [{ text: subtotal, width: 9, align: "right",
+               ...(block.subtotalUsd === null ? { dim: true } : {}) }],
+    });
+    for (const row of block.rows) {
+      const share = shareOf(row.costUsd, card);
+      const lead: Slot[] = [];
+      if (row.role !== null) {
+        lead.push({ text: shown(row.role).text, dim: true });
+      }
+      if (row.agents > 1) {
+        lead.push({ text: " x" + row.agents, dim: true });
+      }
+      const cost = row.costUsd === null
+        ? "unpriced"
+        : (row.complete ? "" : "at least ") + money(row.costUsd);
+      const counts = usageCounts(row);
+      rows.push({
+        key: "usage:" + JSON.stringify([row.provider, row.model, row.role]),
+        title: shown(row.model).text,
+        lead,
+        meta: [],
+        lines: counts.length ? [{ slots: [{ text: counts.join("   "), dim: true }] }] : [],
+        slot: [
+          ...(share === null ? [] : [{ text: share.label, width: 4, align: "right" as const,
+                                       dim: true }]),
+          { text: cost, width: 9, align: "right",
+            ...(row.costUsd === null ? { dim: true } : {}) },
+        ],
+        ...(share === null ? {} : { bar: { done: share.percent, total: 100, label: null,
+                                           cells: 10 } }),
+      });
+    }
+    if (block.rows.length === 0 && block.state === "empty") {
+      // The header row pushed above is the one that says nothing ran.
+      const header = rows[rows.length - 1];
+      if (header !== undefined) {
+        header.slot = [{ text: "no runs", dim: true }];
+      }
+    }
+  }
+  if (card.reason !== null && card.blocks.length === 0) {
+    rows.push({ title: "API list price",
+                meta: [{ text: shown(card.reason).text, dim: true }], slot: [] });
+  }
+  return rows;
+}
+
 
 /**
  * This session's own figures: what it has spent, and the windows it runs in.
@@ -1614,27 +1745,28 @@ const NOT_REPORTED: Slot = { text: "not reported", dim: true };
  * words for that, never as a zero: a session reported as having spent nothing
  * and one nobody measured are different claims, and only one of them is true.
  */
-function sessionGroup(session: SessionFigures, options: PaneOptions): Group {
+function sessionGroup(session: SessionFigures, options: PaneOptions,
+                      readAt?: number | null): Group {
   const rows: Row[] = [];
-  const model = session.modelName ?? (session.model ? modelName(session.model) : undefined);
+  const model = session.modelName ? shown(session.modelName).text : modelName(session.model ?? "");
   if (model) {
     const meta: Slot[] = [];
     // The identifier is stated under a name the engine gave; a title made from
     // the identifier itself already says it.
     if (session.model && session.modelName) {
-      meta.push({ text: session.model });
+      meta.push({ text: shown(session.model).text });
     }
     if (session.parameters.effort) {
-      meta.push({ text: (meta.length ? " \u00b7 " : "") + "effort " + session.parameters.effort });
+      meta.push({ text: (meta.length ? " \u00b7 " : "") + "effort " + shown(session.parameters.effort).text });
     }
     if (session.parameters.thinking) {
-      meta.push({ text: (meta.length ? " \u00b7 " : "") + "thinking " + session.parameters.thinking });
+      meta.push({ text: (meta.length ? " \u00b7 " : "") + "thinking " + shown(session.parameters.thinking).text });
     }
     if (session.outputStyle) {
-      meta.push({ text: (meta.length ? " \u00b7 " : "") + "style " + session.outputStyle });
+      meta.push({ text: (meta.length ? " \u00b7 " : "") + "style " + shown(session.outputStyle).text });
     }
     rows.push({ title: model, meta, slot: session.version
-      ? [{ text: "v" + session.version, dim: true }] : [] });
+      ? [{ text: "v" + shown(session.version).text, dim: true }] : [] });
   }
   // The cost and the wall time are the section's tiles, so this row carries
   // only what the tiles do not: time in calls and lines changed, when reported.
@@ -1742,8 +1874,16 @@ function sessionGroup(session: SessionFigures, options: PaneOptions): Group {
   // watches instead, so they are what the heading states.
   const subscription = session.costUsd === 0
     && (session.fiveHourUsedPercent !== undefined || session.sevenDayUsedPercent !== undefined);
-  const spend = pricedCost(session);
-  if (spend !== undefined && !subscription) {
+  // The reader's total covers every provider this session used, which the
+  // host's own figure cannot: it prices the main conversation at Anthropic's
+  // table and knows nothing of a routed worker. When the card has a total it is
+  // the heading, labeled with what it is; the host figure stands otherwise.
+  const cardTotal = totalLabel(session.usageCard ?? null);
+  const spend = cardTotal === null ? pricedCost(session) : undefined;
+  if (cardTotal !== null) {
+    summary.push({ text: cardTotal, color: "text" });
+    summary.push({ text: "API list price", dim: true });
+  } else if (spend !== undefined && !subscription) {
     summary.push({ text: money(spend), color: "text" });
   }
   if (subscription) {
@@ -1771,16 +1911,33 @@ function sessionGroup(session: SessionFigures, options: PaneOptions): Group {
   // so a failed one is empty. Rows kept here would make `partial` call a failed
   // read a stale one, drawn with an age and a claim that two things were
   // observed, and the reason it failed would never reach the pane. What is built
-  // above is what a ready payload draws, and nothing else.
-  const readable = session.state === "ready" ? rows : [];
-  const group = sectionGroup("session", readable, partial(readable, session.state),
+  // above is what a ready payload draws, and a stale one too: the figures it
+  // still holds are the last ones a session reported, and blanking them would
+  // hide the spend and the window the person keeps the pane open for.
+  const stale = session.state === "stale";
+  const readable = session.state === "ready" || stale ? rows : [];
+  const cardRows = usageCardRows(session.usageCard);
+  readable.push(...cardRows);
+  const sectionState = cardRows.length && session.state === "disabled" ? "ready" : session.state;
+  const group = sectionGroup("session", readable, partial(readable, sectionState),
                              summary.length ? summary : [{ text: "none", dim: true }],
                              options);
+  if (stale) {
+    // The figures are kept and named stale beside them, so the line can say how
+    // old they are: a figure with no date reads as today's until the person
+    // works out that the recording stopped.
+    group.summary = [...group.summary, { text: "stale recording", color: "warning" }];
+    const age = readAt === null || readAt === undefined
+      ? null : ageText(Math.max(0, options.now - readAt));
+    group.messageLines = [age === null
+      ? "The status line recording is stale."
+      : "The status line recording is stale; these figures are from " + age + "."];
+  }
   group.observed = readable.length;
   // The three figures a person looks at their own session for, as tiles. One
   // nobody reported says so in the quiet color rather than drawing a nought.
   const unreported = { value: "not reported", color: "subtle" as const };
-  if (session.state === "ready") {
+  if (session.state === "ready" || stale) {
     // A subscription session's tiles are its rate windows, which are what the
     // person is metered by, in place of a cost the host reports as nought.
     group.tiles = subscription
@@ -1799,8 +1956,10 @@ function sessionGroup(session: SessionFigures, options: PaneOptions): Group {
           : { label: "Context", ...unreported },
       ]
       : [
-        spend !== undefined
-          ? { label: "Cost (API)", value: money(spend) } : { label: "Cost (API)", ...unreported },
+        cardTotal !== null
+          ? { label: "API list price", value: cardTotal }
+          : spend !== undefined
+            ? { label: "Cost (API)", value: money(spend) } : { label: "Cost (API)", ...unreported },
         // Real money spent on routed providers sits beside the host's own
         // API-list figure, and the two are labelled apart because they are not
         // the same currency: one is a subscription session priced at Anthropic's
@@ -1817,45 +1976,136 @@ function sessionGroup(session: SessionFigures, options: PaneOptions): Group {
   return group;
 }
 
-function rosterGroups(roster: Roster, options: PaneOptions): Group[] {
-  const jobs = roster.jobs;
-  const blocked = jobs.filter(waiting);
-  const busy = jobs.filter(working);
-  const others = jobs.filter(active);
-  const ordered = [...blocked, ...busy, ...others];
-  // What finished in the window the reader keeps, newest first, under the live
-  // ones: the reader already holds them to that window and that many.
-  const finished = jobs.filter((job) => TERMINAL_STATES.has(job.state))
-    .sort((left, right) => (right.since ?? 0) - (left.since ?? 0));
-  const rows = [
-    ...ordered.map((job) => withJobActions(
-      job.agent ? agentRow(job, job.agent, options) : jobRow(job, options),
-      job, options)),
-    ...finished.map((job) => finishedRow(job, options)),
+function sessionRowKey(job: Job): string {
+  return "job:" + JSON.stringify([job.provider, job.id]);
+}
+
+function distinctSessions(jobs: Job[]): Job[] {
+  const unique = new Map<string, Job>();
+  for (const job of jobs) unique.set(sessionRowKey(job), job);
+  return [...unique.values()];
+}
+
+function sessionMetrics(job: Job, now: number): Slot[] {
+  const elapsed = elapsedOf(job, job.agent, now);
+  const spend = job.agent?.state === "ready" ? spentText(job.agent) : null;
+  return [
+    { text: elapsed === null ? "--" : durationOf(elapsed * 1000) },
+    { text: spend ?? "cost not priced", dim: spend === null || undefined },
   ];
+}
+
+/** Keep each reason with the rows it describes, independent of arrival order. */
+function sessionStateRows(label: string | null, jobs: Job[], options: PaneOptions): Row[] {
+  const byReason = new Map<string, Row[]>();
+  for (const job of jobs) {
+    const base = job.agent ? agentRow(job, job.agent, options) : jobRow(job, options);
+    const row = TERMINAL_STATES.has(job.state) && !failed(job)
+      ? finishedRow(base, job, options) : withJobActions(base, job, options);
+    const reason = shown(job.reason || (failed(job) ? job.detail : "")).text || row.note?.text || "";
+    if (row.note?.text === reason) row.note = undefined;
+    if (reason && row.detail === reason && !job.needs) row.detail = undefined;
+    const members = byReason.get(reason) ?? [];
+    members.push({ ...row, figures: sessionMetrics(job, options.now) });
+    byReason.set(reason, members);
+  }
+  const rows: Row[] = [];
+  for (const [reason, members] of byReason) {
+    const first = members[0];
+    if (!first) continue;
+    const before: Slot[] = [];
+    if (!rows.length && label !== null) before.push({ text: label, bold: true });
+    if (reason) before.push({ text: reason, dim: true });
+    first.before = before;
+    rows.push(...members);
+  }
+  return rows;
+}
+
+function sessionControl(key: string, title: string, options: PaneOptions): Row {
+  return { key, title, meta: [], slot: [], dim: true,
+           press: { key, label: title, onPress: pressTo(options, key) } };
+}
+
+function rosterGroups(roster: Roster, options: PaneOptions): Group[] {
+  const jobs = distinctSessions(roster.jobs);
+  const needs = jobs.filter(job => failed(job) || waiting(job));
+  const busy = jobs.filter(working);
+  const otherStates = new Map<string, Job[]>();
+  for (const job of jobs.filter(active)) {
+    const members = otherStates.get(job.state) ?? [];
+    members.push(job);
+    otherStates.set(job.state, members);
+  }
+  const done = jobs.filter(job => TERMINAL_STATES.has(job.state) && !failed(job))
+    .sort((left, right) => (right.since ?? 0) - (left.since ?? 0));
+  // A filter can remove the row that carried a reason. Choose the matching jobs
+  // before attaching headings, so its next member still names what happened.
+  const automatic = !options.focus && !options.viewSection && options.focusAuto
+    && options.folded?.sessions === undefined && needs.some(failed);
+  const focus = options.focus ?? (automatic ? "failed" : null);
+  const visible = (members: Job[]) => focus
+    ? members.filter(job => focusMatches(job.state, focus)) : members;
+  const live = [...sessionStateRows("Needs you", visible(needs), options),
+                ...sessionStateRows("Working", visible(busy), options)];
+  for (const [state, members] of otherStates) {
+    live.push(...sessionStateRows(shown(state).text, visible(members), options));
+  }
+  const ended = sessionStateRows(null, done, options);
+  // Measure the columns on every observed row before folding or applying the budget.
+  const all = [...live, ...ended];
+  const widths = [8, 15];
+  for (const row of all) {
+    row.figures?.forEach((slot, i) => { widths[i] = Math.max(widths[i] ?? 0, slot.text.length); });
+  }
+  for (const row of all) {
+    row.figures?.forEach((slot, i) => { slot.width = widths[i]; });
+  }
+  const showAll = options.shownAll?.sessions || options.focus || options.viewSection === "sessions";
+  const budget = (showAll ? undefined : options.sections.sessions?.maxRows) ?? live.length;
+  const rows = live.slice(0, budget);
+  if (budget < live.length) {
+    rows.push(sessionControl(SHOW_ALL_PREFIX + "sessions", (live.length - budget) + " more", options));
+  }
+  if (ended.length) {
+    rows.push(sessionControl(SUBGROUP_PREFIX + "sessions.done", ended.length + " done", options));
+    if (options.expandedGroups?.["sessions.done"]) rows.push(...ended);
+  }
   const counts = combine([
-    countSlot(blocked.length, "waiting", "warning"),
+    countSlot(needs.length, "needs you", "warning"),
     countSlot(busy.length, "working", "success"),
-    countSlot(others.length, "running"),
-    countSlot(finished.length, "done"),
-  ]).map((slot) => slot.text.endsWith(" done") ? { ...slot, dim: true } : slot);
-  // The counts lead because a heading is cut from its least important end.
-  const strip = agentStrip(ordered, options.now);
+    ...[...otherStates].map(([state, list]) => countSlot(list.length, shown(state).text)),
+    countSlot(done.length, "done"),
+  ]).map(slot => slot.text.endsWith(" done") ? { ...slot, dim: true } : slot);
+  const strip = agentStrip(jobs, options.now);
+  const unpriced = jobs.filter(({ agent }) => agent?.state !== "empty" &&
+    (agent?.state !== "ready" || agent.costUsd === undefined || agent.lowerBound
+      || agent.costSource === "floor" || agent.models?.some(model => model.costUsd === null)));
+  const measured = jobs.some(job => job.agent?.state === "ready" && job.agent.costUsd !== undefined);
+  const missingSpend = measured && unpriced.length > 0;
+  if (missingSpend && strip[0]) strip[0].text = strip[0].text.replace(/^at least /, "") + "+";
   const summarySlots = counts.length && strip.length
     ? [...counts, { text: "   " }, ...strip] : [...counts, ...strip];
+  // The session budget counts jobs only. Headings never consume or disappear behind it.
   const group = sectionGroup("sessions", rows, partial(rows, roster.state),
-                             summarySlots.length ? summarySlots : [{ text: "none", dim: true }],
-                             options);
-  group.observed = rows.length;
-  if (ordered.length && options.actions) {
+    summarySlots.length ? summarySlots : [{ text: "none", dim: true }],
+    { ...options, shownAll: { ...options.shownAll, sessions: true } });
+  group.observed = jobs.length;
+  if (live.length && options.actions) {
     group.notes = [[{ text: "Press a session to copy the command that opens it.", dim: true }]];
   }
-  // Only a roster that was read has a spend to draw: a failed one keeps its
-  // failure, and a series from it would be a day of spend nobody measured.
+  if (missingSpend) {
+    group.wrapNotes = true;
+    const names = unpriced.map(job => {
+      const name = job.agent?.title || job.name;
+      return shown(name, name.length).text;
+    });
+    (group.notes ??= []).push([{ text: "+ omits unpriced cost from " + names.join(", "), dim: true }]);
+  }
   if (roster.state === "ready" || roster.state === "empty") {
     group.spark = sparkFrom(roster.spend_series ?? null);
   }
-  group.attention = blocked.length > 0;
+  group.attention = needs.length > 0;
   return [group];
 }
 
@@ -1905,24 +2155,24 @@ function sparkFrom(series: SpendSeries | null): Spark | null {
  * items keep the order the reader gave, so a section does not reshuffle when an
  * item arrives.
  */
-function byProject(entries: { project: string | null | undefined; row: Row }[]): Row[] {
-  const groups = new Map<string, Row[]>();
+function byProject(entries: { project: string | null | undefined; label?: string; row: Row }[]): Row[] {
+  const groups = new Map<string, { label: string; rows: Row[] }>();
   for (const entry of entries) {
-    const name = (entry.project ?? "").trim() || "no project";
+    const name = projectLabel(entry.project);
     const bucket = groups.get(name);
     if (bucket) {
-      bucket.push(entry.row);
+      bucket.rows.push(entry.row);
     } else {
-      groups.set(name, [entry.row]);
+      groups.set(name, { label: shown(projectLabel(entry.label ?? name)).text, rows: [entry.row] });
     }
   }
   const names = [...groups.keys()].sort((a, b) => a.localeCompare(b));
   const rows: Row[] = [];
   names.forEach((name, index) => {
-    const children = groups.get(name) ?? [];
-    for (const child of children) {
+    const group = groups.get(name)!;
+    for (const child of group.rows) {
       rows.push({ ...child,
-                  project: { root: name, count: children.length,
+                  project: { root: group.label, count: group.rows.length,
                              last: index === names.length - 1 } });
     }
   });
@@ -1930,7 +2180,7 @@ function byProject(entries: { project: string | null | undefined; row: Row }[]):
 }
 
 function pullRequestGroup(prs: PullRequests, options: PaneOptions): Group {
-  const rows = byProject(prs.prs.map((pull) => ({ project: pull.repo, row: pullRequestRow(pull) })));
+  const rows = byProject(prs.prs.map((pull) => ({ project: pull.repo, label: pull.repo_display, row: pullRequestRow(pull) })));
   const failing = prs.prs.filter((pull) => pull.checks === "fail").length;
   const group = sectionGroup(
     "prs", rows, partial(rows, prs.state),
@@ -2072,30 +2322,121 @@ function worktreePressNote(trees: Worktree[]): string {
   return "No worktree here offers a cleanup command; press one to see why.";
 }
 
+/** A branch at the base tip may simply be new. The recorded merge distinguishes it. */
+function finishedWorktree(tree: Worktree): boolean {
+  return tree.state === "merged" && tree.merged === true
+    && (tree.merge_evidence === undefined && tree.change_state === "MERGED"
+        || tree.merge_evidence === "finished" && (!tree.change_state || tree.change_state === "MERGED"))
+    && tree.held === false && tree.archived !== null && !tree.recheck_error && !tree.error
+    && !tree.cleanup_note;
+}
+
+function worktreeRank(tree: Worktree): number {
+  if (tree.recheck_error || tree.state === "unknown"
+      || tree.state === "preserved" || tree.state === "merged" && !finishedWorktree(tree)
+      || tree.error && (tree.state !== "held" || tree.archived === null || tree.merged === null)) return 0;
+  if (tree.state === "active") return 1;
+  if (tree.state === "held") return 2;
+  return 3;
+}
+
+/** Group by the source identity before masking a label, folding or taking the row budget. */
 function worktreeGroup(worktrees: Worktrees, options: PaneOptions): Group {
-  const rows = byProject(
-    worktrees.worktrees.map((tree) => ({ project: tree.project_root, row: worktreeRow(tree, options) })));
+  const distinct = new Map<string, Worktree>();
+  for (const tree of worktrees.worktrees) distinct.set(worktreeIdentity(tree), tree);
+  const trees = [...distinct.values()];
+  const rowKeys = worktreeAddresses([...distinct.keys()]);
+  type Project = { id: string; root: string; trees: Worktree[]; actionable: boolean };
+  const projects = new Map<string, Project>();
+  for (const tree of trees) {
+    const root = projectLabel(tree.project_root);
+    const id = tree.project_id ?? (tree.project_root?.trim() ? tree.project_root : "");
+    const project = projects.get(id) ?? { id, root: worktreeName(root), trees: [], actionable: false };
+    project.trees.push(tree);
+    if (worktreeRank(tree) === 0) project.actionable = true;
+    projects.set(id, project);
+  }
+  const ordered = [...projects.values()].sort((a, b) =>
+    Number(b.actionable) - Number(a.actionable) || a.root.localeCompare(b.root));
+  // Merged groups have their own counted disclosure. Neither that control nor
+  // its children consume the budget for the decisions and active checkouts.
+  const projectKeys = worktreeAddresses([...projects.keys()]);
+  const regular: Row[] = [];
+  const all: Row[] = [];
+  const outsideBudget = new Set<Row>();
+  ordered.forEach((project, index) => {
+    const projectKey = projectKeys.get(project.id)!;
+    const address = "worktrees.merged." + projectKey;
+    const press = SUBGROUP_PREFIX + address;
+    const finish = project.trees.filter(finishedWorktree);
+    const tag = { root: project.root, count: project.trees.length, last: index === ordered.length - 1,
+                  ...(projectKey !== project.root ? { id: projectKey } : {}) };
+    const addRows = (members: Worktree[], folded: boolean): void => {
+      const reasons = new Map<string, Row[]>();
+      for (const tree of members) {
+        const row = worktreeRow(tree, rowKeys.get(worktreeIdentity(tree))!, options);
+        row.project = tag;
+        const reason = row.before![0]!.text;
+        const peers = reasons.get(reason);
+        if (peers) {
+          delete row.before;
+          peers.push(row);
+        } else {
+          reasons.set(reason, [row]);
+        }
+      }
+      for (const peers of reasons.values()) {
+        for (const row of peers) {
+          all.push(row);
+          if (folded) outsideBudget.add(row);
+          else regular.push(row);
+        }
+      }
+    };
+    addRows(project.trees.filter(tree => !finishedWorktree(tree))
+      .sort((a, b) => worktreeRank(a) - worktreeRank(b)), false);
+    if (finish.length) {
+      const label = finish.length + " merged";
+      const control: Row = { key: press, title: label, project: tag, wholeName: true, meta: [], slot: [], dim: true,
+                             press: { key: press, label, onPress: pressTo(options, press) } };
+      all.push(control);
+      outsideBudget.add(control);
+      if (options.expandedGroups?.[address]) addRows(finish, true);
+    }
+  });
   const legend = (["active", "held", "merged", "preserved", "unknown"] as const)
-    .map((state) => ({
-      count: worktrees.worktrees.filter((tree) => tree.state === state).length,
-      state,
-    }))
-    .filter((entry) => entry.count > 0)
-    .map((entry) => ({ text: entry.count + " " + entry.state, dim: true }));
-  const stale = worktrees.worktrees.some((tree) => tree.recheck_error !== undefined);
-  const age = rows.length
-    ? Math.max(...worktrees.worktrees.map((tree) =>
-      options.now - (tree.checked_at ?? options.now)))
-    : 0;
-  const state: GroupState = partial(rows, worktrees.state);
-  const group = sectionGroup(
-    "worktrees", rows, state,
-    combine([primaryCount(worktrees.worktrees.length, "checked out"), legend]),
-    options);
-  group.observed = worktrees.worktrees.length;
-  group.staleSeconds = stale && state === "stale" ? age : undefined;
-  if (worktrees.worktrees.length && options.actions) {
-    group.notes = [[{ text: worktreePressNote(worktrees.worktrees), dim: true }]];
+    .map(state => ({ state, count: trees.filter(tree => tree.state === state).length }))
+    .filter(entry => entry.count > 0)
+    .map(entry => ({ text: entry.count + " " + entry.state, dim: true }));
+  const state = partial(all, worktrees.state);
+  const group = sectionGroup("worktrees", regular, state,
+    combine([primaryCount(trees.length, "checked out"), legend]), options);
+  const more = group.rows.find(row => row.key === "show-all");
+  const visible = new Set(group.rows);
+  const rows = all.filter(row => outsideBudget.has(row) || visible.has(row));
+  if (more?.press && group.held?.length) {
+    // The press is named for the rows it opens, and it sits above every merged
+    // fold: every folded control below it belongs to one project, and a press
+    // under one project's fold reads as that project's own. A merged fold that
+    // follows its project's own rows cannot be split from them, so where any
+    // fold exists the press goes above all the projects, where it belongs to
+    // the section and to no project; with none it is the section's last row,
+    // as every other section draws it.
+    const title = group.held.length + " more";
+    const row = { ...more, title, press: { ...more.press, label: title } };
+    if (rows.some(entry => outsideBudget.has(entry))) {
+      rows.unshift(row);
+    } else {
+      rows.push(row);
+    }
+  }
+  group.rows = rows;
+  group.observed = trees.length;
+  if (state === "stale" && trees.some(tree => tree.recheck_error !== undefined)) {
+    group.staleSeconds = Math.max(...trees.map(tree => options.now - (tree.checked_at ?? options.now)));
+  }
+  if (trees.length && options.actions) {
+    group.notes = [[{ text: worktreePressNote(trees), dim: true }]];
   }
   return group;
 }
@@ -2162,12 +2503,13 @@ function meterState(percent: number): string {
  * could read draws no project rather than a folder guessed from its name.
  */
 function loadRow(entry: LoadProcess): Row {
-  const project: Slot[] = entry.project
-    ? [{ text: entry.project }]
+  const command = shown(entry.command).text;
+  const project: Slot[] = entry.project?.trim()
+    ? [{ text: shown(entry.project).text }]
     : [{ text: "no project", dim: true }];
   return {
     key: "load:" + entry.pid,
-    title: commandName(entry.command),
+    title: commandName(command),
     meta: [...project,
            { text: " \u00b7 pid " + entry.pid, dim: true },
            { text: " \u00b7 " + durationOf(entry.elapsed_seconds * 1000), dim: true }],
@@ -2180,14 +2522,14 @@ function loadRow(entry: LoadProcess): Row {
         width: CPU_COLUMN, align: "right" },
       { text: " " + bytes(entry.memory_bytes), width: MEMORY_COLUMN, align: "right" },
     ],
-    ...(entry.project_root ? { note: { text: entry.project_root, dim: true } } : {}),
+    ...(entry.project_root ? { note: { text: shown(entry.project_root).text, dim: true } } : {}),
     // The row is read by a name; the command it was started from is what a
     // person acts on, and the pid is what a kill or a signal takes.
     details: [
-      { text: "command " + entry.command },
+      { text: "command " + command },
       { text: "pid " + entry.pid + " · running " + durationOf(entry.elapsed_seconds * 1000)
               + " · " + bytes(entry.memory_bytes) },
-      ...(entry.project_root ? [{ text: "project root " + entry.project_root }] : []),
+      ...(entry.project_root ? [{ text: "project root " + shown(entry.project_root).text }] : []),
     ],
   };
 }
@@ -2420,18 +2762,19 @@ function runLabel(repo: string | null): string | null {
   if (repo === null || repo === "") {
     return null;
   }
-  const agent = /^(?:agent|worktree)-([0-9a-f]{6,})/i.exec(repo);
+  const name = shown(repo).text;
+  const agent = /^(?:agent|worktree)-([0-9a-f]{6,})(-.+)?$/i.exec(name);
   if (agent !== null) {
-    return "agent " + agent[1]!.slice(0, 8);
+    return "agent " + agent[1]!.slice(0, 8) + (agent[2] ?? "");
   }
   // A post-merge check runs in a scratch tree named for the repository and the
   // commit; the tree suffix says nothing a reader needs and the whole name
   // would be cut to an ellipsis in its column.
-  const postMerge = /^post-merge-(.+)\.tree$/.exec(repo);
+  const postMerge = /^post-merge-(.+)\.tree$/.exec(name);
   if (postMerge !== null) {
     return shown(postMerge[1]).text;
   }
-  return shown(repo).text;
+  return name;
 }
 
 /** One slot: what is running in it and for how long, or free. */
@@ -2450,7 +2793,7 @@ function runLabel(repo: string | null): string | null {
  * the figures. The worktree stays right-anchored and the elapsed cell holds the
  * row's last cells, so only the space between them moves as a slot changes.
  */
-const SLOT_LABEL = 12;
+const SLOT_LABEL = 20;
 const SLOT_PROJECT = 20;
 const SLOT_WORKTREE = 18;
 // Wide enough for "ELAPSED", the word above the column, and for "23h 59m".
@@ -2463,8 +2806,37 @@ function pacerHeaderRow(): Row {
     { text: " ELAPSED", width: SLOT_ELAPSED + 1, align: "right", dim: true },
   ];
   return { key: PACER_PREFIX + "header", title: "", titleWidth: SLOT_LABEL, meta: [],
+           header: true,
            lead: [{ text: "REPO", width: SLOT_PROJECT, align: "left", dim: true }],
            slot: cells };
+}
+
+/**
+ * The watchdog's mark for a held slot, or nothing when there is none to draw.
+ *
+ * A healthy run and a lock whose run just ended are the ordinary case, and a
+ * row saying so on every read is noise. A suspect run is one the watchdog is
+ * watching; a wedge is the same condition it has watched for long enough to
+ * call it stuck. The label fits in the slot column and the watchdog's reason
+ * stays on hover.
+ */
+function pacerLiveness(liveness: PacerLiveness | null | undefined): {
+  state: "waiting" | "failed"; label: "suspect" | "wedge"; cell: Slot } | null {
+  if (liveness === null || liveness === undefined
+      || (liveness.state !== "suspect" && liveness.state !== "wedge")) {
+    return null;
+  }
+  let detail: string = liveness.state;
+  if (liveness.unchangedSeconds !== null && liveness.unchangedSeconds > 0) {
+    detail += ", unchanged " + durationText(liveness.unchangedSeconds);
+  }
+  if (liveness.reason !== null && liveness.reason !== "") {
+    detail += ": " + shown(liveness.reason).text;
+  }
+  return { state: liveness.state === "wedge" ? "failed" : "waiting",
+           label: liveness.state,
+           cell: { text: detail,
+                   color: liveness.state === "wedge" ? "error" : "warning" } };
 }
 
 /** One slot as a row of four columns: its number, project, worktree and elapsed. */
@@ -2475,8 +2847,8 @@ function pacerSlotRow(slot: PacerSlot, now: number): Row {
   // Slot 0 is the one a long run reserves, and it is drawn every read: pacer's own
   // name says so when it sends one, and the slot number says so when it does not, so
   // the first row never changes its name between two reads.
-  const title = slot.slot === 0 ? "Long" : slot.name ?? "Slot " + (slot.slot + 1);
-  const project = slot.busy ? slot.project ?? "" : "";
+  const title = slot.slot === 0 ? "Long" : shown(slot.name ?? "Slot " + (slot.slot + 1)).text;
+  const project = slot.busy ? shown(slot.project).text : "";
   // The lock says busy; the text inside it says who, in the only terms pacer
   // keeps. A slot held by somebody pacer could not name is still held.
   const run = slot.busy ? runLabel(slot.repo) ?? "held" : "free";
@@ -2496,6 +2868,13 @@ function pacerSlotRow(slot: PacerSlot, now: number): Row {
                      lead: [{ text: project, width: SLOT_PROJECT, align: "left",
                               dim: quiet, bold: true }],
                      slot: cells };
+  // A slot the watchdog doubts is the one thing on this table a person has to
+  // act on, so its mark and state win over the ordinary "working" dot. A free
+  // slot is never marked: nothing holds it for a run to be stuck in.
+  const marked = slot.busy ? pacerLiveness(slot.liveness) : null;
+  if (marked !== null) {
+    return { ...row, title: marked.label + " " + title, state: marked.state, meta: [marked.cell] };
+  }
   return slot.busy ? { ...row, state: "working" } : row;
 }
 
@@ -2592,7 +2971,21 @@ function pacerGroup(document: Pacer | undefined, options: PaneOptions): Group | 
                      dim: waiting.length === 0 });
     }
   }
-  return sectionGroup("pacer", rows, state, summary, options);
+  // Suspect and wedge counts stay visible while pacer is off because held slots can still need attention.
+  const suspect = document.slots.filter((slot) => slot.busy
+    && slot.liveness?.state === "suspect").length;
+  const wedge = document.slots.filter((slot) => slot.busy
+    && slot.liveness?.state === "wedge").length;
+  const alarms: Slot[] = [];
+  if (suspect > 0) {
+    alarms.push({ text: "  " + suspect + " suspect", color: "warning" });
+  }
+  if (wedge > 0) {
+    alarms.push({ text: "  " + wedge + " wedge", color: "error" });
+  }
+  const heading = options.width < options.narrowAt
+    ? [...alarms.reverse(), ...summary] : [...summary, ...alarms];
+  return sectionGroup("pacer", rows, state, heading, options);
 }
 
 /**
@@ -2612,15 +3005,31 @@ function keyGroup(options: PaneOptions): Group {
     keyRow(keys.expand, "open every section"),
     keyRow("1-9", "fold one section, by its place in the pane"),
   ];
-  const tips = keys.tipsEnabled
-    ? keys.tips.map((tip) => ({ title: tip, meta: [], slot: [] }))
-    : [];
-  const rows = [...bindings, ...tips];
+  const tipRows = (list: string[]): Row[] => list.map((tip) => ({ title: tip, meta: [], slot: [] }));
+  const tips = keys.tipsEnabled ? tipRows(keys.tips ?? []) : [];
+  const tmux = keys.tipsEnabled ? tipRows(keys.tmuxTips ?? []) : [];
+  // One section, two parts: this pane's own keys with the prompt tips, and the
+  // terminal's bindings. Each part is named by a heading over its first row
+  // rather than by a section of its own, so the picker stays one line shorter
+  // and `/keys` still opens one thing.
+  const part = (heading: string, list: Row[]): Row[] => {
+    const first = list[0];
+    if (first === undefined) {
+      return [];
+    }
+    return [{ ...first, before: headingSlot(heading) }, ...list.slice(1)];
+  };
+  const rows = [...part(PANE_HEADING, [...bindings, ...tips]), ...part(TMUX_HEADING, tmux)];
   const summary: Slot[] = [{ text: bindings.length + " keys" }];
   if (!keys.tipsEnabled) {
     summary.push({ text: "  tips off", dim: true });
-  } else if (tips.length) {
-    summary.push({ text: "  " + tips.length + " tips", dim: true });
+  } else {
+    if (tips.length) {
+      summary.push({ text: "  " + tips.length + " tips", dim: true });
+    }
+    if (tmux.length) {
+      summary.push({ text: "  " + tmux.length + " tmux", dim: true });
+    }
   }
   // A section with no rows at all is not a reading: the pane's own keys are
   // always there to be listed, so an empty list would mean this build draws no
@@ -2628,11 +3037,16 @@ function keyGroup(options: PaneOptions): Group {
   return sectionGroup("keys", rows, "ready", summary, options);
 }
 
+/** The label over one part of a section, in the tone a section's own name uses. */
+function headingSlot(heading: string): Slot[] {
+  return [{ text: heading, color: "subtle", bold: true }];
+}
+
 /** Every section's groups, by section name, before the pane decides which are drawn. */
 function builtGroups(snapshot: Snapshot, options: PaneOptions): Record<string, Group[]> {
   const built: Record<string, Group[]> = {
     sessions: rosterGroups(snapshot.roster, options),
-    session: [sessionGroup(snapshot.session, options)],
+    session: [sessionGroup(snapshot.session, options, snapshot.generated_at)],
     prs: [pullRequestGroup(snapshot.prs, options)],
     skills: [skillGroup(snapshot.skills, options)],
     worktrees: [worktreeGroup(snapshot.worktrees, options)],
@@ -2665,6 +3079,75 @@ export function switchedOff(name: string, options: PaneOptions): boolean {
  * The whole pane: the groups the configuration asks for, in the order it asks for
  * them, and a header that says what was observed and what could not be read.
  */
+/**
+ * The rows the needs-you inbox draws: the band's own items, in its own order.
+ *
+ * The text is masked like every other name in the pane, and the reading that
+ * produced the item is drawn beside it, so a failing pull request and a job
+ * that stopped waiting are told apart before anything is opened. The item keys
+ * are the band's, so a dismissal hides the same item on both surfaces.
+ */
+/** The pane section each attention source's rows are drawn in. */
+const ATTENTION_SECTIONS: Record<string, string> = {
+  roster: "sessions", prs: "prs", skills: "skills", worktrees: "worktrees", pacer: "pacer",
+};
+
+function inboxRows(items: AttentionItem[],
+                   focus?: (filter: Focus, section?: string) => void): Row[] {
+  return items.map((item) => {
+    const state = item.level === "error" ? "failed" : "waiting";
+    return {
+      key: "inbox:" + item.key,
+      title: shown(item.text).text,
+      state,
+      lead: [{ text: item.source, dim: true }],
+      meta: [],
+      // The state word sits beside its dot in the same tone, so the line says
+      // "failed" or "waiting" and not only shades it, and the band's figure
+      // names the same state in the same tone.
+      slot: [{ text: state, width: 7, align: "right", color: toneOf(state) }],
+      // A press shows the row it came from: the item names a source, and the
+      // state alone is not enough, since a worktree or a refused run is drawn
+      // in its own section and never among the rows that are waiting. The
+      // section is the pane's, which is named apart from the reader's.
+      ...(focus === undefined ? {} : {
+        press: { key: "inbox." + item.key, label: item.text,
+                 onPress: () => focus(state, ATTENTION_SECTIONS[item.source]) },
+      }),
+    };
+  });
+}
+
+/**
+ * The headroom table's rows: one provider, one window, what is left and where
+ * the figure came from.
+ *
+ * The remaining share is the provider's own used percentage subtracted from a
+ * hundred, and it is drawn only where the reading stated one: a missing quota
+ * drawn as a nought left is the strongest claim a table can make about a
+ * machine nobody measured. The window's reset is stated when it has passed,
+ * since the percentage beside it is the last word of a window that ended.
+ */
+function headroomRows(entries: Headroom[]): Row[] {
+  return entries.map((entry) => {
+    const remaining = entry.remainingPercent;
+    const value = entry.credits !== undefined && remaining === null
+      ? money(entry.credits) + " credit"
+      : remaining === null ? "unavailable" : Math.round(remaining) + "%";
+    const source = entry.source + (entry.reset ? ", window reset" : "");
+    return {
+      key: "headroom:" + entry.provider + ":" + entry.window + ":" + entry.source,
+      title: shown(entry.provider).text,
+      titleWidth: 14,
+      lead: [{ text: entry.window, dim: true }],
+      meta: [],
+      slot: [{ text: value, width: 12, align: "right",
+               color: remaining === null ? "subtle" : remaining <= 10 ? "error" : "text" },
+             { text: source, dim: true }],
+    };
+  });
+}
+
 export function paneFrom(snapshot: Snapshot, options: PaneOptions): Pane {
   // A one-section view names a section, and it counts only when that section is
   // one the configuration draws: in the order, not hidden, and built. A view on
@@ -2776,7 +3259,12 @@ export function paneFrom(snapshot: Snapshot, options: PaneOptions): Pane {
   for (const group of groups) {
     const name = sectionOf(group);
     const press = name === "" ? undefined : pressed[name];
-    const failing = automatic
+    // Only the sections the failed figure counts hold a failure the open is
+    // for. A pacer run with a non-zero exit and a source error row carry the
+    // word "failed" too, and neither is what the person opened the pane for:
+    // narrowing those to their failed rows would take the live slots, the
+    // waiting callers and the press that widens them off the section.
+    const failing = automatic && FOCUS_SECTIONS.failed.includes(name)
       ? group.rows.filter((row) => focusMatches(row.state, "failed")) : [];
     group.collapsed = sectionFolded({
       viewed: view === null ? null : name === view,
@@ -2808,7 +3296,7 @@ export function paneFrom(snapshot: Snapshot, options: PaneOptions): Pane {
       };
     });
   }
-  const jobs = snapshot.roster.jobs;
+  const jobs = distinctSessions(snapshot.roster.jobs);
   const workingNow = jobs.filter((job) => working(job) || active(job)).length;
   const waitingNow = jobs.filter(waiting).length;
   const failedNow = failedOutcomes(snapshot);
@@ -2869,6 +3357,35 @@ export function paneFrom(snapshot: Snapshot, options: PaneOptions): Pane {
   ];
   const unreadable = unreadableSources(snapshot);
   const shownRows = focus === null ? 0 : focusedRows(groups);
+  // The two blocks above the figures. A narrowed pane and a one-section view
+  // draw neither: both count the whole machine, and a view asks for one
+  // section's rows, so a block stating the fleet over them would be a figure
+  // the person did not ask for and cannot act on there.
+  const items = attentionItems(snapshot, options.dismissed ?? [], options.sessionId ?? "",
+                               options.waitingJobSeconds === undefined
+                                 ? { now: options.now }
+                                 : { now: options.now,
+                                     waitingJobSeconds: options.waitingJobSeconds });
+  const inboxReading = attentionState(snapshot, options.now);
+  const inboxNote = inboxReading.reason !== undefined
+    ? { text: inboxReading.reason, color: "warning" as const }
+    : inboxReading.age !== undefined
+      ? { text: "as of " + ageText(Math.max(0, inboxReading.age)), dim: true }
+      : undefined;
+  const inbox = view === null && focus === null
+    ? { count: attentionCount(items), state: inboxReading.state,
+        rows: inboxRows(items, options.actions?.focus),
+        ...(inboxNote === undefined ? {} : { note: inboxNote }) }
+    : undefined;
+  const headRows = headroomRows(headroom(snapshot.session, options.now));
+  /**
+   * The headroom table, drawn even when no provider reports a window: four
+   * `unavailable` rows are the answer to "how much is left", and a table that
+   * vanishes leaves the person to guess whether nothing is left or nothing was
+   * read.
+   */
+  const head = view === null && focus === null && headRows.length
+    ? { rows: headRows } : undefined;
   return {
     title: "llm-fleet",
     cards,
@@ -2908,6 +3425,8 @@ export function paneFrom(snapshot: Snapshot, options: PaneOptions): Pane {
     }),
     footer: { text: FOOTER_TEXT, dim: true },
     ...(picker.length ? { picker } : {}),
+    ...(inbox === undefined ? {} : { inbox }),
+    ...(head === undefined ? {} : { headroom: head }),
     groups,
     width: options.width,
     narrowAt: options.narrowAt,
@@ -2963,7 +3482,7 @@ export function unreadableSources(snapshot: Snapshot): string[] {
  * drawn rather than twice: a session pacer also recorded is one failed session.
  */
 export function failedOutcomes(snapshot: Snapshot): number {
-  const sessions = snapshot.roster.jobs.filter(failed).length;
+  const sessions = distinctSessions(snapshot.roster.jobs).filter(failed).length;
   const pulls = snapshot.prs.prs.filter((pull) => pull.checks === "fail").length;
   return sessions + pulls;
 }

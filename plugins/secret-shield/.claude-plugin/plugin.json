@@ -1,0 +1,14 @@
+{
+  "name": "secret-shield",
+  "version": "0.1.0",
+  "description": "Masks stored secrets and recognized credential formats in Claude Code.",
+  "license": "MIT",
+  "author": {
+    "name": "Doric Stack"
+  },
+  "homepage": "https://github.com/doricstack/llm-fleet",
+  "repository": "https://github.com/doricstack/llm-fleet",
+  "documentationUrl": "https://github.com/doricstack/llm-fleet/blob/main/plugins/secret-shield/README.md",
+  "supportUrl": "https://github.com/doricstack/llm-fleet/issues",
+  "privacyPolicyUrl": "https://doricstack.com/privacy"
+}

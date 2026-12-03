@@ -1,6 +1,6 @@
 {
   "name": "llm-fleet",
-  "description": "The llm-fleet plugin for Claude Code.",
+  "description": "Install llm-fleet and its independent mods for Claude Code.",
   "owner": {
     "name": "Doric Stack"
   },
@@ -9,6 +9,12 @@
       "name": "llm-fleet",
       "source": "./plugins/llm-fleet",
       "description": "Every Claude Code session, background job and open pull request on this machine in one live pane, with alerts when one fails or waits for you.",
+      "license": "MIT"
+    },
+    {
+      "name": "secret-shield",
+      "source": "./plugins/secret-shield",
+      "description": "Masks stored secrets and recognized credential formats in Claude Code.",
       "license": "MIT"
     }
   ]

@@ -3,8 +3,8 @@
 
 The install line in each README names the plugin by its manifest name and the
 published repository as its marketplace; the repository's marketplace file lists
-that one plugin at the folder that holds it; and the manifest, both marketplace
-entries and the release tag share one version. A rename or a version raised in
+each plugin at the folder that holds it, and marketplace entries defer to
+the plugin manifest for its version. A rename or a version raised in
 one file and not the others fails here, before anyone types a line that answers
 `Plugin not found`.
 """
@@ -12,8 +12,11 @@ one file and not the others fails here, before anyone types a line that answers
 import json
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,8 +24,11 @@ PLUGIN = ROOT / "plugins" / "llm-fleet"
 MANIFEST = PLUGIN / ".claude-plugin" / "plugin.json"
 PUBLISHED = ROOT / ".claude-plugin" / "marketplace.json"
 LOCAL = PLUGIN / ".claude-plugin" / "marketplace.json"
+SHIELD = ROOT / "plugins" / "secret-shield"
 READMES = (ROOT / "README.md", PLUGIN / "README.md")
 ALLOWLIST = ROOT / "public-export" / "allowlist.txt"
+ASSET_LIST = ROOT / "public-export" / "assets.txt"
+SHIELD_ICON = SHIELD / ".claude-plugin" / "icon.png"
 # The published half of the repository pair; the export is what writes it.
 REPOSITORY = "doricstack/llm-fleet"
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
@@ -57,10 +63,35 @@ class InstallLine(unittest.TestCase):
 
 
 class Marketplaces(unittest.TestCase):
-    def entry(self, path: Path) -> dict:
-        document = read(path)
-        self.assertEqual(len(document["plugins"]), 1, "a marketplace here lists one plugin")
-        return document["plugins"][0]
+    def entry(self, path: Path, name: str = "llm-fleet") -> dict:
+        entries = [row for row in read(path)["plugins"] if row["name"] == name]
+        self.assertEqual(len(entries), 1, f"{name} must have one marketplace entry")
+        return entries[0]
+
+    def test_shield_is_independent_in_both_marketplaces(self) -> None:
+        manifest = read(SHIELD / ".claude-plugin" / "plugin.json")
+        self.assertEqual(manifest["name"], "secret-shield")
+        self.assertRegex(manifest["version"], SEMVER)
+        for path, source in (
+            (PUBLISHED, "./plugins/secret-shield"),
+            (SHIELD / ".claude-plugin" / "marketplace.json", "./"),
+        ):
+            with self.subTest(marketplace=path.relative_to(ROOT).as_posix()):
+                entry = self.entry(path, manifest["name"])
+                self.assertEqual(entry["source"], source)
+                self.assertNotIn("version", entry)
+                self.assertEqual(entry["description"], manifest["description"])
+        self.assertEqual(install_lines((SHIELD / "README.md").read_text(encoding="utf-8")),
+                         [(manifest["name"], REPOSITORY)])
+
+    def test_shield_runtime_is_allowlisted(self) -> None:
+        listed = set(ALLOWLIST.read_text(encoding="utf-8").splitlines())
+        paths = (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", "README.md",
+                 "hooks/hooks.json", "hooks/shield.ts", "hooks/logic.ts", "hooks/session.ts",
+                 "bin/contract.json", "components/entries.ts", "bin/secret_values.py")
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertIn((SHIELD / path).relative_to(ROOT).as_posix(), listed)
 
     def test_the_published_marketplace_lists_the_plugin_at_its_folder(self) -> None:
         manifest = read(MANIFEST)
@@ -104,6 +135,14 @@ class Marketplaces(unittest.TestCase):
 
 
 class Assets(unittest.TestCase):
+    def test_shield_has_a_512_pixel_png_in_both_export_lists(self) -> None:
+        relative = SHIELD_ICON.relative_to(ROOT).as_posix()
+        for listing in (ALLOWLIST, ASSET_LIST):
+            self.assertIn(relative, listing.read_text(encoding="utf-8").splitlines())
+        data = SHIELD_ICON.read_bytes()
+        self.assertEqual(data[:16], b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        self.assertEqual(struct.unpack(">II", data[16:24]), (512, 512))
+
     def test_the_example_pane_names_the_installed_version(self) -> None:
         # The demo pane is drawn once as an image and nothing regenerates it, so
         # this is what keeps its footer from naming a version nobody installed.
@@ -112,6 +151,35 @@ class Assets(unittest.TestCase):
 
 
 class Export(unittest.TestCase):
+    def test_shield_publication_passes_the_real_export_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            source = work / "source"
+            policy = source / "public-export"
+            policy.mkdir(parents=True)
+            entries = [line for line in ALLOWLIST.read_text(encoding="utf-8").splitlines()
+                       if line.startswith("plugins/secret-shield/")
+                       or line in ("tests/test_secret_shield.py", "components/secret-shield.test.ts")]
+            self.assertGreater(len(entries), 10)
+            for entry in entries:
+                target = source / entry
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / entry, target)
+            (policy / "allowlist.txt").write_bytes(("\n".join(entries) + "\n").encode())
+            assets = set(ASSET_LIST.read_text(encoding="utf-8").splitlines())
+            (policy / "assets.txt").write_bytes(
+                "".join(entry + "\n" for entry in entries if entry in assets).encode()
+            )
+            shutil.copyfile(ROOT / "public-export" / "denylist.txt", policy / "denylist.txt")
+            destination = work / "public"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "public-export.py"), "--dry-run",
+                 "--source", str(source), "--destination", str(destination)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(destination.exists())
+
     def test_the_readme_picture_is_the_tree_it_ships_with(self) -> None:
         """The front page showed 0.4.22 for months, because its image was a release upload."""
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

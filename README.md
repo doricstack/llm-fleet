@@ -46,11 +46,20 @@ Your prompt
 - Folds a section by pressing its heading, and opens the rest of a row by pressing its figures.
 - Lets the machine's load, pull requests, worktrees, pacer's run slots, skill scans and your own command-driven sections join the pane when you switch them on.
 - Reads one configuration file, refuses a key it does not know by name, and leaves the machine's own details out of the repository.
-- Starts outside commands with your Anthropic and provider API key variables removed from their environment.
+- Removes Anthropic and provider API key variables from reader commands. Your statusline renderer keeps the environment it gets from the host.
 
 ## What the pane shows
 
+![The llm-fleet pane over three readings of one sample machine](plugins/llm-fleet/assets/pane-demo.gif)
+
+The demo is one sample machine read three times, drawn from the readings in `plugins/llm-fleet/assets/demo/readings.json`: two things need you, then one, then none, while the session's spend climbs and the provider headroom falls. Each frame is the pane's own text, printed by the same renderer `make review` uses, so a figure that moves is a figure the sample reading moved.
+
+<details>
+<summary>A still frame, drawn from the example pane</summary>
+
 ![The llm-fleet pane, drawn from a sample machine](plugins/llm-fleet/assets/pane-example.png)
+
+</details>
 
 The figures at the top are the controls: press one and the pane narrows to those rows, and a line under the controls says how many rows it shows, with **Show all** to widen it again. The pane opens on what failed when anything did, without hiding a section: the sections holding a failure are opened on it and the rest are folded where they are, and any fold you press yourself stands.
 
@@ -118,6 +127,8 @@ Type this at the prompt of a Claude Code session:
 
 Answer `y` to add the marketplace, then pick a scope. The one-step install needs Claude Code 2.1.295 or later, and Python 3.11 or newer for the readers. On Windows the interpreter is `python`, not `python3`: set the plugin's Python option to `python` if the first run says the readers could not start.
 
+Secret Shield can be installed separately from the same marketplace. See the [Secret Shield README](plugins/secret-shield/README.md) for installation, configuration, and masking coverage.
+
 ## First run
 
 ```
@@ -136,13 +147,13 @@ The plugin is proved on the versions listed in [the host table](docs/supported-h
 
 ## Configure
 
-Everything the plugin reads comes from one configuration file. [The configuration reference](docs/configuration.md) is the contract, and `plugins/llm-fleet/config/schema.json` holds it. A Python loader and a TypeScript loader read that same schema, and a shared fixture corpus fails the build when they disagree on a default, a refusal or a source state. With no file in the default place the declared defaults apply, while a file you name that is missing is refused rather than replaced by defaults.
+Everything the plugin reads comes from one configuration file. [The configuration reference](docs/configuration.md) is the contract, and `plugins/llm-fleet/config/schema.json` holds it. A Python loader reads that schema, and a shared fixture corpus fails the build when a resolved value or a refusal drifts from its expectation. With no file in the default place the declared defaults apply, while a file you name that is missing is refused rather than replaced by defaults.
 
 ## Repository layout
 
 - `plugins/llm-fleet/` is the plugin as it installs: the manifest, the hooks entry, the components the host draws, the Python readers and the schema.
 - `.claude-plugin/marketplace.json` makes this repository the marketplace the install line names.
-- `config/` holds the TypeScript loader, its suite and the shared fixtures.
+- `config/` holds the shared fixtures and the custom-section example.
 - `components/` holds the suites and tools that run only from a checkout.
 - `docs/` holds the architecture, the pane design and the configuration reference.
 

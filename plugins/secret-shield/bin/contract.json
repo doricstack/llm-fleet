@@ -1,0 +1,83 @@
+{
+  "supportedSchemaVersions": [
+    1
+  ],
+  "environment": {
+    "selector": "FLEET_CONFIG",
+    "variables": [
+      "HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_STATE_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_DATA_HOME",
+      "LOCALAPPDATA",
+      "APPDATA"
+    ],
+    "aliases": {
+      "HOME": "USERPROFILE"
+    }
+  },
+  "configFile": {
+    "firstResolvable": [
+      "$XDG_CONFIG_HOME/llm-fleet/config.json",
+      "$APPDATA/llm-fleet/config.json",
+      "$HOME/.config/llm-fleet/config.json"
+    ]
+  },
+  "numberLimits": {
+    "safeInteger": 9007199254740991
+  },
+  "fields": [
+    {
+      "path": "mods.secretShield.enabled",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "path": "mods.secretShield.storePaths",
+      "type": "pathArray",
+      "default": []
+    },
+    {
+      "path": "mods.secretShield.projectRoots",
+      "type": "pathArray",
+      "default": []
+    },
+    {
+      "path": "mods.secretShield.refreshMs",
+      "type": "integer",
+      "default": 600000,
+      "minimum": 1
+    },
+    {
+      "path": "mods.secretShield.retryMs",
+      "type": "integer",
+      "default": 30000,
+      "minimum": 1
+    },
+    {
+      "path": "mods.secretShield.collectTimeoutMs",
+      "type": "integer",
+      "default": 20000,
+      "minimum": 1
+    },
+    {
+      "path": "mods.secretShield.projectDepth",
+      "type": "integer",
+      "default": 6,
+      "minimum": 0
+    },
+    {
+      "path": "mods.secretShield.continuationLimit",
+      "type": "integer",
+      "default": 20,
+      "minimum": 1
+    },
+    {
+      "path": "mods.secretShield.minimumLengths",
+      "type": "integer",
+      "default": 6,
+      "minimum": 1
+    }
+  ]
+}

@@ -1,8 +1,7 @@
 # Configuration fixtures
 
-One directory per case. The same corpus is loaded by the Python loader and by
-the TypeScript loader, so a behavior that drifts between the two language layers
-fails a test rather than reaching a runtime.
+One directory per case. The corpus is loaded by the Python loader, so a behavior
+that drifts from its expectation fails a test rather than reaching a runtime.
 
 | File | Holds |
 | --- | --- |
@@ -43,5 +42,4 @@ case states it rather than inheriting a guess.
 Comparison ignores key order, and it compares paths in the running platform's
 shape: the schema says which fields hold a path, so the harness normalizes
 exactly those values on both sides. A fixture therefore states one form of a
-path and still passes on Windows, where the loader returns backslashes. Both
-loaders must also agree with each other, not only with the expectation.
+path and still passes on Windows, where the loader returns backslashes.

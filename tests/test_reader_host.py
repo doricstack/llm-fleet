@@ -81,7 +81,7 @@ class HostPayloadCase(unittest.TestCase):
         return sandbox.home_environment(self.root)
 
     def read(self, value, max_bytes=1048576):
-        return host.read_statusline(as_stream(value), max_bytes=max_bytes)
+        return host.read_statusline(as_stream(value), max_bytes=max_bytes, name_limit=512)
 
     def test_a_real_payload_reads_field_by_field(self):
         document = self.read(payload())
@@ -140,6 +140,13 @@ class HostPayloadCase(unittest.TestCase):
         read = self.read(document)
         self.assertIn("cost.totalCostUsd", read["absent"])
 
+    def test_overflowing_cost_keeps_the_host_document_valid_json(self):
+        body = b'{"model":{"id":"m"},"cost":{"total_cost_usd":1e400},"pr":{"nested":1e400}}'
+        document = self.read(body)
+        self.assertEqual(document["model"]["id"], "m")
+        self.assertIn("cost.totalCostUsd", document["absent"])
+        json.dumps(document, allow_nan=False)
+
     def test_an_empty_stream_is_empty_rather_than_failed(self):
         for value in (b"", b"\n", b"   \n"):
             read = self.read(value)
@@ -157,6 +164,22 @@ class HostPayloadCase(unittest.TestCase):
         self.assertEqual(read["state"], "failed")
         self.assertEqual(read["reason"], "JSONDecodeError")
         self.assertEqual(self.read(b"\xff\xfe\x00bad")["state"], "failed")
+
+    def test_deeply_nested_stdin_returns_a_failed_document(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), "--max-bytes", "10000"],
+                                input=b'{"effort":' + b"[" * 2000 + b"]" * 2000 + b"}",
+                                capture_output=True,
+                                env=self.environment())
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, b"")
+        document = json.loads(result.stdout)
+        self.assertEqual(document["state"], "failed")
+        self.assertIn("nesting", document["reason"])
+
+    def test_host_byte_override_cannot_raise_the_payload_ceiling(self):
+        result = self.read(b" " * 1048576 + b"{}", max_bytes=512 * 1024 * 1024)
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("1048576 bytes", result["reason"])
 
     def test_a_payload_over_the_limit_is_refused_rather_than_truncated(self):
         # One byte over is the whole point: a truncated payload parses, and the
@@ -195,9 +218,10 @@ class HostPayloadCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "payload.json"
             target.write_text(json.dumps(payload()))
-            result = subprocess.run([sys.executable, str(SCRIPT), "--pretty"],
-                                    stdin=target.open("rb"), capture_output=True, text=True,
-                                    env=self.environment())
+            with target.open("rb") as stream:
+                result = subprocess.run([sys.executable, str(SCRIPT), "--pretty"],
+                                        stdin=stream, capture_output=True, text=True,
+                                        env=self.environment())
             self.assertEqual(result.returncode, 0, result.stderr)
             document = json.loads(result.stdout)
             self.assertEqual(document["state"], "ready")
@@ -216,6 +240,20 @@ class HostPayloadCase(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["state"], "ready")
         self.assertLess(document["bytes"], 1048576)
+
+    def test_the_host_command_cleans_session_and_worktree_names(self):
+        config = self.root / "config.json"
+        config.write_bytes(b'{"limits":{"nameCharacters":12}}')
+        value = {**payload(), "session_name": "a  b\u034f" + "x" * 20,
+                 "worktree": {"branch": "token=abc12345", "name": "w" * 20}}
+        result = subprocess.run([sys.executable, str(SCRIPT), "--config", str(config)],
+                                input=json.dumps(value), capture_output=True, text=True,
+                                env=self.environment())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reading = json.loads(result.stdout)
+        self.assertEqual(reading["session"]["name"], "a  b" + "x" * 8)
+        self.assertEqual(reading["worktree"], {"branch": "[masked]", "name": "w" * 12})
+        self.assertEqual(reading["session"]["id"], value["session_id"])
 
     def test_a_configuration_holding_an_error_is_reported_rather_than_guessed(self):
         with tempfile.TemporaryDirectory() as temporary:

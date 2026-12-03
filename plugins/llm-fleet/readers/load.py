@@ -22,12 +22,14 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
 from typing import Any, Mapping
 
-from readers.runtime import (ReaderFailure, child_environment, printable, read_bounded_text,
+from readers.custom import run_bounded_output
+from readers.runtime import (ReaderFailure, child_environment, clean_name, read_bounded_text,
                              resolve_command)
 
 # The POSIX listing: pid, CPU percent, resident kilobytes, elapsed, command.
@@ -98,7 +100,7 @@ def process_line(line: str) -> dict[str, Any] | None:
         return None
     return {
         "pid": int(pid_text),
-        "command": printable(command.strip())[:COMMAND_CHARACTERS],
+        "command": clean_name(command.strip(), COMMAND_CHARACTERS),
         "cpu_percent": round(cpu, 1),
         "memory_bytes": resident * 1024,
         "elapsed_seconds": age,
@@ -113,9 +115,13 @@ def _git_root(candidate: Path) -> Path | None:
     that owns it, not the worktree folder the process happens to run in.
     """
     marker = candidate / ".git"
-    if marker.is_dir():
+    try:
+        mode = marker.stat().st_mode
+    except OSError:
+        return None
+    if stat.S_ISDIR(mode):
         return candidate
-    if not marker.is_file():
+    if not stat.S_ISREG(mode):
         return None
     document = read_bounded_text(marker, GITFILE_BYTES)
     if not document:
@@ -157,7 +163,7 @@ def project_of(directory: Path) -> tuple[str, str] | None:
 
 
 def working_directories(pids: list[int], environment: Mapping[str, str],
-                        seconds: float) -> dict[int, Path]:
+                        seconds: float, max_bytes: int) -> dict[int, Path]:
     """The working directory of each pid, from one bounded lsof call.
 
     An empty map is this machine declining to answer: no lsof, a refusal of the
@@ -171,19 +177,13 @@ def working_directories(pids: list[int], environment: Mapping[str, str],
     resolved = resolve_command(argv, environment)
     if resolved is None:
         return {}
-    try:
-        # The same environment the listing gets: a child that never sees a
-        # provider credential cannot leak one.
-        completed = subprocess.run(resolved, capture_output=True, text=True,
-                                   env=dict(environment), timeout=seconds,
-                                   errors="replace")
-    except subprocess.TimeoutExpired:
-        return {}
-    except OSError:
+    # lsof can name some working directories while refusing other pids.
+    output, _ = run_bounded_output(resolved, environment, seconds, max_bytes, accepted=None)
+    if output is None:
         return {}
     found: dict[int, Path] = {}
     pid: int | None = None
-    for line in completed.stdout.splitlines():
+    for line in output.decode("utf-8", "replace").splitlines():
         if line.startswith("p") and line[1:].isdigit():
             pid = int(line[1:])
         elif line.startswith("n") and pid is not None and line[1:]:
@@ -568,12 +568,16 @@ def read_load(config: Mapping[str, Any], *, now: float | None = None,
     top = int(source["top"])
     chosen = _ranked(rows, top)
     directories = working_directories([row["pid"] for row in chosen], environment,
-                                      float(config["timeouts"]["commandSeconds"]))
+                                      float(config["timeouts"]["commandSeconds"]),
+                                      int(config["limits"]["jobStateBytes"]))
+    name_limit = int(config["limits"]["nameCharacters"])
     for row in chosen:
         directory = directories.get(row["pid"])
         found = project_of(directory) if directory is not None else None
         if found is not None:
-            row["project"], row["project_root"] = found
+            project, root = found
+            row["project_root"] = clean_name(root, len(root))
+            row["project"] = clean_name(project, name_limit)
     result.update(state="ready", total=len(rows), processes=chosen)
     return result
 

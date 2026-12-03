@@ -1,10 +1,9 @@
-"""Configuration contract, resolution, group states, rules, and parity.
+"""Configuration contract, resolution, group states, rules, and fixtures.
 
 The contract tests read `plugins/llm-fleet/config/schema.json` and check it against
-the loaders, the documentation, and the fixture corpus, so a field or a state cannot be added
+the loader, the documentation, and the fixture corpus, so a field or a state cannot be added
 without the surrounding obligations. The behavior tests exercise the semantics
-the schema declares. The parity tests run the same fixture corpus through the
-Python loader and the TypeScript loader.
+the schema declares. The fixture tests run the corpus through the Python loader.
 
 A fixture states only what it changes. The harness builds the rest from the
 defaults the schema declares, so the corpus cannot drift from the contract and
@@ -14,14 +13,13 @@ a schema addition does not rewrite every expectation.
 from __future__ import annotations
 
 import copy
-import importlib.util
+from datetime import date
 import json
 import ntpath
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,11 +33,10 @@ PLUGIN = paths.PLUGIN
 
 import config.loader as loader  # noqa: E402
 from config import ConfigError, load_config, load_schema  # noqa: E402
+from readers import gemini_rates, rate_cards  # noqa: E402
 
 
 FIXTURES = ROOT / "config" / "fixtures"
-RUNNER = ROOT / "config" / "parity-runner.ts"
-SUITE = ROOT / "scripts" / "typescript-suite.py"
 DOCUMENTATION = ROOT / "docs" / "configuration.md"
 HOME = "C:/fixture/runner" if os.name == "nt" else "/fixture/runner"
 
@@ -87,8 +84,12 @@ def declared_baseline(schema: dict) -> dict:
             node = node[part]
         if node is False:
             set_path(baseline, group["path"] + ".state", "disabled")
+        elif group["fields"] == ["enabled"] and not group.get("requiresReadyProvider"):
+            set_path(baseline, group["path"] + ".state", "ready")
         if group.get("requiresReadyProvider"):
             set_path(baseline, group["path"] + ".providers", [])
+            if node is True:
+                set_path(baseline, group["path"] + ".state", "unconfigured")
     return baseline
 
 
@@ -121,6 +122,13 @@ def normalize_payload(payload: dict, schema: dict, directory: Path) -> dict:
     if "config" not in payload:
         return payload
     config = json.loads(json.dumps(payload["config"]))
+    for field in schema["fields"]:
+        if not field.get("resolveExecutable"):
+            continue
+        section, leaf = field["path"].split(".")
+        argv = config.get(section, {}).get(leaf)
+        if argv:
+            argv[0] = os.path.normpath(argv[0])
     for path, kind in path_fields(schema).items():
         parts = path.split(".")
         node = config
@@ -153,21 +161,6 @@ def substitute(value: Any, directory: Path) -> Any:
     return value
 
 
-_RUNTIME_CHECK: Any = None
-
-
-def node_runtime() -> tuple[str | None, str]:
-    """The one runtime definition, shared with the TypeScript suite target."""
-    global _RUNTIME_CHECK
-    if _RUNTIME_CHECK is None:
-        specification = importlib.util.spec_from_file_location("typescript_suite", SUITE)
-        assert specification is not None and specification.loader is not None
-        module = importlib.util.module_from_spec(specification)
-        specification.loader.exec_module(module)
-        _RUNTIME_CHECK = module.node_runtime
-    return _RUNTIME_CHECK()
-
-
 class ConfigTestCase(unittest.TestCase):
     """Shared helpers: a disposable config file and error assertions."""
 
@@ -180,7 +173,7 @@ class ConfigTestCase(unittest.TestCase):
     def write_config(self, document) -> str:
         path = self.root / "config.json"
         text = document if isinstance(document, str) else json.dumps(document, indent=2)
-        path.write_text(text, encoding="utf-8")
+        path.write_bytes(text.encode("utf-8"))
         return str(path)
 
     def load(self, document=None, environ=None, probe=None, config_path=None, schema_file=None,
@@ -212,7 +205,7 @@ class ContractTests(unittest.TestCase):
             self.assertLessEqual(set(field), declared_keys, field)
 
     def test_numeric_and_key_limits_are_declared(self) -> None:
-        """Both loaders read one declared bound, not two language coincidences."""
+        """The loader reads one declared bound, not a language coincidence."""
         self.assertEqual(self.schema["numberLimits"]["safeInteger"], 2**53 - 1)
         ranges = self.schema["keyForbiddenRanges"]
         self.assertTrue(ranges, "the schema declares no key binding ranges")
@@ -292,7 +285,11 @@ class ContractTests(unittest.TestCase):
 
     def test_groups_agree_with_declared_fields(self) -> None:
         declared = {field["path"] for field in self.schema["fields"]}
+        provider_fields = {field["name"] for field in self.schema["providerFields"]}
         for group in self.schema["sources"] + self.schema["mods"]:
+            if "providerMapping" in group:
+                self.assertIn(group["providerMapping"], provider_fields, group["id"])
+                self.assertTrue(group["requiresReadyProvider"], group["id"])
             for name in group["fields"]:
                 self.assertIn("{0}.{1}".format(group["path"], name), declared, group["id"])
             for rule in group.get("requires", []) + group.get("targets", []):
@@ -316,7 +313,7 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn(self.schema["environment"]["selector"], names)
 
     def test_an_environment_alias_names_declared_variables_only(self) -> None:
-        # Both loaders fill an alias without asking what it points at, so a
+        # The loader fills an alias without asking what it points at, so a
         # typo would read as an unset variable and refuse every document that
         # names it. The alias target is a name the loader reads from the real
         # environment and a document may not write, so it stays out of the
@@ -398,6 +395,112 @@ class ContractTests(unittest.TestCase):
 class ResolutionTests(ConfigTestCase):
     """Defaults, variables, relative paths, and refusal classes."""
 
+    def test_dated_starter_keeps_both_published_periods(self) -> None:
+        agents = self.load()["sources"]["agents"]
+        model = "gemini-3.8-flash"
+        expected = [
+            {"from": None, "through": "2026-12-31",
+             "rates": {"input": 0.75, "output": 3.75, "cacheRead": 0.075}},
+            {"from": "2027-01-01", "through": None,
+             "rates": {"input": 1.5, "output": 7.5, "cacheRead": 0.15}},
+        ]
+        self.assertEqual(agents.get("pricePeriods", {}).get(model), expected)
+        for field in ("inputPricePerMTok", "outputPricePerMTok", "cacheReadPricePerMTok"):
+            self.assertNotIn(model, agents[field])
+
+    def test_kimi_without_a_text_card_uses_its_published_table(self) -> None:
+        sources = self.load()["sources"]
+        model = "kimi-k2.7-code"
+        self.assertNotIn(model, sources["rates"]["cards"])
+        fields = ("inputPricePerMTok", "outputPricePerMTok", "cacheReadPricePerMTok")
+        self.assertEqual(tuple(sources["agents"][field][model] for field in fields),
+                         (0.95, 4, 0.19))
+
+    def test_resolved_price_periods_cannot_change_the_shipped_schedule(self) -> None:
+        model = "gemini-3.8-flash"
+        for document in ({}, {"sources": {"agents": {"pricePeriods": {}}}}):
+            with self.subTest(document=document):
+                first = self.load(document)["sources"]["agents"]["pricePeriods"]
+                second = self.load(document)["sources"]["agents"]["pricePeriods"]
+                self.assertIsNot(first[model][0]["rates"], second[model][0]["rates"])
+
+    def test_invalid_price_period_is_refused_at_the_model(self) -> None:
+        path = "sources.agents.pricePeriods.example"
+        rates = {"input": 1, "output": 2, "cacheRead": 0.1}
+        period = {"from": None, "through": "2028-02-29", "rates": rates}
+        for invalid in ([], [period, period], [{**period, "through": "2027-02-29"}],
+                        [{**period, "from": "2029-01-01"}], [{**period, "rates": {}}],
+                        [{**period, "rates": {**rates, "input": -1}}]):
+            with self.subTest(schedule=invalid):
+                self.assert_errors([("E_CONFIG_VALUE", path)], {"sources": {"agents": {
+                    "pricePeriods": {"example": invalid}}}})
+
+    def test_custom_cards_use_the_parser_threshold_under_their_own_base_key(self) -> None:
+        card = " openai\thttps://example.org/prices model=gpt-6.2-sol"
+        cards = {"custom": card, "custom-over-272000": card,
+                 "other": "gemini https://example.org/prices",
+                 "unrestricted": "anthropic https://example.org/prices"}
+        thresholds = {"custom": 272000, "unrestricted": 1234}
+        sources = self.load({"sources": {"rates": {"cards": cards},
+                             "agents": {"longPromptThresholdTokens": thresholds}}})["sources"]
+        resolved = sources["agents"]["longPromptThresholdTokens"]
+        self.assertEqual((resolved["custom"], resolved["unrestricted"], resolved["haiku-5-5"]),
+                         (272000, 1234, 100000))
+        self.assertNotIn("other", resolved)
+        self.assertNotIn("custom-over-272000", resolved)
+
+    def test_a_tier_only_card_requires_the_base_threshold_with_refresh_disabled(self) -> None:
+        card = "openai https://example.org/prices model=gpt-6.2-sol"
+        cards = {"custom-over-272000": card}
+        document = {"sources": {"rates": {"cards": cards, "enabled": False}}}
+        path = "sources.agents.longPromptThresholdTokens.custom"
+        self.assert_errors([("E_CONFIG_RULE", path)], document)
+        cards["custom"] = card
+        self.assert_errors([("E_CONFIG_RULE", path)], document)
+        document["sources"]["agents"] = {"longPromptThresholdTokens": {"custom": "272000"}}
+        self.assert_errors([("E_CONFIG_TYPE", path)], document)
+
+    def test_schema_sets_the_threshold_for_each_parser(self) -> None:
+        schema = json.loads((PLUGIN / "config" / "schema.json").read_text(encoding="utf-8"))
+        rule = next(rule for rule in schema["rules"] if rule["rule"] == "cardPromptThreshold")
+        rule["thresholdsByParser"]["example"] = 900
+        custom = self.root / "schema.json"
+        custom.write_bytes(json.dumps(schema).encode("utf-8"))
+        document = {"sources": {"rates": {"cards": {"custom": "example https://example.org"}}}}
+        self.assert_errors([("E_CONFIG_RULE", "sources.agents.longPromptThresholdTokens.custom")],
+                           document, schema_file=str(custom))
+        document["sources"]["agents"] = {"longPromptThresholdTokens": {"custom": 900}}
+        sources = self.load(document, schema_file=str(custom))["sources"]
+        self.assertEqual(sources["agents"]["longPromptThresholdTokens"]["custom"], 900)
+
+    def test_openai_and_gemini_defaults_match_the_saved_standard_cards(self) -> None:
+        sources = self.load()["sources"]
+        prices = sources["agents"]
+        openai = ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-sol",
+                  "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra")
+        for model in openai:
+            self.assertEqual(prices["longPromptThresholdTokens"][model], 272000)
+        models = {"openai": openai + tuple(f"{model}-over-272000" for model in openai),
+                  "gemini": ("gemini-3.8-flash", "gemini-3.5-flash-lite")}
+        fields = {"input": "inputPricePerMTok", "output": "outputPricePerMTok",
+                  "cacheRead": "cacheReadPricePerMTok", "write30m": "cacheWrite30mPricePerMTok",
+                  "write12h": "cacheWrite12hPricePerMTok"}
+        for parser, keys in models.items():
+            configured = {model for model, card in sources["rates"]["cards"].items()
+                          if card.split()[0] == parser}
+            self.assertEqual(set(keys), configured, parser)
+            path = ROOT / "tests" / "fixtures" / "rate-cards" / (parser + ".md")
+            page = path.read_text(encoding="utf-8")
+            for model in keys:
+                with self.subTest(model=model):
+                    self.assertEqual(sources["rates"]["cards"][model].split()[0], parser)
+                    if model in prices["pricePeriods"]:
+                        self.assertEqual(prices["pricePeriods"][model], gemini_rates.schedule(page, model))
+                        continue
+                    [row] = rate_cards.parse(parser, page, model, applied_on=date(2026, 11, 26))
+                    for field, value in row.items():
+                        self.assertEqual(prices[fields[field]][model], value, field)
+
     def test_absent_file_uses_the_declared_defaults(self) -> None:
         resolved = self.load()
         self.assertEqual(resolved["schemaVersion"], 1)
@@ -412,6 +515,9 @@ class ResolutionTests(ConfigTestCase):
         self.assertNotIn("python", resolved["commands"])
         self.assertEqual((resolved["timeouts"]["helperMs"], resolved["timeouts"]["worktreeHelperMs"]),
                          (25000, 60000))
+
+    def test_the_default_name_bound_keeps_long_names(self) -> None:
+        self.assertEqual(self.load()["limits"]["nameCharacters"], 1024)
 
     def test_every_declared_literal_default_reaches_the_result(self) -> None:
         resolved = self.load()
@@ -465,8 +571,7 @@ class ResolutionTests(ConfigTestCase):
     def test_a_default_place_that_is_not_a_regular_file_is_skipped(self) -> None:
         # A device where the default document would sit is not a document: the
         # load falls through to the packaged defaults rather than reading it or
-        # refusing the file Python never even looked at. The TypeScript loader
-        # holds the same rule, so the two agree on one tree. Found by review,
+        # refusing the file Python never even looked at. Found by review,
         # 2026-11-23.
         if os.name != "posix":
             self.skipTest("a device path stands at no place a config file would take here")
@@ -558,16 +663,14 @@ class ResolutionTests(ConfigTestCase):
             "outputPricePerMTok": {"mythos-1": 7},
             "contextWindowTokens": {"mythos-1": 200000}}}})
         prices = resolved["sources"]["agents"]
-        self.assertEqual(prices["outputPricePerMTok"],
-                         {"mythos-1": 7, "fable-5-1": 50, "opus-5-5": 20, "opus-5": 25,
-                          "opus-4-8": 25, "opus-4-7": 25, "sonnet-5-5": 10, "sonnet-5": 10,
-                          "haiku-5-5": 0.5, "haiku-4-5": 5, "deepseek-flash": 1.2,
-                          "deepseek-v4-pro": 3.96, "kimi-k2.7-code": 4, "mimo-v2.6-flash": 0.28})
+        shipped = next(field["default"] for field in self.schema["fields"]
+                       if field["path"] == "sources.agents.outputPricePerMTok")
+        self.assertEqual(prices["outputPricePerMTok"], {**shipped, "mythos-1": 7})
         self.assertEqual(prices["contextWindowTokens"],
-                         {"mythos-1": 200000, "fable-5-1": 1000000, "opus-5-5": 1000000,
-                          "opus-5": 1000000, "opus-4-8": 1000000, "opus-4-7": 1000000,
-                          "sonnet-5-5": 1000000, "sonnet-5": 1000000, "haiku-5-5": 1000000,
-                          "haiku-4-5": 1000000})
+                         {"mythos-1": 200000, "fable-5-2": 1000000, "fable-5-1": 1000000,
+                          "opus-5-5": 1000000, "opus-5": 1000000, "opus-4-8": 1000000,
+                          "opus-4-7": 1000000, "sonnet-5-5": 1000000, "sonnet-5": 1000000,
+                          "haiku-5-5": 1000000, "haiku-4-5": 1000000})
 
     def test_a_map_without_open_keys_still_refuses_an_unknown_key(self) -> None:
         self.assert_errors([("E_CONFIG_UNKNOWN_KEY", "theme.worktrees.abandoned")],
@@ -669,8 +772,7 @@ class PlatformEnvironmentTests(ConfigTestCase):
 
     def test_a_second_byte_order_mark_is_malformed(self) -> None:
         # utf-8-sig drops one mark and leaves the next character in the
-        # document, where json refuses it. The TypeScript loader reads the
-        # same bytes the same way; found by review, 2026-11-22.
+        # document, where json refuses it. Found by review, 2026-11-22.
         path = self.root / "config.json"
         path.write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf"
                          + json.dumps({"stateDir": "/marked"}).encode("utf-8"))
@@ -782,6 +884,90 @@ class ProviderStateTests(ConfigTestCase):
 class SourceStateTests(ConfigTestCase):
     """Enabled, unconfigured, unavailable, and disabled stay distinct."""
 
+    def test_session_attribution_derives_from_the_adapter_and_keeps_an_explicit_setting(self) -> None:
+        resolved = self.load()
+        self.assertEqual(resolved["limits"]["sessionUsageFiles"], 256)
+        self.assertEqual(resolved["sources"]["sessionUsage"],
+                         {"enabled": True, "state": "unconfigured", "providers": []})
+        providers = [{"id": "claude", "home": str(self.root)},
+                     {"id": "other", "home": str(self.root), "usageProvider": None},
+                     {"id": "deep", "home": str(self.root), "usageProvider": "deepseek"},
+                     {"id": "off", "enabled": False, "usageProvider": "deepseek"}]
+        resolved = self.load({"providers": providers})
+        self.assertEqual([entry["usageProvider"] for entry in resolved["providers"]],
+                         ["claude", "claude", "deepseek", "deepseek"])
+        self.assertEqual(resolved["sources"]["sessionUsage"],
+                         {"enabled": True, "state": "ready",
+                          "providers": ["claude", "other", "deep"]})
+        self.assertEqual(resolved["sources"]["jobs"]["providers"],
+                         ["claude", "other", "deep"])
+
+    def test_an_adapter_without_a_mapping_keeps_null(self) -> None:
+        schema = json.loads((PLUGIN / "config" / "schema.json").read_text(encoding="utf-8"))
+        for field in schema["providerFields"]:
+            if field["name"] == "adapter":
+                field["values"] = ["claude-code", "codex"]
+        custom = self.root / "schema.json"
+        custom.write_text(json.dumps(schema), encoding="utf-8")
+        resolved = self.load({"providers": [{"id": "host", "home": str(self.root),
+                                             "adapter": "codex"}]},
+                             schema_file=str(custom))
+        self.assertIsNone(resolved["providers"][0]["usageProvider"])
+        self.assertEqual(resolved["sources"]["sessionUsage"],
+                         {"enabled": True, "state": "unconfigured", "providers": []})
+
+    def test_attribution_tracks_the_mapped_directory_independently_of_statusline(self) -> None:
+        home = self.root / "relocated"
+        providers = [{"id": "arbitrary", "home": "./relocated", "usageProvider": "deepseek"},
+                     {"id": "roster", "home": str(self.root)}]
+        resolved = self.load({"providers": providers})
+        self.assertEqual(resolved["sources"]["sessionUsage"],
+                         {"enabled": True, "state": "ready", "providers": ["roster"]})
+        home.mkdir()
+        resolved = self.load({"providers": providers})
+        self.assertEqual(resolved["providers"][0]["home"], str(home))
+        self.assertEqual(resolved["sources"]["sessionUsage"],
+                         {"enabled": True, "state": "ready", "providers": ["arbitrary", "roster"]})
+        self.assertEqual(resolved["sources"]["statusline"]["state"], "disabled")
+        sources = {"sessionUsage": {"enabled": False},
+                   "statusline": {"enabled": True, "codexSessions": str(self.root)}}
+        resolved = self.load({"providers": providers, "sources": sources})
+        self.assertEqual(resolved["sources"]["statusline"]["state"], "ready")
+        self.assertEqual(resolved["sources"]["sessionUsage"],
+                         {"enabled": False, "state": "disabled", "providers": []})
+        self.assertEqual(resolved["sources"]["jobs"]["providers"], ["arbitrary", "roster"])
+
+    def test_usage_provider_enum_and_switch_reject_invalid_values(self) -> None:
+        for value, code in (("codex", "E_CONFIG_VALUE"), (True, "E_CONFIG_TYPE")):
+            with self.subTest(value=value):
+                self.assert_errors([(code, "providers[0].usageProvider")],
+                                   {"providers": [{"id": "alias", "home": str(self.root),
+                                                   "usageProvider": value}]})
+        self.assert_errors([("E_CONFIG_TYPE", "sources.sessionUsage.enabled")],
+                           {"sources": {"sessionUsage": {"enabled": 1}}})
+
+    def test_session_usage_file_limit_accepts_positive_integers(self) -> None:
+        resolved = self.load({"limits": {"sessionUsageFiles": 1}})
+        self.assertEqual(resolved["limits"]["sessionUsageFiles"], 1)
+        for value, code in ((0, "E_CONFIG_VALUE"), (-1, "E_CONFIG_VALUE"),
+                            (1.5, "E_CONFIG_TYPE"), (True, "E_CONFIG_TYPE")):
+            with self.subTest(value=value):
+                self.assert_errors([(code, "limits.sessionUsageFiles")],
+                                   {"limits": {"sessionUsageFiles": value}})
+
+    def test_statusline_payload_expands_home_before_probing_its_file(self) -> None:
+        relative = ".local/state/llm-fleet/statusline.json"
+        expected = path_of(relative)
+        document = {"sources": {"statusline": {"enabled": True, "payload": "~/" + relative}}}
+        for path_kind, state in (("missing", "unavailable"), ("file", "ready")):
+            with self.subTest(path_kind=path_kind):
+                resolved = self.load(
+                    document, probe=lambda path: path_kind if path == expected else "missing")
+                source = resolved["sources"]["statusline"]
+                self.assertTrue(source["enabled"])
+                self.assertEqual(source["state"], state)
+                self.assertEqual(source["payload"], expected)
+
     def test_enabled_source_without_repositories_is_refused(self) -> None:
         self.assert_errors([("E_CONFIG_REQUIRED", "sources.prs.repositories")],
                            {"sources": {"prs": {"enabled": True}}})
@@ -804,14 +990,9 @@ class SourceStateTests(ConfigTestCase):
         self.assertEqual(resolved["sources"]["skills"]["state"], "ready")
         self.assertEqual(resolved["sources"]["statusline"]["state"], "ready")
 
-    def test_an_enabled_source_without_its_target_is_refused(self) -> None:
-        # The statusline reads a recorded host payload or the folder where the
-        # status line keeps a routed session's priced spend, and one of them is
-        # enough: a source switched on with neither is one that can only draw
-        # nothing, and it is refused at the source rather than at one field,
-        # because neither field is the one it needed.
-        self.assert_errors([("E_CONFIG_REQUIRED", "sources.statusline")],
-                           {"sources": {"statusline": {"enabled": True}}})
+    def test_statusline_needs_one_target_to_be_ready(self) -> None:
+        resolved = self.load({"sources": {"statusline": {"enabled": True}}})
+        self.assertEqual(resolved["sources"]["statusline"]["state"], "unconfigured")
         # Either one alone satisfies it.
         for field, path in (("payload", "host-payload.json"), ("sessionCosts", "statusline")):
             resolved = self.load(
@@ -832,16 +1013,23 @@ class SourceStateTests(ConfigTestCase):
                                {"sources": {"statusline": {"spendSeconds": window}}})
         self.assert_errors([("E_CONFIG_TYPE", "sources.statusline.spendSeconds")],
                            {"sources": {"statusline": {"spendSeconds": "day"}}})
-    def test_a_codex_sessions_folder_alone_satisfies_the_statusline_source(self) -> None:
-        # A session running under Codex has no Claude status line payload and no
-        # routed-session priced spend: its own rollout folder is where the
-        # windows the person is metered by are read. One field, set, is enough.
-        resolved = self.load({"sources": {"statusline": {"enabled": True,
-                                                         "codexSessions": path_of("codex")}}})
-        self.assertEqual(resolved["sources"]["statusline"]["state"], "ready")
-        self.assertEqual(resolved["sources"]["statusline"]["codexSessions"],
-                         path_of("codex"))
-        self.assertIsNone(self.load()["sources"]["statusline"]["codexSessions"])
+
+    def test_codex_sessions_requires_the_configured_directory(self) -> None:
+        (self.root / ".codex" / "sessions").mkdir(parents=True)
+        env = {"HOME": str(self.root)}
+        self.assertIsNone(self.load(environ=env)["sources"]["statusline"]["codexSessions"])
+        folder = self.root / "rollouts"
+        document = {"sources": {"statusline": {"enabled": True, "codexSessions": "./rollouts"}}}
+        self.assertEqual(self.load(document, environ=env)["sources"]["statusline"]["state"],
+                         "unavailable")
+        folder.write_bytes(b"")
+        self.assertEqual(self.load(document, environ=env)["sources"]["statusline"]["state"],
+                         "unavailable")
+        folder.unlink()
+        folder.mkdir()
+        source = self.load(document, environ=env)["sources"]["statusline"]
+        self.assertEqual(source["state"], "ready")
+        self.assertEqual(source["codexSessions"], str(folder))
 
     def test_wrong_target_kind_is_unavailable(self) -> None:
         resolved = self.load(
@@ -915,28 +1103,23 @@ class ModStateTests(ConfigTestCase):
                              platform="linux")
         self.assertEqual(resolved["mods"]["typing"]["state"], "unavailable")
 
-    def test_enabled_mod_without_the_unresolved_thresholds_is_refused(self) -> None:
-        self.assert_errors([("E_CONFIG_REQUIRED", "mods.secretShield.minimumLengths")],
-                           {"mods": {"secretShield": {"enabled": True}}})
+    def test_enabled_shield_uses_one_threshold_by_default(self) -> None:
+        shield = self.load({"mods": {"secretShield": {"enabled": True}}})["mods"]["secretShield"]
+        self.assertEqual(shield["state"], "ready")
+        self.assertEqual(shield["minimumLengths"], 6)
 
-    def test_thresholds_are_accepted_when_the_mod_is_enabled(self) -> None:
-        resolved = self.load({"mods": {"secretShield": {"enabled": True,
-                                                       "minimumLengths": {"collector": 8,
-                                                                          "urlPassword": 6,
-                                                                          "masker": 6}}}})
-        self.assertEqual(resolved["mods"]["secretShield"]["state"], "ready")
-        self.assertEqual(resolved["mods"]["secretShield"]["minimumLengths"]["masker"], 6)
+    def test_shield_accepts_a_custom_threshold(self) -> None:
+        shield = self.load({"mods": {"secretShield": {"minimumLengths": 8}}})["mods"]["secretShield"]
+        self.assertEqual(shield["state"], "disabled")
+        self.assertEqual(shield["minimumLengths"], 8)
 
-    def test_a_partial_threshold_object_names_the_missing_key(self) -> None:
-        self.assert_errors([("E_CONFIG_REQUIRED", "mods.secretShield.minimumLengths.masker")],
-                           {"mods": {"secretShield": {"enabled": True,
-                                                      "minimumLengths": {"collector": 8,
-                                                                         "urlPassword": 6}}}})
+    def test_shield_refuses_a_threshold_below_one(self) -> None:
+        self.assert_errors([("E_CONFIG_VALUE", "mods.secretShield.minimumLengths")],
+                           {"mods": {"secretShield": {"minimumLengths": 0}}})
 
-    def test_disabled_mod_does_not_require_its_thresholds(self) -> None:
-        resolved = self.load({"mods": {"secretShield": {"enabled": False}}})
-        self.assertEqual(resolved["mods"]["secretShield"]["state"], "disabled")
-        self.assertIsNone(resolved["mods"]["secretShield"]["minimumLengths"])
+    def test_shield_refuses_the_former_per_surface_thresholds(self) -> None:
+        self.assert_errors([("E_CONFIG_TYPE", "mods.secretShield.minimumLengths")],
+                           {"mods": {"secretShield": {"minimumLengths": {"collector": 8}}}})
 
 
 class LayoutTests(ConfigTestCase):
@@ -1032,9 +1215,9 @@ class LayoutTests(ConfigTestCase):
                            {"alerts": {"tabTint": {"waitingRgb": [1, 999, 3]}}})
 
     def test_a_color_component_with_no_fraction_is_the_integer_it_writes(self) -> None:
-        # JSON Schema counts 1.0 as an integer, and the TypeScript parser cannot
-        # tell 1.0 from 1 after parsing: refusing here would refuse a document
-        # the other loader accepts, on a value the person cannot even see.
+        # JSON Schema counts 1.0 as an integer, and no reader can tell 1.0 from
+        # 1 after parsing: refusing here would refuse a document on a value the
+        # person cannot even see.
         resolved = self.load({"alerts": {"tabTint": {"failureRgb": [1.0, 2, 3]}}})
         self.assertEqual(resolved["alerts"]["tabTint"]["failureRgb"], [1, 2, 3])
         self.assert_errors([("E_CONFIG_VALUE", "alerts.tabTint.failureRgb[0]")],
@@ -1135,7 +1318,7 @@ class LayoutTests(ConfigTestCase):
 
 
 class SharedRuleTests(ConfigTestCase):
-    """Rules both loaders state once and read from the schema."""
+    """Rules the loader states once and reads from the schema."""
 
     def test_a_number_beyond_the_safe_range_is_refused_rather_than_rounded(self) -> None:
         self.assert_errors(
@@ -1257,8 +1440,8 @@ class PathRuleTests(ConfigTestCase):
         self.assertEqual(resolved["stateDir"], loader.normalize_path("/fleet/state"))
 
 
-class FixtureParityTests(ConfigTestCase):
-    """One corpus, both loaders, one expectation per case."""
+class FixtureCorpusTests(ConfigTestCase):
+    """One corpus, one expectation per case."""
 
     def cases(self):
         return sorted(path for path in FIXTURES.iterdir() if path.is_dir())
@@ -1272,15 +1455,6 @@ class FixtureParityTests(ConfigTestCase):
         except ConfigError as failure:
             return {"errors": failure.errors}
         return {"config": resolved}
-
-    def typescript_result(self, directory: Path, node: str) -> dict:
-        completed = subprocess.run(
-            [node, str(RUNNER), "--fixture", str(directory)],
-            capture_output=True, text=True, check=False,
-        )
-        if completed.returncode != 0:
-            self.fail("parity runner failed for {0}: {1}".format(directory.name, completed.stderr))
-        return json.loads(completed.stdout)
 
     def expected(self, directory: Path) -> dict:
         """The fixture's statement merged onto the defaults the schema declares."""
@@ -1300,19 +1474,6 @@ class FixtureParityTests(ConfigTestCase):
             with self.subTest(case=directory.name):
                 self.assertEqual(self.comparable(self.python_result(directory), directory),
                                  self.comparable(self.expected(directory), directory))
-
-    def test_typescript_loader_matches_every_fixture_and_agrees_with_python(self) -> None:
-        node, detail = node_runtime()
-        if node is None:
-            if os.environ.get("FLEET_CONFIG_REQUIRE_NODE"):
-                self.fail("TypeScript parity required but unavailable: " + detail)
-            self.skipTest("TypeScript loader not verified: " + detail)
-        for directory in self.cases():
-            with self.subTest(case=directory.name):
-                from_typescript = self.typescript_result(directory, node)
-                self.assertEqual(self.comparable(from_typescript, directory),
-                                 self.comparable(self.expected(directory), directory))
-                self.assertEqual(from_typescript, self.python_result(directory))
 
 
 if __name__ == "__main__":

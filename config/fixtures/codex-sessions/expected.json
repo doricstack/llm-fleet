@@ -1,10 +1,12 @@
 {
   "config": {
+    "limits": {"sessionUsageFiles": 5},
     "stateDir": "/fixture/runner/.local/state/llm-fleet",
     "speech": {
       "tempDirectory": "<TEMP>"
     },
     "sources": {
+      "sessionUsage": {"enabled": false, "state": "disabled"},
       "jobs": {
         "state": "unconfigured"
       },

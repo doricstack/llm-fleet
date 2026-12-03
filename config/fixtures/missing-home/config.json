@@ -2,7 +2,8 @@
   "providers": [
     {
       "id": "primary",
-      "home": "/fixture/runner/homes/absent"
+      "home": "/fixture/runner/homes/absent",
+      "usageProvider": "claude"
     },
     {
       "id": "off",

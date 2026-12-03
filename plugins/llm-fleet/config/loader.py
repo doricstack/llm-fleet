@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Load, validate, and resolve the versioned llm-fleet configuration.
 
-`schema.json`, beside this module, is the single source of truth read by it and
-by the repository's `config/loader.ts`. This module and the schema sit in the
-plugin folder because an install copies that folder alone. Neither loader
-carries per-key policy, and neither reads a legacy environment override: the
-override names are recorded in the schema for the migration row, and this
-loader ignores them by design.
+`schema.json`, beside this module, is the single source of truth read by it.
+This module and the schema sit in the plugin folder because an install copies
+that folder alone. The loader carries no per-key policy, and it reads no legacy
+environment override: the override names are recorded in the schema for the
+migration row, and this loader ignores them by design.
 
 Resolution is pure apart from one injected path probe and the platform name.
 Nothing here starts a process, reads a provider home, or contacts a network. A
@@ -16,6 +15,9 @@ unavailable group is never reported as an empty one.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from copy import deepcopy
+from datetime import date
 from functools import lru_cache
 import json
 import math
@@ -96,7 +98,7 @@ def _path_module(platform: str) -> Any:
 
 
 def is_absolute_path(value: str, platform: str | None = None) -> bool:
-    """Whether a path is absolute, by the one rule both loaders implement.
+    """Whether a path is absolute, by the one rule the loader implements.
 
     Python 3.13 changed `ntpath.isabs` so a rooted path with no drive, such as
     `/fleet/config.json`, no longer counts. The loader states the rule itself so
@@ -116,7 +118,7 @@ def is_absolute_path(value: str, platform: str | None = None) -> bool:
 
 
 def normalize_path(value: str, platform: str | None = None) -> str:
-    """Fold a path the way the platform's own module does, both loaders alike."""
+    """Fold a path the way the platform's own module does."""
     system = sys.platform if platform is None else platform
     return _path_module(system).normpath(value)
 
@@ -313,9 +315,50 @@ def _carried_default(field: dict[str, Any]) -> bool:
         and isinstance(default, dict) and "resolvedBy" in default
 
 
+def _valid_price_periods(value: Any, rate_keys: list[str], safe_integer: int) -> bool:
+    """Inclusive UTC day ranges may leave gaps but must never overlap."""
+    if not isinstance(value, list) or not value:
+        return False
+    ranges: list[tuple[date, date]] = []
+    for period in value:
+        if not isinstance(period, dict) or period.keys() != {"from", "through", "rates"}:
+            return False
+        bounds = []
+        for key, unbounded in (("from", date.min), ("through", date.max)):
+            stamp = period[key]
+            if stamp is None:
+                bounds.append(unbounded)
+                continue
+            if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", stamp):
+                return False
+            try:
+                bounds.append(date.fromisoformat(stamp))
+            except ValueError:
+                return False
+        start, end = bounds
+        if start > end:
+            return False
+        ranges.append((start, end))
+        rates = period["rates"]
+        if not isinstance(rates, dict) or rates.keys() != set(rate_keys):
+            return False
+        for price in rates.values():
+            if isinstance(price, bool) or not isinstance(price, (float, int)):
+                return False
+            if not 0 <= price <= safe_integer:
+                return False
+    ranges.sort()
+    return all(left[1] < right[0] for left, right in zip(ranges, ranges[1:]))
+
+
 def _scalar(field: dict[str, Any], value: Any, context: _Context, path: str,
             errors: list[dict[str, str]]) -> Any:
     kind = field["type"]
+    if kind == "pricePeriods":
+        if _valid_price_periods(value, field["values"], context.schema["numberLimits"]["safeInteger"]):
+            return value
+        errors.append(error(CODE_VALUE, path))
+        return INVALID
     if value is None:
         if field.get("nullable"):
             return None
@@ -388,9 +431,8 @@ def _scalar(field: dict[str, Any], value: Any, context: _Context, path: str,
         if not isinstance(value, str):
             errors.append(error(CODE_TYPE, path))
             return INVALID
-        # One keystroke: a character the schema refuses cannot be bound, and the
-        # same ranges apply in both loaders so neither accepts a binding the
-        # other drops.
+        # One keystroke: a character the schema refuses cannot be bound, and no
+        # second reader can accept a binding this one drops.
         if not value or _key_forbidden(value, context.schema):
             errors.append(error(CODE_VALUE, path))
             return INVALID
@@ -419,9 +461,30 @@ def _scalar(field: dict[str, Any], value: Any, context: _Context, path: str,
             if not isinstance(item, str) or not item:
                 errors.append(error(CODE_VALUE, "{0}[{1}]".format(path, index)))
                 return INVALID
+        if field.get("resolveExecutable"):
+            executable, failure = _resolve_executable(value[0], context)
+            if failure is not None:
+                errors.append(error(failure, path + "[0]"))
+                return INVALID
+            return [executable, *value[1:]]
         return list(value)
     errors.append(error(CODE_VALUE, path))
     return INVALID
+
+
+def _resolve_executable(value: str, context: _Context) -> tuple[str | None, str | None]:
+    """Resolve an executable path while preserving bare program names for PATH lookup."""
+    expanded, failure = _expand(value, context.environ, context.variables)
+    if failure is not None or not expanded:
+        return None, failure or CODE_VALUE
+    windows = sys.platform.startswith("win")
+    if not ("/" in expanded or (windows and ("\\" in expanded or ntpath.splitdrive(expanded)[0]))):
+        return expanded, None
+    if context.config_directory is not None:
+        expanded = join_path(context.config_directory, expanded)
+    if not is_absolute_path(expanded) or (windows and not ntpath.splitdrive(expanded)[0]):
+        return None, CODE_VALUE
+    return normalize_path(expanded), None
 
 
 def _integral(value: Any) -> int | None:
@@ -524,7 +587,7 @@ def _map_field(field: dict[str, Any], value: Any, context: _Context, path: str,
     if isinstance(fallback, dict):
         for key, item in fallback.items():
             resolved.setdefault(key, item)
-    return resolved
+    return deepcopy(resolved) if inner["type"] == "pricePeriods" else resolved
 
 
 def _inherited(fallback: dict[str, Any], key: str, item: Any) -> Any:
@@ -660,6 +723,16 @@ def _providers(value: Any, context: _Context, path: str, errors: list[dict[str, 
         for name, field in declared.items():
             if field.get("requiredWhenEnabled") and name not in item and resolved.get("enabled") is True:
                 errors.append(error(CODE_REQUIRED, item_path + "." + name))
+        # A field the schema declares derived takes its value from another
+        # field's declared map when nothing set it, so neither loader decides
+        # what a missing usage provider means.
+        for name, field in declared.items():
+            derivation = field.get("derivesFrom")
+            if derivation is None or resolved.get(name) is not None:
+                continue
+            source = resolved.get(derivation["field"])
+            if isinstance(source, str) and source in derivation["map"]:
+                resolved[name] = derivation["map"][source]
         identifier = resolved.get("id")
         if not isinstance(identifier, str):
             continue
@@ -718,12 +791,10 @@ def _group_state(group: dict[str, Any], values: dict[str, Any],
     incomplete = False
     for rule in group.get("requires", []):
         if "anyPresent" in rule:
-            # Some sources can be satisfied by either of two settings, and one
-            # of them is enough: a status line hands over a recorded payload or
-            # a folder of priced sessions, and either names what the source
-            # reads. Neither present is the misconfiguration this refuses.
             names = rule["anyPresent"]
             if all(values.get(name) is None for name in names):
+                if "missingState" in rule:
+                    return rule["missingState"]
                 incomplete = True
                 errors.append(error(CODE_REQUIRED, group["path"]))
             continue
@@ -738,6 +809,8 @@ def _group_state(group: dict[str, Any], values: dict[str, Any],
         return None
     if group.get("requiresReadyProvider") and not any(
             entry.get("state") == "ready" for entry in providers):
+        if group.get("providerMapping") and providers:
+            return "unavailable"
         return "unconfigured"
     platform_rule = group.get("platform")
     if platform_rule and values.get(platform_rule["field"]) in platform_rule["requires"] \
@@ -754,9 +827,38 @@ def _group_state(group: dict[str, Any], values: dict[str, Any],
             # two ways in, one of them set, is satisfied by the one it has.
             if candidate is None:
                 continue
-            if not candidate or probe(candidate) != target["kind"]:
+            kind = target["kind"]
+            template = target.get("template")
+            if isinstance(candidate, str) and template and template in candidate:
+                # The configured directory before the first session component
+                # can be checked even when doctor has no active session.
+                prefix = candidate.split(template, 1)[0]
+                candidate = os.path.dirname(prefix + "_")
+                kind = "directory"
+            if not candidate or probe(candidate) != kind:
                 return "unavailable"
     return "ready"
+
+
+def base_generation(key: str) -> str:
+    """The generation a price key names, with a numeric long-tier suffix removed."""
+    return re.sub(r"-over-[0-9]+\Z", "", key)
+
+
+def card_parser(spec: str) -> str:
+    """The first word of a rate card specification, or empty for a blank card."""
+    words = spec.split(None, 1)
+    return words[0] if words else ""
+
+
+def required_prompt_threshold(rule: Mapping[str, Any], cards: Mapping[str, str],
+                              generation: str) -> int | None:
+    """The threshold required by a generation's base or published long-tier card."""
+    for parser, required in rule["thresholdsByParser"].items():
+        for key in (generation, f"{generation}-over-{required}"):
+            if card_parser(cards.get(key, "")) == parser:
+                return required
+    return None
 
 
 def _apply_rules(schema: dict[str, Any], flat: dict[str, Any],
@@ -764,6 +866,20 @@ def _apply_rules(schema: dict[str, Any], flat: dict[str, Any],
     """Cross-field checks the schema declares, so neither loader hardcodes them."""
     for rule in schema["rules"]:
         name = rule["rule"]
+        if name == "cardPromptThreshold":
+            field = rule["field"]
+            thresholds = flat.get(field)
+            cards = flat.get(rule["container"])
+            if not isinstance(thresholds, dict) or not isinstance(cards, dict):
+                continue
+            reported = {entry["path"] for entry in errors}
+            generations = {base_generation(key) for key in cards}
+            for generation in generations:
+                required = required_prompt_threshold(rule, cards, generation)
+                path = f"{field}.{generation}"
+                if required is not None and thresholds.get(generation) != required and path not in reported:
+                    errors.append(error(CODE_RULE, path))
+            continue
         if name == "memberOf":
             value = flat.get(rule["field"])
             container = flat.get(rule["container"])
@@ -914,7 +1030,7 @@ def _read_config(selector_path: str | None, environment: dict[str, str],
         return None, {}
     try:
         document = _document_json(text)
-    except (json.JSONDecodeError, _NonJsonConstant):
+    except (json.JSONDecodeError, _NonJsonConstant, RecursionError):
         errors.append(error(CODE_MALFORMED, ROOT_PATH, "json"))
         return None, {}
     if not isinstance(document, dict):
@@ -939,13 +1055,18 @@ def _assemble(schema: dict[str, Any], flat: dict[str, Any], probe: Probe, platfo
         for part in group["path"].split("."):
             node = node[part]
         values = dict(node)
+        eligible = providers
+        mapping = group.get("providerMapping")
+        if mapping is not None:
+            eligible = [entry for entry in providers
+                        if values["enabled"] and entry["enabled"] and entry[mapping] is not None]
         annotated: dict[str, Any] = {"enabled": values.get("enabled")}
-        annotated["state"] = _group_state(group, values, providers, probe, platform, errors)
+        annotated["state"] = _group_state(group, values, eligible, probe, platform, errors)
         for name in group["fields"]:
             if name != "enabled":
                 annotated[name] = values.get(name)
         if group.get("requiresReadyProvider"):
-            annotated["providers"] = [entry["id"] for entry in providers
+            annotated["providers"] = [entry["id"] for entry in eligible
                                       if entry.get("state") == "ready"]
         node.clear()
         node.update(annotated)

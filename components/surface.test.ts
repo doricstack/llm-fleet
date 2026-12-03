@@ -317,3 +317,15 @@ function findButton(node: unknown,
   }
   return undefined;
 }
+
+test("the pane masks read errors and configuration refusal paths", () => {
+  const material = "token=fixture12345";
+  for (const request of [
+    input({ documents: null, reason: material }),
+    input({ documents: { configErrors: [{ code: "E_CONFIG_TYPE", path: material }] } as never }),
+  ]) {
+    const { text } = draw(request);
+    assert.match(text, /\[masked\]/);
+    assert.doesNotMatch(text, /fixture12345/);
+  }
+});

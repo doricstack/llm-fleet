@@ -2,6 +2,14 @@
  "standins": [],
  "fixtures": [
   {
+   "path": "config/fixtures/masking.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "tests/test_codex_usage.py",
+   "kind": "synthetic"
+  },
+  {
    "path": "config/fixtures/README.md",
    "kind": "synthetic"
   },
@@ -282,6 +290,18 @@
    "kind": "synthetic"
   },
   {
+   "path": "config/fixtures/name-limits/config.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/name-limits/env.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/name-limits/expected.json",
+   "kind": "synthetic"
+  },
+  {
    "path": "config/fixtures/nested-unknown-keys/config.json",
    "kind": "synthetic"
   },
@@ -316,6 +336,21 @@
   {
    "path": "config/fixtures/open-price-families/expected.json",
    "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/openai-threshold-refused/config.json",
+   "kind": "synthetic",
+   "source": "docs/configuration.md#long-prompt-price-tiers"
+  },
+  {
+   "path": "config/fixtures/openai-threshold-refused/env.json",
+   "kind": "synthetic",
+   "source": "config/fixtures/README.md"
+  },
+  {
+   "path": "config/fixtures/openai-threshold-refused/expected.json",
+   "kind": "synthetic",
+   "source": "docs/configuration.md#long-prompt-price-tiers"
   },
   {
    "path": "config/fixtures/premium-readers-refused/config.json",
@@ -482,6 +517,30 @@
    "kind": "synthetic"
   },
   {
+   "path": "config/fixtures/speech-command-argv/config.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/speech-command-argv/env.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/speech-command-argv/expected.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/speech-command-not-argv/config.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/speech-command-not-argv/env.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/speech-command-not-argv/expected.json",
+   "kind": "synthetic"
+  },
+  {
    "path": "config/fixtures/statusline-prices-retired/config.json",
    "kind": "synthetic"
   },
@@ -566,6 +625,18 @@
    "kind": "synthetic"
   },
   {
+   "path": "config/fixtures/unconfigured-statusline/config.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/unconfigured-statusline/env.json",
+   "kind": "synthetic"
+  },
+  {
+   "path": "config/fixtures/unconfigured-statusline/expected.json",
+   "kind": "synthetic"
+  },
+  {
    "path": "config/fixtures/unsafe-numbers-refused/config.json",
    "kind": "synthetic"
   },
@@ -598,9 +669,34 @@
    "source": "https://mimo.mi.com/static/docs/price/pay-as-you-go.md"
   },
   {
+   "path": "tests/fixtures/rate-cards/openai.md",
+   "kind": "recorded",
+   "source": "https://developers.openai.com/api/docs/pricing.md"
+  },
+  {
+   "path": "tests/fixtures/rate-cards/gemini.md",
+   "kind": "recorded",
+   "source": "https://aistudio.google.com/docs/pricing.md"
+  },
+  {
    "path": "tests/fixtures/rate-cards/openrouter.json",
    "kind": "recorded",
    "source": "https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash/endpoints"
+  },
+  {
+   "path": "config/fixtures/session-usage/config.json",
+   "kind": "synthetic",
+   "source": "hand-written shared loader case for the session usage settings"
+  },
+  {
+   "path": "config/fixtures/session-usage/env.json",
+   "kind": "synthetic",
+   "source": "hand-written shared loader case for the session usage settings"
+  },
+  {
+   "path": "config/fixtures/session-usage/expected.json",
+   "kind": "synthetic",
+   "source": "hand-written shared loader case for the session usage settings"
   }
  ]
 }

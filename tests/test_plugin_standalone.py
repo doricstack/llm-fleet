@@ -428,6 +428,12 @@ class StandalonePluginTests(unittest.TestCase):
             "host": [
                 Case([*config], codes=(0,), stdin=json.dumps(PAYLOAD), check=json_document),
             ],
+            # The writer records the same payload the config already points the
+            # session reader at, so the copy proves it carries the script and
+            # its loader without changing what the other entries see.
+            "payload": [
+                Case([*config], codes=(0,), stdin=json.dumps(PAYLOAD)),
+            ],
             "session": [
                 Case([*config], codes=(0,), check=json_document),
             ],
@@ -513,6 +519,42 @@ class StandalonePluginTests(unittest.TestCase):
                     self.assertIn(completed.returncode, case.codes, output[-800:])
                     if case.check is not None:
                         case.check(self, completed.stdout)
+
+
+class StandaloneShieldTests(unittest.TestCase):
+    def test_every_shield_entry_runs_from_the_copy_alone(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="shield-standalone-") as folder:
+            root = Path(folder)
+            plugin = root / "install" / "secret-shield"
+            shutil.copytree(paths.PLUGIN.parent / "secret-shield", plugin)
+            elsewhere = root / "elsewhere"
+            elsewhere.mkdir()
+            config = root / "fleet.json"
+            config.write_bytes(b'{"mods":{"secretShield":{"enabled":true}}}')
+            environment = {
+                "HOME": str(elsewhere),
+                "FLEET_CONFIG": str(config),
+                "DEMO_TOKEN": "standalone-fixture-value",
+            }
+            if os.name == "nt":
+                environment["SystemRoot"] = os.environ["SystemRoot"]
+            table = entry_table(plugin)
+            self.assertEqual(entry_modules(plugin), set(table.values()))
+            self.assertEqual(set(table), {"collector"})
+            outputs = {}
+            for action in ("--settings", "--collect"):
+                with self.subTest(action=action):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(plugin / table["collector"]), action],
+                        cwd=elsewhere, env=environment, capture_output=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+                    outputs[action] = json.loads(result.stdout)
+            self.assertTrue(outputs["--settings"]["enabled"])
+            self.assertNotIn("values", outputs["--settings"])
+            self.assertEqual(outputs["--collect"]["values"], ["standalone-fixture-value"])
+            self.assertEqual(outputs["--collect"]["revision"], outputs["--settings"]["revision"])
 
 
 class EntryDiscoveryTests(unittest.TestCase):

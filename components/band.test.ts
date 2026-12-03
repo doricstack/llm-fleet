@@ -196,6 +196,36 @@ test("a pacer run it refused is an error on the band; one that failed on its own
   assert.equal(quiet.some((item) => item.key.startsWith("pacer:")), false);
 });
 
+test("a pacer slot the watchdog marks suspect or wedge reaches the band", () => {
+  // The Pacer section states a doubted held slot on its own row; the band
+  // carries the worst of it as a need. Only suspect and wedge are drawn: a
+  // healthy run and a lock whose run just ended are the ordinary case, and a
+  // slot the watchdog never classified is no item either.
+  const held = (number: number, state: string, extra: Record<string, unknown> = {}) =>
+    ({ slot: number, busy: true, pid: 4242, repo: "private-repo",
+       startedAt: AT - 600,
+       liveness: { state, reason: "the child is gone", ageSeconds: 60,
+                   unchangedSeconds: 30 }, ...extra });
+  const items = bandItems(snapshotFrom(reading({
+    roster: { state: "ready", providers: {}, interactive: {},
+              sources: { jobs: "ready", interactive: "empty" }, jobs: [] },
+    prs: { state: "ready", prs: [] },
+    skills: { state: "empty" },
+    pacer: { state: "ready", enabled: true, slotCount: 5, errors: [], recent: [], waiting: [],
+             slots: [held(0, "wedge"), held(1, "suspect"), held(2, "healthy"),
+                     held(3, "finished"),
+                     { slot: 4, busy: false, pid: null, repo: null, startedAt: null,
+                       liveness: { state: "wedge", reason: "gone", ageSeconds: 1,
+                                   unchangedSeconds: 1 } }] },
+  }), AT), [], "");
+  assert.deepEqual(items.map((item) => [item.key, item.level, item.text]), [
+    ["pacer:slot:0:wedge", "error", "Pacer slot 0 is wedged: the child is gone"],
+    ["pacer:slot:1:suspect", "warning", "Pacer slot 1 is suspect: the child is gone"],
+  ]);
+  // Errors lead the waits, as everywhere on the band.
+  assert.deepEqual(items.map((item) => item.level), ["error", "warning"]);
+});
+
 test("a refusal that repeats is one item, and one dismissal holds for all of it", () => {
   const run = (repo: string | null, at: number, reason: string | null) =>
     ({ at, repo, waitSeconds: 0, runSeconds: 1, exit: 75, slot: null, mode: "refused",
@@ -644,4 +674,10 @@ test("what needs a person outranks the controls beside it on a narrow line", () 
   assert.equal(cut.includes("1 ne"), true);
   assert.equal(cut.includes("..."), true);
   assert.ok(drawnWidth(build(20)) <= 20, `width 20: drew ${drawnWidth(build(20))}`);
+});
+
+test("the band masks a read failure before fitting its note", () => {
+  const words = renderedText(bandTree({ counts: null, open: false, width: 120,
+                                       note: "failure token=fixture12345", onToggle: noop }));
+  assert.ok(words.includes("failure [masked]"));
 });

@@ -222,10 +222,11 @@ test("a section's configured title is the word on its heading", () => {
 test("the keys a reading carries are the pane's, and an unnamed key falls back", () => {
   const stated = paneConfigFrom(reading({
     state: "ready", order: ["sessions"], sections: { sessions: { visible: true, collapsed: false } },
-    keys: { tipsEnabled: false, tips: [], close: "q", collapse: "z", expand: "a" },
+    keys: { tipsEnabled: false, tips: [], tmuxTips: [], close: "q", collapse: "z",
+            expand: "a" },
   }));
-  assert.deepEqual(stated?.keys, { tipsEnabled: false, tips: [], close: "q", collapse: "z",
-                                   expand: "a" });
+  assert.deepEqual(stated?.keys, { tipsEnabled: false, tips: [], tmuxTips: [], close: "q",
+                                   collapse: "z", expand: "a" });
   // A document naming no keys is a document whose keys the pane already knows:
   // the packaged default. Empty tips are the different case and are honoured,
   // because that is a person who turned them off rather than one who said
@@ -248,6 +249,14 @@ test("the keys a reading carries are the pane's, and an unnamed key falls back",
     state: "ready", order: ["sessions"], sections: { sessions: { visible: true, collapsed: false } },
     keys: { close: "q" } }));
   assert.deepEqual(unspecified?.keys.tips, DEFAULT_KEYS.tips);
+  // The terminal bindings follow the same rule in both directions: a document
+  // that names none keeps the packaged set, and an empty list is a person who
+  // asked for the pane's own rows only.
+  assert.deepEqual(unspecified?.keys.tmuxTips, DEFAULT_KEYS.tmuxTips);
+  const noTmux = paneConfigFrom(reading({
+    state: "ready", order: ["sessions"], sections: { sessions: { visible: true, collapsed: false } },
+    keys: { tmuxTips: [] } }));
+  assert.deepEqual(noTmux?.keys.tmuxTips, []);
 });
 
 test("a key the host cannot fire is refused rather than listed", () => {

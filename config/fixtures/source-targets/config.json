@@ -32,7 +32,7 @@
     },
     "statusline": {
       "enabled": true,
-      "payload": "/fixture/runner/state/host-payload.json"
+      "payload": "~/.local/state/llm-fleet/statusline.json"
     }
   }
 }

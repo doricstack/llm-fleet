@@ -151,6 +151,19 @@ export type Row = {
    */
   key?: string;
   title: string;
+  /** Keep this record's full display names visible at rest, including narrow panes. */
+  wholeName?: boolean;
+  /**
+   * A table's column names, drawn as a row and in no state.
+   *
+   * Every other row carries a dot in its state's colour, and a row with no
+   * state at all carries the quiet one. Column names are not an item and are in
+   * no state, so they draw a blank cell where the dot would be: a dot on a
+   * header is a mark for something that does not exist.
+   */
+  header?: boolean;
+  /** Group and reason headings directly above the first affected row. */
+  before?: Slot[];
   /**
    * The project this row belongs to, when the section is drawn as a tree.
    *
@@ -160,7 +173,7 @@ export type Row = {
    * attribute. `last` is true for the section's last project, whose rail closes
    * into the section's line.
    */
-  project?: { root: string; count: number; last: boolean };
+  project?: { root: string; id?: string; count: number; last: boolean };
   /**
    * What a press on the title does, when it does anything: the title is then a
    * control, every cell of it, so a person presses the thing they read.
@@ -338,6 +351,7 @@ export type Group = {
    * interactive sessions each provider runs.
    */
   notes?: Slot[][];
+  wrapNotes?: boolean;
   /**
    * Rows the section held back to keep its height, drawn under it while the
    * pointer is on it.
@@ -374,8 +388,19 @@ export type PaneCard = {
   press?: Control;
 };
 
-export type Pane = {
-  title: string;
+/** What needs a person now, as the pane draws it above its figures. */
+export type Inbox = {
+  count: number;
+  state: "ready" | "incomplete" | "stale";
+  /** The cause of an incomplete reading, or the age of a stale one. */
+  note?: Slot;
+  rows: Row[];
+};
+
+/** Each provider's rate-limit headroom, as one table. */
+export type HeadroomBlock = { rows: Row[] };
+
+export type Pane = {  title: string;
   /**
    * The headline figures, drawn as a row of cards under the title.
    *
@@ -385,6 +410,24 @@ export type Pane = {
    * strongest claim it could make.
    */
   cards?: PaneCard[];
+  /**
+   * What needs a person now, drawn immediately under the title.
+   *
+   * The same items the band counts, so the line above the prompt and the block
+   * at the top of the pane cannot state two different numbers. `state` says
+   * whether the reading behind them answered: an incomplete one prints its
+   * cause, and `Nothing needs you` is reserved for a reading that succeeded and
+   * found nothing, since a source nobody could read is not a quiet machine.
+   */
+  inbox?: Inbox;
+  /**
+   * Each provider's rate-limit headroom, drawn under the inbox.
+   *
+   * Outside the numbered sections because it is not one: it is the first thing
+   * a person checks before starting work, and its digits would otherwise move
+   * whenever a section above it was folded.
+   */
+  headroom?: HeadroomBlock;
   /** The counts as a line of text, for a caller that draws no cards. */
   counts: Slot[];
   updated: Slot;
@@ -470,18 +513,101 @@ export function slotProps(slot: Slot): TextProps {
   return props;
 }
 
+/**
+ * The cells a string draws, and the places a cut may fall in it.
+ *
+ * A terminal cell is not a UTF-16 unit. A combining mark draws on the cell its
+ * base already takes and needs none of its own, an East Asian wide glyph and an
+ * emoji fill two, and a surrogate pair stands for one character. Measured by
+ * `length`, a name made of any of the three was cut through a character and the
+ * line holding it ran past the pane it was drawn in. Every measure and every
+ * cut in this module reads through these helpers instead.
+ */
+
+/** Characters that draw with no cell of their own: combining marks and format characters. */
+function noCell(char: string): boolean {
+  return /^[\p{Mn}\p{Me}\p{Cf}]$/u.test(char);
+}
+
+/**
+ * Characters a terminal draws two cells wide without being asked.
+ *
+ * The wide ranges below are written out because no property names them. The
+ * emoji are not: a list of blocks missed the ones a name actually wears, a
+ * rocket, a star, a watch and a bolt among them, and counted each as one cell,
+ * so the line holding it ran past the pane. `Emoji_Presentation` says exactly
+ * what is wanted and leaves a character drawn as text by default at one cell.
+ */
+const EMOJI_PRESENTATION = /^\p{Emoji_Presentation}$/u;
+
+/** Characters that fill two cells: the East Asian wide and fullwidth ranges, and emoji. */
+function twoCells(char: string): boolean {
+  if (EMOJI_PRESENTATION.test(char)) {
+    return true;
+  }
+  return /^(?:[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︐-︙︰-﹯＀-｠￠-￦]|[\u{1F300}-\u{1F64F}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}\u{20000}-\u{3FFFD}])$/u.test(char);
+}
+
+/** A string split into the characters a cut may fall between: a mark stays with its base. */
+function clusters(value: string): string[] {
+  const out: string[] = [];
+  for (const char of value) {
+    if (out.length > 0 && noCell(char)) {
+      out[out.length - 1] = (out[out.length - 1] ?? "") + char;
+    } else {
+      out.push(char);
+    }
+  }
+  return out;
+}
+
+function clusterCells(cluster: string): number {
+  const [base = ""] = Array.from(cluster);
+  return noCell(base) ? 0 : twoCells(base) ? 2 : 1;
+}
+
+/** The cells a string draws: a combining mark none, a wide glyph two, the rest one. */
+export function cells(value: string): number {
+  let total = 0;
+  for (const cluster of clusters(value)) {
+    total += clusterCells(cluster);
+  }
+  return total;
+}
+
+/** The longest prefix of a string that draws inside a cell budget. */
+function slip(value: string, budget: number): string {
+  let used = 0;
+  const kept: string[] = [];
+  for (const cluster of clusters(value)) {
+    const width = clusterCells(cluster);
+    if (used + width > budget) {
+      break;
+    }
+    used += width;
+    kept.push(cluster);
+  }
+  return kept.join("");
+}
+
+/** Text padded to a cell width, on the end the column asks for. */
+function padCells(value: string, width: number, align: string | undefined): string {
+  const pad = " ".repeat(Math.max(0, width - cells(value)));
+  return align === "left" ? value + pad : pad + value;
+}
+
 /** Text cut to a width, with the cut marked so a reader knows it happened. */
 export function fit(value: string, width: number): string {
   if (width <= 0) {
     return "";
   }
-  if (value.length <= width) {
+  if (cells(value) <= width) {
     return value;
   }
   if (width <= TRUNCATION.length) {
-    return value.slice(0, width);
+    return slip(value, width);
   }
-  return value.slice(0, width - TRUNCATION.length) + TRUNCATION;
+  return slip(value, width - TRUNCATION.length) + TRUNCATION;
 }
 
 /**
@@ -497,13 +623,13 @@ export function fit(value: string, width: number): string {
  */
 function cutToWord(value: string, width: number): string {
   const fitted = fit(value, width);
-  if (fitted.length >= value.length || !fitted.endsWith(TRUNCATION)) {
+  if (cells(fitted) >= cells(value) || !fitted.endsWith(TRUNCATION)) {
     return fitted;
   }
   const body = fitted.slice(0, fitted.length - TRUNCATION.length);
   // What the cut landed on decides it: whitespace or the end of the value means
   // the text stopped at a boundary, and anything else means half a word.
-  const next = value.charAt(body.length);
+  const [next = ""] = clusters(value.slice(body.length));
   if (next === "" || /\s/.test(next)) {
     return fitted;
   }
@@ -603,14 +729,23 @@ export function ageText(seconds: number): string {
  * rather than the section's total, which its heading already states.
  */
 function renderProject(project: { root: string; count: number }, width: number,
-                       rail?: Rail): Node {
+                       rail?: Rail, whole = false): Node {
   // A picture surface draws no rail glyph: the root is the card's own line,
   // and the rows under it are set apart by the card rather than by a branch.
   const drawn = rail === undefined ? [] : [
     text({ color: rail.color, ...(rail.dim ? { dimColor: true } : {}) }, rail.first),
   ];
-  const label = fit(project.root, Math.max(8, width - (rail?.first.length ?? 0) - 12));
   const count = project.count + (project.count === 1 ? " item" : " items");
+  const room = Math.max(8, width - (rail?.first.length ?? 0) - 12);
+  const label = whole ? project.root : fit(project.root, room);
+  if (whole && label.length > room) {
+    return box({ flexDirection: "row", gap: 1 }, [...drawn,
+      box({ flexDirection: "column", flexGrow: 1, minWidth: 0 }, [
+        text({ color: "claude", bold: true, wrap: "wrap" }, label),
+        text({ dimColor: true }, count),
+      ]),
+    ]);
+  }
   return box({ flexDirection: "row", gap: 1 }, [
     ...drawn,
     text({ color: "claude", bold: true }, label),
@@ -667,7 +802,6 @@ export function renderRow(row: Row, width: number, narrowAt: number,
   // offset, the title's ellipsis moved a cell on every frame of a slide.
   const resting = Math.max(8, width - railWidth);
   const inner = Math.max(8, resting - offset);
-  const stacked = resting < narrowAt;
   // The figures stand at the right when the row has them; a row without any
   // states its slot there instead. A row that draws its own cells at the left
   // has already given its first value that side, and the right cells are a
@@ -675,7 +809,18 @@ export function renderRow(row: Row, width: number, narrowAt: number,
   const rightSlots = row.figures && row.figures.length ? row.figures
     : row.lead?.length ? row.slot
       : row.slot.map((part, index) => index === 0 ? { ...part, bold: true } : part);
+  const fixedTitle = row.titleWidth !== undefined;
   const fill = titleChip(row.state ?? "");
+  // The mark beside the name is the row's state. A table's column names are in
+  // no state at all, so they hold the dot's cell with nothing in it rather than
+  // a quiet dot, which would mark a row that is not an item.
+  const stateMark: Node = row.header === true
+    ? text({ color: "subtle" }, " ") : statusDot(row.state ?? "");
+  const chipWidth = fill ? 2 : 0;
+  const fullRightWidth = rightSlots.reduce((sum, slot) =>
+    sum + Math.max(cells(slot.text), slot.width ?? 0) + 1, 0);
+  const stacked = resting < narrowAt || (row.wholeName === true
+    && cells(row.title) + (fill ? 2 : 0) + 2 + fullRightWidth > inner);
   // The figures take their room before the title does: a state or a verdict is
   // what the row is read for, and a title cut to keep it is still a title. What
   // the title is given is what is left, rather than a flat share of the line: a
@@ -686,7 +831,9 @@ export function renderRow(row: Row, width: number, narrowAt: number,
   // its gap, the one cell between the two halves of the row, the dots and the
   // cell before the figures, and the least a title keeps.
   const MIN_TITLE = 8;
-  const right = fitSlots(rightSlots, Math.max(0, stacked ? resting - 2
+  const right = row.wholeName ? rightSlots.map(slot => ({
+    ...slot, text: padCells(slot.text, slot.width ?? 0, slot.align),
+  })) : fitSlots(rightSlots, Math.max(0, stacked ? resting - 2
     : resting - 2 - 1 - MIN_TITLE));
   const rightWidth = slotsWidth(right);
   // The checks sit beside the right slot, a cell from it, and take their room
@@ -699,49 +846,56 @@ export function renderRow(row: Row, width: number, narrowAt: number,
   // The dim middle text is context, and a long title is the row's name: where
   // both cannot be drawn, the name is kept and the context moves to the row's
   // hover card with the rest of what it says.
-  const metaWanted = row.meta.length > 0 && !stacked
-    && row.title.length <= Math.floor(resting * 0.55) ? 12 : 0;
+  const metaWanted = row.meta.length > 0 && !stacked && !fixedTitle
+    && cells(row.title) <= Math.floor(resting * 0.55) ? 12 : 0;
   // A table's first column is its title, held to one width so that the cells
   // after it start at the same place on every row. A row that names no width
   // draws its title at the width of its own text, as everything else does.
-  const titleWanted = row.titleWidth ?? row.title.length;
+  const titleWanted = row.titleWidth ?? cells(row.title) + chipWidth;
   // The lead cells are anchored at the left, after the title, rather than with
   // the figures at the right. They take their room before the middle text: a
   // caller that puts a cell here is drawing a column, and a column that moved
   // under the text beside it would be worse than a shorter piece of context.
   const leadRoom = Math.max(0, stacked
     ? inner - 2 - rightWidth - 1
-    : inner - 2 - 1 - rightWidth - dotsWidth - titleWanted - (fill ? 2 : 0) - 1);
+    : inner - 2 - 1 - rightWidth - dotsWidth - titleWanted - 1);
   const lead = row.lead?.length ? fitSlots(row.lead, leadRoom) : [];
   const leadWidth = slotsWidth(lead);
   const titleRoom = stacked ? resting - 2
-    : Math.max(MIN_TITLE, Math.min(titleWanted + (fill ? 2 : 0),
+    : Math.max(MIN_TITLE, Math.min(titleWanted,
         resting - 2 - 1 - rightWidth - dotsWidth - (leadWidth ? leadWidth + 1 : 0)
           - (metaWanted ? metaWanted + 1 : 0)));
-  const name = fit(row.title, titleRoom - (fill ? 2 : 0));
+  const name = fit(row.title, titleRoom - chipWidth);
   // The title's cells, then its text padded or cut to them: the lead cells
   // after it are a column, so their start cannot depend on this row's label.
-  const titleCells = row.titleWidth === undefined ? name.length
-    : Math.min(row.titleWidth, titleRoom - (fill ? 2 : 0));
-  const label = fit(name, titleCells).padEnd(titleCells);
+  const titleCells = row.titleWidth === undefined ? cells(name)
+    : Math.min(row.titleWidth, titleRoom) - chipWidth;
+  const label = row.wholeName ? row.title
+    : padCells(fit(name, titleCells), titleCells, "left");
   const title = titleNode(row, label, fill);
-  const titleWidth = label.length + (fill ? 2 : 0);
+  const titleWidth = cells(label) + chipWidth;
   const metaRoom = Math.max(0, inner - 2 - 1 - rightWidth - dotsWidth - titleWidth
     - (leadWidth ? leadWidth + 1 : 0));
-  const meta = stacked || metaRoom < 6 ? [] : fitSlots(row.meta, metaRoom);
+  // Table columns keep their space at every width. Their notes live on hover.
+  const metadata = row.wholeName && row.figures?.length ? [...row.meta, ...row.slot] : row.meta;
+  const meta = row.wholeName ? (!stacked && slotsWidth(metadata) <= metaRoom ? metadata : [])
+    : stacked || fixedTitle || metaRoom < 6 ? [] : fitSlots(row.meta, metaRoom);
   const rightLine = dots
     ? box({ flexDirection: "row", gap: 1 }, right.length ? [dots.node, line(right)] : [dots.node])
-    : line(right.length ? right : [{ text: "" }]);
+    : row.wholeName && row.figures?.length
+      ? box({ flexDirection: "row", gap: 0 }, right.map((slot, index) =>
+        text({ ...slotProps(slot), wrap: "wrap" }, (index ? " " : "") + slot.text)))
+      : line(right.length ? right : [{ text: "" }], row.wholeName ? { wrap: "wrap" } : {});
   // A row holding more than its two lines says so on its figures: the words a
   // person already reads for the row's state are the press that opens them.
   const rightDrawn = row.detailsPress
     ? control(row.detailsPress, { plain: true, hover: { color: "claude" } }, [rightLine])
     : rightLine;
   const first = stacked
-    ? box({ flexDirection: "row", gap: 1, flexGrow: 1 }, [statusDot(row.state ?? ""), title])
+    ? box({ flexDirection: "row", gap: 1, flexGrow: 1 }, [stateMark, title])
     : box({ flexDirection: "row", justifyContent: "space-between", gap: 1, flexGrow: 1 }, [
       box({ flexDirection: "row", gap: 1 }, [
-        statusDot(row.state ?? ""),
+        stateMark,
         title,
         ...(lead.length ? [line(lead)] : []),
         ...(meta.length ? [line(meta, { dimColor: true })] : []),
@@ -755,8 +909,9 @@ export function renderRow(row: Row, width: number, narrowAt: number,
   if (asking && row.detail) {
     // The row's own words are set in italic, so a reader tells what the work
     // said from what the pane measured.
-    second = line([{ text: fit(row.detail, room) }],
-                  { italic: true, ...(row.dim ? { dimColor: true } : {}) });
+    second = line([{ text: row.wholeName ? row.detail : fit(row.detail, room) }],
+                  { italic: true, ...(row.wholeName ? { wrap: "wrap" } : {}),
+                    ...(row.dim ? { dimColor: true } : {}) });
   } else if (row.bar) {
     second = barLine(row, room);
   }
@@ -770,7 +925,7 @@ export function renderRow(row: Row, width: number, narrowAt: number,
   if (row.detail && !asking) {
     extra.push(line([{ text: fit(row.detail, room) }], { italic: true }));
   }
-  if (meta.length === 0 && row.meta.length && stacked) {
+  if (!row.wholeName && meta.length === 0 && row.meta.length && stacked && !fixedTitle) {
     extra.push(line(fitSlots(row.meta, room), { dimColor: true }));
   }
   const moved = offset > 0 ? { marginLeft: offset } : {};
@@ -784,7 +939,9 @@ export function renderRow(row: Row, width: number, narrowAt: number,
         body,
       ]);
   };
-  const lines: Node[] = [railed(rail ? rail.first : null, first)];
+  const lines: Node[] = (row.before ?? []).map(heading =>
+    railed(rail ? rail.rest : null, text({ wrap: "wrap", ...slotProps(heading) }, heading.text)));
+  lines.push(railed(rail ? rail.first : null, first));
   if (stacked && (right.length || dots || lead.length)) {
     // A narrow row puts the figures under the title. The lead cells belong with
     // them rather than with the title, where they would be the first thing the
@@ -792,8 +949,13 @@ export function renderRow(row: Row, width: number, narrowAt: number,
     const figures = lead.length
       ? box({ flexDirection: "row", gap: 1 }, [line(lead), rightDrawn])
       : rightDrawn;
-    lines.push(railed(rail ? rail.rest : null, box({ marginLeft: 2, flexDirection: "row" },
+    lines.push(railed(rail ? rail.rest : null, box({ marginLeft: 2, flexDirection: "row",
+                                                      ...(row.wholeName ? { justifyContent: "flex-end" } : {}) },
                                                     [figures])));
+  }
+  if (row.wholeName && !meta.length && metadata.length) {
+    lines.push(railed(rail ? rail.rest : null,
+      box({ marginLeft: 2 }, [line(metadata, { dimColor: true, wrap: "wrap" })])));
   }
   if (second) {
     lines.push(railed(rail ? rail.rest : null, box({ marginLeft: 2, flexDirection: "row" },
@@ -809,11 +971,13 @@ export function renderRow(row: Row, width: number, narrowAt: number,
   // The lines it draws at rest, under the first two: the subagent tasks a job
   // runs, the reply it suggests, what happens to a worktree next.
   for (const extraLine of row.lines ?? []) {
-    const slots = fitSlots(extraLine.slots, room);
+    const slots = row.wholeName ? extraLine.slots : fitSlots(extraLine.slots, room);
+    const look: TextProps = { ...(extraLine.italic ? { italic: true } : {}),
+                              ...(row.wholeName ? { wrap: "wrap" } : {}) };
     const content = extraLine.press
       ? control(extraLine.press, { plain: true, hover: { color: "claude" } },
-                inlineTexts(slots, extraLine.italic ? { italic: true } : {}))
-      : line(slots, extraLine.italic ? { italic: true } : {});
+                inlineTexts(slots, look))
+      : line(slots, look);
     lines.push(railed(rail ? rail.rest : null,
                       box({ marginLeft: 2, flexDirection: "row" }, [content])));
   }
@@ -859,7 +1023,7 @@ export function renderRow(row: Row, width: number, narrowAt: number,
     lines.push(box({ display: "none", position: "absolute", top: 0, left: 0,
                      hover: { display: "flex" }, backgroundColor: "diffAddedDimmed",
                      paddingX: 1, flexShrink: 0,
-                     width: Math.min(resting, whole.length + 2) },
+                     width: Math.min(resting, cells(whole) + 2) },
                    [text({ wrap: "truncate-end" }, whole)]));
   }
   return box({ ...(address ? { key: address } : {}), flexDirection: "column", gap: 0, ...shaded },
@@ -873,6 +1037,9 @@ export function renderRow(row: Row, width: number, narrowAt: number,
  * with nothing to say draws no card rather than an empty one.
  */
 function hoverWords(row: Row, right: Slot[]): string {
+  if (row.titleWidth !== undefined && row.meta.length > 0) {
+    return row.meta.map((slot) => slot.text).join("").trim();
+  }
   const figures = right.map((slot) => slot.text).join("").trim();
   const lead = (row.lead ?? []).map((slot) => slot.text).join("").trim();
   return (row.title + (lead ? "  " + lead : "") + row.meta.map((slot) => slot.text).join("")
@@ -910,6 +1077,10 @@ function timelineDrawn(timeline: Timeline | undefined): boolean {
  */
 function titleNode(row: Row, name: string, fill: Color | null): Node {
   const look: TextProps = row.dim ? { dimColor: true } : { bold: true };
+  if (row.wholeName) {
+    const words = text({ ...look, ...(fill ? { color: fill } : {}), wrap: "wrap" }, name);
+    return row.press ? control(row.press, { plain: true }, [words]) : words;
+  }
   if (row.press) {
     const children = fill
       ? tagTexts(name, fill)
@@ -942,7 +1113,7 @@ function inlineTexts(slots: Slot[], props: TextProps = {}): Node[] {
 /** How many cells a run of slots draws, with the spaces `line` puts between them. */
 function slotsWidth(slots: Slot[]): number {
   return slots.reduce((sum, slot, index) =>
-    sum + slot.text.length + (index === 0 || slot.text.startsWith(" ") ? 0 : 1), 0);
+    sum + cells(slot.text) + (index === 0 || slot.text.startsWith(" ") ? 0 : 1), 0);
 }
 
 /**
@@ -1085,7 +1256,7 @@ export function renderGroup(given: Group, width: number, narrowAt: number,
   // counted because a summary budgeted without it was a cell too wide, which is
   // how "9 merged" ended up wrapped under its own count.
   const leftCells = 2 + (group.toggle?.hotkey ? group.toggle.hotkey.length + 2 : 0)
-    + 2 + shownTitle.length;
+    + 2 + cells(shownTitle);
   const summaryRoom = Math.max(0, inner - leftCells - 1);
   const parts: Node[] = [
     box({ flexDirection: "row", justifyContent: "space-between", gap: 1 }, [
@@ -1150,7 +1321,10 @@ export function renderGroup(given: Group, width: number, narrowAt: number,
       return { ...slot, text: placed, dim: true };
     });
     const room = Math.max(0, inner - (graphical ? 0 : RAIL_BRANCH.length + 1));
-    const spare = Math.max(0, room - slotsWidth(named));
+    // `line` writes one cell before the first name that follows the padding, and
+    // a budget without it overflowed the card by that cell: the card cut the
+    // line's end, where the names are, and every header drew as "S...".
+    const spare = Math.max(0, room - slotsWidth(named) - 1);
     parts.push(line(spare > 0 ? [{ text: " ".repeat(spare) }, ...named] : named));
   }
   if (group.rows.length && !group.collapsed) {
@@ -1164,22 +1338,22 @@ export function renderGroup(given: Group, width: number, narrowAt: number,
     const drawn: Node[] = [];
     group.rows.forEach((row, index) => {
       const project = row.project;
-      const newProject = project !== undefined
-        && (index === 0 || group.rows[index - 1]?.project?.root !== project.root);
+      const identity = (item: Row | undefined) => item?.project?.id ?? item?.project?.root;
+      const newProject = project !== undefined && identity(group.rows[index - 1]) !== identity(row);
       if (newProject && project) {
         const rail: Rail = {
           first: project.last ? RAIL_LAST : RAIL_BRANCH,
           rest: project.last ? RAIL_END : RAIL_ON,
           color: shown, ...(calm ? { dim: true } : {}),
         };
-        drawn.push(renderProject(project, inner, graphical ? undefined : rail));
+        drawn.push(renderProject(project, inner, graphical ? undefined : rail, row.wholeName));
       }
       const next = group.rows[index + 1];
       // A row without a project closes its own rail at the section's end; a
       // row inside a project closes when its project has no next row.
       const closesRail = project === undefined
         ? index === count - 1
-        : next?.project?.root !== project.root;
+        : identity(next) !== identity(row);
       const lastChild = closesRail;
       const first = lastChild ? RAIL_LAST : RAIL_BRANCH;
       const rest = lastChild ? RAIL_END : RAIL_ON;
@@ -1219,14 +1393,18 @@ export function renderGroup(given: Group, width: number, narrowAt: number,
     // and slots drawn side by side in one row are cut from that row's end,
     // taking a later error's meaning with them. Found by review, 2026-11-23.
     for (const slot of message) {
-      parts.push(line([slot]));
+      // A message is a sentence, not a figure: it wraps onto the lines it needs
+      // rather than being cut, so a cause named at its end is still read. Cut,
+      // it ran past a narrow pane unmarked, and shortening it hid the cause the
+      // line exists to name.
+      parts.push(line([slot], { wrap: "wrap" }));
     }
   }
   // What the section knows beyond its rows, while it is open: a folded section
   // gave its room back, notes included.
   if (group.notes && group.notes.length && !group.collapsed) {
     for (const note of group.notes) {
-      parts.push(line(fitSlots(note, inner)));
+      parts.push(group.wrapNotes ? line(note, { wrap: "wrap" }) : line(fitSlots(note, inner)));
     }
   }
   if (group.reserve && !group.collapsed) {
@@ -1383,16 +1561,15 @@ export function fitSlots(slots: Slot[], room: number, chips = false): Slot[] {
     if (slot.width === undefined) {
       return slot;
     }
-    const text = slot.text.length > slot.width ? fit(slot.text, slot.width) : slot.text;
-    return { ...slot, text: slot.align === "left"
-      ? text.padEnd(slot.width) : text.padStart(slot.width) };
+    const text = cells(slot.text) > slot.width ? fit(slot.text, slot.width) : slot.text;
+    return { ...slot, text: padCells(text, slot.width, slot.align) };
   };
   for (const [index, slot] of slots.entries()) {
     const column = placed(slot).text;
     const shown = index === 0 || column.startsWith(" ") ? column : " " + column;
     const chipped = isChip(slot);
     // A chip is drawn as its trimmed word with a cell of fill at each side.
-    const drawn = chipped ? slot.text.trim().length + 2 + (index === 0 ? 0 : 1) : shown.length;
+    const drawn = chipped ? cells(slot.text.trim()) + 2 + (index === 0 ? 0 : 1) : cells(shown);
     if (used + drawn <= room) {
       out.push(placed(slot));
       used += drawn;
@@ -1413,8 +1590,8 @@ export function fitSlots(slots: Slot[], room: number, chips = false): Slot[] {
     if (last !== undefined && room - used >= mark.length) {
       out.push({ text: mark, dim: true });
     } else if (last !== undefined && !isChip(last)) {
-      const keep = Math.max(0, last.text.length - TRUNCATION.length);
-      out[out.length - 1] = { ...last, text: last.text.slice(0, keep) + TRUNCATION };
+      const keep = Math.max(0, cells(last.text) - TRUNCATION.length);
+      out[out.length - 1] = { ...last, text: slip(last.text, keep) + TRUNCATION };
     }
     break;
   }
@@ -1533,6 +1710,50 @@ function pickerRows(picker: PickerItem[], width: number): Node[] {
   return rows;
 }
 
+/**
+ * The blocks above the figures: what needs a person, and each provider's
+ * headroom.
+ *
+ * Neither is a section, so neither carries a card, a fold or a hotkey: they sit
+ * where the eye lands when the pane opens, and the numbered order below them is
+ * left untouched. A block whose rows fit is drawn whole; a block with more rows
+ * than the pane was given draws the first of them, since the count in its
+ * heading is the fact and the rows are the detail a person opens the pane for.
+ */
+function renderHeadBlocks(pane: Pane, surface: string): Node[] {
+  const graphical = surface !== "terminal";
+  const inner = Math.max(8, pane.width - (graphical ? 4 : 2));
+  const parts: Node[] = [];
+  if (pane.inbox) {
+    const inbox = pane.inbox;
+    const calm = inbox.state === "ready" && inbox.count === 0;
+    const tone: Color = calm ? "subtle" : inbox.state === "ready" ? "warning" : "error";
+    const heading: Slot[] = [{ text: calm ? "Nothing needs you" : "Needs you", bold: true,
+                               color: calm ? "subtle" : tone }];
+    if (!calm && inbox.state === "ready") {
+      heading.push({ text: " " + inbox.count, color: tone });
+    }
+    if (inbox.note) {
+      heading.push({ text: "  " + inbox.note.text, color: inbox.note.color, dim: true });
+    }
+    parts.push(line(heading));
+    for (const row of inbox.rows) {
+      // The row's own key is its identity here: a surface name would replace
+      // every sibling key under the root and two rows would reconcile as one.
+      parts.push(renderRow(row, inner, pane.narrowAt));
+    }
+    parts.push(box({ flexDirection: "column", gap: 0, marginBottom: 1 }, []));
+  }
+  if (pane.headroom && pane.headroom.rows.length) {
+    parts.push(line([{ text: "Rate-limit headroom", bold: true }]));
+    for (const row of pane.headroom.rows) {
+      parts.push(renderRow(row, inner, pane.narrowAt));
+    }
+    parts.push(box({ flexDirection: "column", gap: 0, marginBottom: 1 }, []));
+  }
+  return parts;
+}
+
 /** The whole pane, in reading order. */
 export function renderPane(pane: Pane, surface = "terminal"): Tree {
   // The title is a chip in the host's own accent, the mark the pane is known by
@@ -1562,7 +1783,7 @@ export function renderPane(pane: Pane, surface = "terminal"): Tree {
   const cards = pane.cards ?? [];
   const cardsWidth = cards.reduce((sum, card) => sum + card.value.length + card.label.length + 3, 0)
     + 3 * Math.max(0, cards.length - 1);
-  const beside = cards.length > 0
+  const beside = cards.length > 0 && pane.inbox === undefined && pane.headroom === undefined
     && pane.title.length + MARK.length + 1 + 3 + cardsWidth + 2 + ageWidth <= pane.width;
   const parts: Node[] = [
     box({ flexDirection: "row", justifyContent: "space-between", gap: 1 }, [
@@ -1571,6 +1792,10 @@ export function renderPane(pane: Pane, surface = "terminal"): Tree {
       age,
     ]),
   ];
+  // What needs a person, then what each provider has left, and only under them
+  // the fleet's own figures: a person opening the pane with something waiting on
+  // them reads that first, whatever the machine's totals say.
+  parts.push(...renderHeadBlocks(pane, surface));
   if (!beside) {
     parts.push(cards.length ? statStrip(cards, pane.width) : line(pane.counts));
   }

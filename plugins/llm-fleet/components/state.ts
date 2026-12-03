@@ -7,12 +7,39 @@
  * repository instead of as a blank row on screen.
  */
 
+import type { UsageCard } from "./session.js";
+
 export type SourceState = "disabled" | "unconfigured" | "unavailable" | "ready" | "paused";
-export type ReaderState = SourceState | "empty" | "failed";
+export type ReaderState = SourceState | "empty" | "failed" | "stale";
 
 export type ReaderError = {
   source: string;
   reason: string;
+};
+
+/** One rate-limit window a provider reported, as the reader wrote it. */
+export type ProviderWindow = {
+  name: string;
+  windowMinutes?: number;
+  usedPercent?: number;
+  resetsAt?: number;
+};
+
+/**
+ * The account's rate-limit windows, from the one evidence the reader chose.
+ *
+ * `source` names that evidence, because a figure drawn without it leaves the
+ * person unable to tell this session's own report from a file written for the
+ * whole account. A state other than `ready` carries the reason it failed in
+ * `errors`, and no window: an unread account is not an account with nothing left.
+ */
+export type ProviderLimits = {
+  state: ReaderState;
+  provider?: string;
+  source?: string;
+  windows?: ProviderWindow[];
+  credits?: number;
+  errors?: ReaderError[];
 };
 
 export type FanEntry = {
@@ -99,6 +126,7 @@ export type Job = {
   /** What a waiting job asks, and the reply it suggests, already printable. */
   needs?: string | null;
   suggested_reply?: string | null;
+  suggested_reply_display?: string | null;
   /**
    * The SHA-256 of the whole question, as the reader read it: `needs` is cut to
    * fit a row, and a reply is remembered by, and sent only to, this question.
@@ -111,6 +139,8 @@ export type Job = {
   reply?: JobReply | null;
   /** A working job mid-turn or between turns, when the registry says. */
   activity?: "busy" | "idle" | null;
+  /** The registry's explanation of a failed job, when present. */
+  reason?: string | null;
   detail?: string | null;
   fan?: FanEntry[];
   /** When the job entered its state, as far as any read has seen. */
@@ -173,6 +203,10 @@ export type CheckRun = { name: string; state: string };
  */
 export type SessionFigures = {
   state: ReaderState;
+  /** This session at API list price, provider by provider, from the reader's document. */
+  usageCard?: UsageCard;
+  /** The account windows the reader found: this session's provider, and no other. */
+  limits?: ProviderLimits;
   absent: string[];
   costUsd?: number;
   /** A routed session's spend, priced by the status line from its transcript. */
@@ -212,6 +246,7 @@ export type SessionFigures = {
 };
 export type PullRequest = {
   repo: string;
+  repo_display?: string;
   /** Absent when the command did not report one: a row shows no number rather than a zero. */
   number: number | null;
   title: string;
@@ -279,6 +314,10 @@ export type Skills = {
 };
 
 export type Worktree = {
+  /** Opaque identities survive collisions between masked display paths. */
+  id?: string;
+  project_id?: string;
+  merge_evidence?: string;
   name: string;
   path: string;
   /** The project this worktree belongs to, as git names it; absent when git could not say. */
@@ -361,6 +400,18 @@ export type Load = {
   errors: ReaderError[];
 };
 
+/** How pacer's watchdog classified a held slot. */
+export type PacerLiveness = {
+  /** finished, healthy, suspect or wedge, as the watchdog named it. */
+  state: "finished" | "healthy" | "suspect" | "wedge";
+  /** Why it classified the slot so, in its own words, when it gave any. */
+  reason: string | null;
+  /** How long the holder's run has been on this slot. */
+  ageSeconds: number | null;
+  /** How long the same suspect condition has stood, which is what makes it a wedge. */
+  unchangedSeconds: number | null;
+};
+
 /** One of pacer's machine-wide run slots. */
 export type PacerSlot = {
   slot: number;
@@ -374,6 +425,12 @@ export type PacerSlot = {
   project?: string | null;
   /** Epoch seconds the holder took the slot, when it said. */
   startedAt: number | null;
+  /**
+   * The watchdog's reading of this held slot. Absent when the watchdog was not
+   * asked, could not answer, or is a pacer too old to have one: that is a
+   * missing extra, not a slot nobody checked.
+   */
+  liveness?: PacerLiveness | null;
 };
 
 /** A caller blocked on a slot. */

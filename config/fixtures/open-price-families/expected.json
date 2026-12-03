@@ -13,8 +13,13 @@
       },
       "agents": {
         "state": "unconfigured",
+        "pricePeriods": {
+          "example": [{"from": "2028-02-29", "through": null, "rates": {"input": 1, "output": 2, "cacheRead": 0.1}}]
+        },
         "inputPricePerMTok": {
           "mythos-1": 2,
+          "gpt-6.2-astra": 8,
+          "gpt-6.2-astra-over-272000": 16,
           "fable-5-1": 10,
           "opus-5-5": 4,
           "opus-5": 5,
@@ -23,10 +28,14 @@
           "sonnet-5-5": 2,
           "sonnet-5": 2,
           "haiku-5-5": 0.1,
-          "haiku-4-5": 1
+          "haiku-4-5": 1,
+          "fable-5-2": 8,
+          "haiku-5-5-over-100000": 0.5
         },
         "outputPricePerMTok": {
           "mythos-1": 8,
+          "gpt-6-luna-over-272000": 0.75,
+          "gemini-3.5-flash-lite": 2.5,
           "fable-5-1": 50,
           "opus-5-5": 20,
           "opus-5": 25,
@@ -35,7 +44,9 @@
           "sonnet-5-5": 10,
           "sonnet-5": 10,
           "haiku-5-5": 0.5,
-          "haiku-4-5": 5
+          "haiku-4-5": 5,
+          "fable-5-2": 40,
+          "haiku-5-5-over-100000": 2.5
         },
         "contextWindowTokens": {
           "mythos-1": 200000,
@@ -48,10 +59,42 @@
           "sonnet-5": 1000000,
           "haiku-5-5": 1000000,
           "haiku-4-5": 1000000
+        },
+        "cacheReadPricePerMTok": {
+          "gpt-6.1-terra": 0.05,
+          "gpt-6.1-terra-over-272000": 0.1,
+          "fable-5-2": 0.2,
+          "haiku-5-5": 0.01,
+          "haiku-5-5-over-100000": 0.05
+        },
+        "cacheWrite5mMultiplier": 1.25,
+        "cacheWrite1hMultiplier": 2,
+        "cacheWrite30mPricePerMTok": {
+          "mythos-1": 3,
+          "gpt-6.2-astra": 10,
+          "gpt-6.2-astra-over-272000": 20
+        },
+        "cacheWrite12hPricePerMTok": {
+          "mythos-1": 7,
+          "gpt-6.2-astra": 20,
+          "gpt-6.2-astra-over-272000": 40
+        },
+        "longPromptThresholdTokens": {
+          "haiku-5-5": 100000,
+          "gpt-6.2-astra": 272000,
+          "mythos-1": 50000
         }
       },
       "rates": {
-        "state": "ready"
+        "state": "ready",
+        "cards": {
+          "gpt-6.2-astra-over-272000": "openai https://developers.openai.com/api/docs/pricing.md",
+          "gemini-3.8-flash": "gemini https://aistudio.google.com/docs/pricing.md",
+          "fable-5-1": "anthropic https://platform.claude.com/docs/en/about-claude/pricing.md",
+          "fable-5-2": "anthropic https://platform.claude.com/docs/en/about-claude/pricing.md",
+          "haiku-5-5": "anthropic https://platform.claude.com/docs/en/about-claude/pricing.md",
+          "haiku-5-5-over-100000": "anthropic https://platform.claude.com/docs/en/about-claude/pricing.md"
+        }
       }
     },
     "mods": {

@@ -263,3 +263,33 @@ test("the clock is the host's local time and pads both fields", () => {
   assert.equal(at("UTC"), "14:13");
   assert.equal(at("America/New_York"), "10:13");
 });
+
+test("the identity line masks the project before fitting", () => {
+  const line = textOf(identityLine(input({ project: "token=abc12345" })));
+  assert.match(line, /\[masked\]/);
+  assert.doesNotMatch(line, /abc123/);
+  assert.match(line, /task\/statusline-core/);
+});
+
+test("a project read from the working directory is masked", () => {
+  const project = "password\u200bsample9pass";
+  const line = identityLine(input({ project }));
+  assert.ok(line.some((slot) => slot.text === "password[masked]"));
+});
+
+test("identity slots use the configured name limit after masking", () => {
+  const view = input({ project: "ab token=fixture12345", nameCharacters: 7 });
+  view.host.model = { displayName: "token=fixture12345" };
+  view.host.session = { version: "token=fixture12345" };
+  view.host.effort = { level: "token=fixture12345" };
+  const words = identityLine(view).map((slot) => slot.text);
+  assert.ok(words.includes("ab [mas"));
+  assert.equal(words.filter((word) => word === "[masked").length, 3);
+  view.host = { state: "failed", reason: "token=fixture12345" };
+  assert.match(textOf(identityLine(view)), /failed to read: \[masked$/);
+});
+
+test("rendered names keep each classified space", () => {
+  const view = input({ project: "password\t\tsample9pass" });
+  assert.match(renderedLines(view)[0]!, /password  \[masked\]/);
+});

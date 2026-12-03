@@ -92,6 +92,30 @@ class ConfigurationTests(DoctorCase):
 
 
 class SourceTests(DoctorCase):
+    def test_doctor_probes_the_directory_of_a_session_template(self):
+        recordings = self.home / "recordings"
+        template = recordings / "{session}" / "payload.json"
+        self.config({"sources": {"statusline": {"enabled": True, "payload": str(template)}}})
+        missing = self.source(doctor.diagnose(environ=self.environ), "statusline")
+        self.assertEqual(missing["state"], "unavailable")
+        self.assertIn("directory before {session}", missing["hint"])
+        payload = recordings / "s1" / "payload.json"
+        payload.parent.mkdir(parents=True)
+        payload.write_bytes(b'{"session_id":"s1"}')
+        source = self.source(doctor.diagnose(environ=self.environ), "statusline")
+        self.assertEqual(source["state"], "ready")
+        self.assertFalse(source["problem"])
+
+    def test_unconfigured_statusline_leaves_other_sources_available(self):
+        self.config({"sources": {"statusline": {"enabled": True},
+                                 "worktrees": {"enabled": True, "roots": [str(self.home)]}}})
+        diagnosis = doctor.diagnose(environ=self.environ)
+        self.assertEqual(diagnosis["config"]["state"], "loaded")
+        self.assertEqual(self.source(diagnosis, "worktrees")["state"], "ready")
+        session = self.source(diagnosis, "statusline")
+        self.assertEqual(session["state"], "unconfigured")
+        self.assertIn("sources.statusline.payload", session["hint"])
+
     def test_a_source_waiting_on_a_provider_names_the_providers_list(self):
         diagnosis = doctor.diagnose(environ=self.environ)
         jobs = self.source(diagnosis, "jobs")

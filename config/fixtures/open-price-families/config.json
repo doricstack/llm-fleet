@@ -1,14 +1,26 @@
 {
   "sources": {
     "agents": {
+      "pricePeriods": {
+        "example": [{"from": "2028-02-29", "through": null, "rates": {"input": 1, "output": 2, "cacheRead": 0.1}}]
+      },
       "inputPricePerMTok": {
         "mythos-1": 2
       },
       "outputPricePerMTok": {
         "mythos-1": 8
       },
+      "cacheWrite30mPricePerMTok": {
+        "mythos-1": 3
+      },
+      "cacheWrite12hPricePerMTok": {
+        "mythos-1": 7
+      },
       "contextWindowTokens": {
         "mythos-1": 200000
+      },
+      "longPromptThresholdTokens": {
+        "mythos-1": 50000
       }
     }
   }

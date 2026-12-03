@@ -15,6 +15,7 @@ Run with: python3 tests/test_reader_rates.py -v
 """
 
 import copy
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -28,14 +29,17 @@ import urllib.request
 import paths  # noqa: F401  (puts the plugin root on the path)
 
 from config.loader import load_config
-from readers import rates
+from readers import agents, rates
 from readers.rate_cards import RateError
 
 
 CARDS = Path(__file__).resolve().parent / "fixtures" / "rate-cards"
 ANTHROPIC = "https://platform.claude.com/docs/en/about-claude/pricing.md"
 DEEPSEEK = "https://api-docs.deepseek.com/quick_start/pricing/"
-PAGES = {ANTHROPIC: "anthropic.md", DEEPSEEK: "deepseek.html"}
+OPENAI = "https://developers.openai.com/api/docs/pricing.md"
+GEMINI = "https://aistudio.google.com/docs/pricing.md"
+PAGES = {ANTHROPIC: "anthropic.md", DEEPSEEK: "deepseek.html",
+         OPENAI: "openai.md", GEMINI: "gemini.md"}
 NOW = 1_800_000_000.0
 DAY = 86400
 
@@ -100,6 +104,21 @@ class RatesTests(unittest.TestCase):
         self.assertEqual(rates.refresh(self.config, NOW + 1, fetcher=Fetcher()),
                          {"state": "fresh", "fetched": []})
 
+    def test_refresh_reports_an_unpublished_openai_tier_even_with_a_fresh_cache(self) -> None:
+        self.priced(Fetcher())
+        key = "demo-over-123"
+        self.config["sources"]["rates"]["cards"][key] = "openai " + OPENAI
+        for when, expected in ((NOW + 1, []), (NOW + DAY, sorted([ANTHROPIC, DEEPSEEK]))):
+            with self.subTest(when=when):
+                fetcher = Fetcher()
+                result = rates.refresh(self.config, when, fetcher=fetcher)
+                self.assertEqual(result["state"], "failed")
+                self.assertEqual(result["failed"], [key])
+                self.assertIn(key, result["reason"])
+                self.assertIn("long context tier", result["reason"])
+                self.assertEqual(result["fetched"], expected)
+                self.assertEqual(sorted(fetcher.calls), expected)
+
     def cache(self) -> dict:
         return json.loads((self.state / "records" / "rate-cards.json").read_text())
 
@@ -115,7 +134,181 @@ class RatesTests(unittest.TestCase):
         self.assertEqual(prices["outputPricePerMTok"]["deepseek-flash"], 1.2)
         self.assertEqual(prices["cacheReadPricePerMTok"]["deepseek-flash"], 0.006)
         self.assertEqual(self.cache()["cards"]["opus-5-5"]["rates"],
-                         {"input": 4.0, "cacheRead": 0.2, "output": 20.0})
+                         {"input": 4.0, "write5m": 5, "write1h": 8, "cacheRead": 0.2, "output": 20.0})
+
+    def test_named_prompt_tiers_and_cache_writes_survive_a_refresh(self) -> None:
+        models = ("haiku-5-5", "haiku-5-5-over-100000", "fable-5-2")
+        self.config["sources"]["rates"]["cards"] = dict.fromkeys(models, "anthropic " + ANTHROPIC)
+        fetcher = Fetcher()
+        # A changed live write price must reach the consumer independently of input.
+        fetcher.pages[ANTHROPIC] = fetcher.pages[ANTHROPIC].replace("$0.625 / MTok", "$0.75 / MTok", 1)
+        prices, info = self.priced(fetcher)
+        self.assertEqual(fetcher.calls, [ANTHROPIC])
+        fields = ("inputPricePerMTok", "cacheWrite5mPricePerMTok", "cacheWrite1hPricePerMTok",
+                  "cacheReadPricePerMTok", "outputPricePerMTok")
+        for model, expected in zip(models, ((0.1, 0.125, 0.2, 0.01, 0.5), (0.5, 0.75, 1, 0.05, 2.5),
+                                            (8, 10, 16, 0.2, 40))):
+            with self.subTest(model=model):
+                self.assertEqual(info[model]["state"], "live")
+                self.assertEqual(tuple(prices[field][model] for field in fields), expected)
+
+    def test_legacy_cached_rates_leave_both_writes_to_configured_multipliers(self) -> None:
+        model = "opus-5-5"
+        cache = {"cards": {model: {"checkedAt": NOW, "rates": {"input": 3, "cacheRead": 0, "output": 7}}}}
+        self.config["sources"]["rates"]["cards"] = {model: "anthropic " + ANTHROPIC}
+        records = self.state / "records"
+        records.mkdir()
+        (records / rates.CACHE_NAME).write_bytes(json.dumps(cache).encode("utf-8"))
+        prices, info = rates.priced(self.config, NOW)
+        self.assertEqual(info[model]["state"], "live")
+        self.assertEqual(prices["inputPricePerMTok"][model], 3)
+        for field in ("cacheWrite5mPricePerMTok", "cacheWrite1hPricePerMTok"):
+            self.assertNotIn(model, prices.get(field, {}))
+
+    def test_openai_refresh_keeps_the_two_published_write_lifetimes(self) -> None:
+        models = ("gpt-6.2-astra", "gpt-6.2-astra-over-272000")
+        self.config["sources"]["rates"]["cards"] = dict.fromkeys(models, "openai " + OPENAI)
+        fetcher = Fetcher()
+        fetcher.pages[OPENAI] = fetcher.pages[OPENAI].replace("$10.00 | $20.00", "$11.00 | $21.00", 1)
+        prices, info = self.priced(fetcher)
+        self.assertEqual(fetcher.calls, [OPENAI])
+        for model, expected in zip(models, [(11, 21), (20, 40)]):
+            self.assertEqual(info[model]["state"], "live")
+            self.assertEqual(tuple(prices[field][model] for field in
+                                   ("cacheWrite30mPricePerMTok", "cacheWrite12hPricePerMTok")), expected)
+
+    def test_gemini_cached_card_switches_on_the_published_date_without_a_fetch(self) -> None:
+        model = "gemini-3.8-flash"
+        self.config["sources"]["rates"]["cards"] = {model: "gemini " + GEMINI}
+        midnight = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        fields = ("inputPricePerMTok", "outputPricePerMTok", "cacheReadPricePerMTok")
+        fetcher = Fetcher()
+        before, _ = self.priced(fetcher, midnight - 1)
+        self.assertEqual(fetcher.calls, [GEMINI])
+        self.assertEqual(tuple(before[f][model] for f in fields), (.75, 3.75, .075))
+        after, info = rates.priced(self.config, midnight)
+        self.assertEqual(tuple(after[f][model] for f in fields), (1.5, 7.5, .15))
+        self.assertEqual(info[model], {"state": "live", "checkedAt": midnight - 1})
+
+    def test_fetched_flat_rate_replaces_gemini_starter_periods(self) -> None:
+        model = "gemini-3.8-flash"
+        url = "https://example.com/endpoints"
+        self.config["sources"]["rates"]["cards"] = {model: "openrouter " + url + " host=Example"}
+        endpoint = {"provider_name": "Example", "pricing": {
+            "prompt": "0.000002", "completion": "0.000004", "input_cache_read": "0.0000002"}}
+        fetcher = Fetcher(pages={url: json.dumps({"data": {"id": model, "endpoints": [endpoint]}})})
+        december = datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()
+        self.priced(fetcher, december)
+        usage = {"input": 1_000_000, "cacheRead": 0, "cacheWrite5m": 0, "cacheWrite1h": 0, "output": 0}
+        for when, state in ((december, "live"), (december + DAY, "cached")):
+            with self.subTest(state=state):
+                prices, info = rates.priced(self.config, when)
+                self.assertEqual(info[model]["state"], state)
+                self.assertEqual(agents.estimate_at_key(usage, model, prices, december, "openrouter"), 2)
+                self.assertEqual(prices["inputPricePerMTok"][model], 2)
+
+    def test_starter_switches_without_a_fetched_card(self) -> None:
+        model = "gemini-3.8-flash"
+        now = datetime(2027, 1, 2, tzinfo=timezone.utc).timestamp()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.config["sources"]["rates"]["enabled"] = enabled
+                prices, _ = rates.priced(self.config, now)
+                self.assertEqual([prices[rates.MAPS[f]][model] for f in ("input", "output", "cacheRead")],
+                                 [1.5, 7.5, .15])
+
+    def test_cached_period_survives_a_read_outside_its_published_dates(self) -> None:
+        model = "gemini-3.8-flash"
+        self.config["sources"]["rates"]["cards"] = {model: "gemini " + GEMINI}
+        midnight = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        fetcher = Fetcher()
+        fetcher.pages[GEMINI] = fetcher.pages[GEMINI].replace("January 1, 2027", "January 3, 2027")
+        fetcher.pages[GEMINI] = fetcher.pages[GEMINI].replace("$0.75 through", "$0.80 through")
+        self.priced(fetcher, midnight - 1)
+        prices, info = rates.priced(self.config, midnight)
+        self.assertNotIn(model, prices["inputPricePerMTok"])
+        self.assertIn(model, info[model]["reason"])
+        self.assertEqual(rates.request_rate(prices, model, midnight - 1)["input"], .80)
+        with self.assertRaisesRegex(RateError, model + ".*timestamp"):
+            rates.request_rate(prices, model, None)
+
+    def test_first_refresh_in_a_gap_keeps_prices_for_earlier_requests(self) -> None:
+        model = "gemini-3.8-flash"
+        self.config["sources"]["rates"]["cards"] = {model: "gemini " + GEMINI}
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        fetcher = Fetcher()
+        fetcher.pages[GEMINI] = fetcher.pages[GEMINI].replace("January 1, 2027", "January 3, 2027")
+        prices, info = self.priced(fetcher, now)
+        self.assertEqual(info[model]["state"], "unpriced")
+        self.assertEqual(rates.request_rate(prices, model, now - 1)["input"], .75)
+        self.assertFalse(rates.due(self.config, now))
+
+    def test_malformed_cached_schedule_and_changed_gemini_alias_need_refresh(self) -> None:
+        model = "gemini-3.8-flash"
+        cards = {model: "gemini " + GEMINI}
+        self.config["sources"]["rates"]["cards"] = cards
+        self.priced(Fetcher())
+        cards[model] += " model=gemini-3.5-flash-lite"
+        self.assertTrue(rates.due(self.config, NOW))
+        prices, _ = self.priced(Fetcher())
+        self.assertEqual(prices["inputPricePerMTok"][model], .3)
+        path = self.state / rates.RECORDS / rates.CACHE_NAME
+        cache = json.loads(path.read_bytes())
+        cache["cards"][model]["schedule"] = [{}]
+        path.write_bytes(json.dumps(cache).encode())
+        self.assertTrue(rates.due(self.config, NOW))
+
+    def test_openai_refresh_uses_the_key_tier_and_discards_old_unproven_rows(self) -> None:
+        model = "gpt-6.2-astra"
+        key = model + "-over-272000"
+        self.config["sources"]["rates"]["cards"] = {key: "openai " + OPENAI + " model=" + model}
+        folder = self.state / rates.RECORDS
+        folder.mkdir()
+        old = {"rates": {"input": 8, "output": 40, "cacheRead": .4, "write30m": 10, "write12h": 20},
+               "checkedAt": NOW}
+        (folder / rates.CACHE_NAME).write_bytes(json.dumps({"cards": {key: old}}).encode())
+        fetcher = Fetcher()
+        prices, info = self.priced(fetcher, NOW + 1)
+        self.assertEqual(fetcher.calls, [OPENAI])
+        self.assertEqual(info[key]["state"], "live")
+        self.assertEqual([prices[rates.MAPS[f]][key] for f in ("input", "output", "cacheRead")],
+                         [16, 60, .8])
+
+    def test_refreshing_other_cards_preserves_a_removed_gemini_schedule(self) -> None:
+        model = "gemini-3.8-flash"
+        cards = self.config["sources"]["rates"]["cards"]
+        cards[model] = "gemini " + GEMINI
+        midnight = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        self.priced(Fetcher(), midnight - 1)
+        spec = cards.pop(model)
+        self.priced(Fetcher(), midnight + DAY)
+        cards[model] = spec
+        prices, info = rates.priced(self.config, midnight + DAY)
+        self.assertEqual(info[model]["state"], "cached")
+        self.assertEqual(prices["inputPricePerMTok"][model], 1.5)
+
+    def test_old_first_row_haiku_cache_is_discarded_until_refresh(self) -> None:
+        models = ("haiku-5-5", "haiku-5-5-over-100000")
+        self.config["sources"]["rates"]["cards"] = dict.fromkeys(models, "anthropic " + ANTHROPIC)
+        records = self.state / "records"
+        records.mkdir()
+        wrong = ({"input": 0.5, "cacheRead": 0.05, "output": 2.5},
+                 {"input": 0.1, "cacheRead": 0.01, "output": 0.5})
+        cache = {key: {"checkedAt": NOW, "rates": row} for key, row in zip(models, wrong)}
+        (records / rates.CACHE_NAME).write_bytes(json.dumps({"cards": cache}).encode("utf-8"))
+        prices, info = rates.priced(self.config, NOW)
+        self.assertEqual([info[k]["state"] for k in models], ["table", "table"])
+        self.assertEqual([prices["inputPricePerMTok"][k] for k in models], [0.1, 0.5])
+        self.assertTrue(rates.due(self.config, NOW))
+        prices, info = self.priced(Fetcher())
+        self.assertEqual([info[k]["state"] for k in models], ["live", "live"])
+        self.assertFalse(rates.due(self.config, NOW))
+
+    def test_one_cached_write_without_its_pair_refuses_the_damaged_rate(self) -> None:
+        for field in ("write5m", "write1h"):
+            row = {"input": 1, "output": 5, "cacheRead": 0.1, field: 2}
+            with self.subTest(field=field):
+                self.assertIsNone(rates.kept_rate({"checkedAt": NOW, "rates": row}))
 
     def test_the_resolved_configuration_is_not_changed(self) -> None:
         before = copy.deepcopy(self.config)
@@ -175,7 +368,11 @@ class RatesTests(unittest.TestCase):
         self.assertEqual(info["opus-5-5"], {"state": "table", "checkedAt": None,
                                             "reason": "live rates are switched off"})
         self.assertFalse((self.state / "records").exists())
-        self.assertEqual(prices, self.config["sources"]["agents"] | {"rateCards": info})
+        expected = copy.deepcopy(self.config["sources"]["agents"])
+        for field, value in {"input": 1.5, "output": 7.5, "cacheRead": .15}.items():
+            expected[rates.MAPS[field]]["gemini-3.8-flash"] = value
+        self.assertEqual(prices, expected | {"rateCards": info,
+                                              "rateCardSpecs": self.config["sources"]["rates"]["cards"]})
 
     def test_no_state_folder_fetches_nothing(self) -> None:
         self.config["stateDir"] = None
@@ -207,20 +404,17 @@ class RatesTests(unittest.TestCase):
         self.assertFalse(lock.exists())
 
     def test_a_page_that_breaks_its_parser_is_a_failed_try_that_waits(self) -> None:
-        # A table row shorter than its header makes the parser raise something
-        # other than a refusal. The run still keeps every other card and records
-        # this one as tried, so the next read does not fetch every page again.
-        lines = (CARDS / "anthropic.md").read_text(encoding="utf-8").split("\n")
-        row = next(index for index, line in enumerate(lines)
-                   if line.startswith("| Claude Opus 5.5 "))
-        lines[row] = "| Claude Opus 5.5 | $4 / MTok |"
-        pages = dict(Fetcher().pages, **{ANTHROPIC: "\n".join(lines)})
+        # The endpoints page supplies a number where its pricing object belongs.
+        url = "https://example.com/endpoints"
+        self.config["sources"]["rates"]["cards"]["opus-5-5"] = "openrouter " + url + " host=Example"
+        broken = {"id": "opus-5-5", "endpoints": [{"provider_name": "Example", "pricing": 1}]}
+        pages = dict(Fetcher().pages, **{url: json.dumps({"data": broken})})
         result = rates.refresh(self.config, NOW, fetcher=Fetcher(pages=pages))
         self.assertEqual(result["state"], "ready")
         _, info = rates.priced(self.config, NOW)
         self.assertEqual(info["deepseek-flash"]["state"], "live")
         self.assertEqual(info["opus-5-5"]["state"], "table")
-        self.assertIn("IndexError", info["opus-5-5"]["reason"])
+        self.assertIn("AttributeError", info["opus-5-5"]["reason"])
         self.assertFalse(rates.due(self.config, NOW + 60))
 
     def test_a_cache_that_cannot_be_written_holds_off_the_next_refresh(self) -> None:
@@ -407,12 +601,18 @@ class LiveCardTests(unittest.TestCase):
     def test_every_shipped_card_prices_its_model_today(self) -> None:
         config = load_config(None, environ={"HOME": tempfile.gettempdir()})
         cards = config["sources"]["rates"]["cards"]
+        pages = {}
+        self.assertIn("openai " + OPENAI, cards.values())
+        self.assertIn("gemini " + GEMINI, cards.values())
         failures = {}
         for generation, spec in cards.items():
             card = rates.card(generation, spec)
             try:
-                page = rates.fetch(card["url"], 10, config["limits"]["rateCardBytes"])
-                found = rates.rate_cards.parse(card["parser"], page, card["model"], card["host"])
+                if card["url"] not in pages:
+                    pages[card["url"]] = rates.fetch(card["url"], 10, config["limits"]["rateCardBytes"])
+                page = pages[card["url"]]
+                found = rates.rate_cards.parse(card["parser"], page, card["model"], card["host"],
+                                              generation=generation)
                 self.assertTrue(found)
             except RateError as exc:
                 failures[generation] = str(exc)

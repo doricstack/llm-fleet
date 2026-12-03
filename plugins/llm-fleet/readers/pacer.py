@@ -9,13 +9,23 @@ reader never looks at the locks itself: it runs the configured command with
 output, so it is bounded in time and bytes, every field is checked, and text
 is cut before it is drawn.
 
+A held slot can also be wedged: the run it holds is gone, stopped, or has stood
+past what it declared. The status alone cannot say that, so while any slot is
+held this reader also runs the same command with `watch --json`, which
+classifies each held slot as finished, healthy, suspect or wedge and exits 1
+when it saw anything suspect. That exit is an answer, and its reading is
+attached to the slot. The look is an extra: a pacer too old to have the
+command, one that fails, overruns or prints something else leaves the status
+reading exactly as it was, because a missing liveness read is not a failed
+section.
+
 Pacer's first version records neither the callers waiting for a slot nor the
 runs that finished in its status. A field it did not send is reported as None,
 never as an empty list: nobody waiting and nobody counted are different
 answers.
 
-The only write is `--set on|off`, which runs the same command with `on` or
-`off` and then reads the status again.
+Pacer's watch command updates its watchdog state file. An explicit
+`--set on|off` runs the same command with `on` or `off` and reads status again.
 
 Run with: python3 plugins/llm-fleet/readers/pacer.py --config <path>
 """
@@ -25,12 +35,14 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, Queue
 import json
 import os
 import subprocess
 import sys
+from threading import Lock, Thread
 import time
-from typing import Any, Mapping
+from typing import Any, BinaryIO, Mapping
 
 if __package__ in (None, ""):
     import plugin_root  # noqa: F401  (puts the plugin root on the import path)
@@ -42,6 +54,13 @@ from readers.runtime import child_environment, cut, resolve_command
 
 SOURCE = "pacer"
 STATUS = ("status", "--json")
+# The watchdog's own reading of each held slot, asked for only while a slot is
+# held. It exits 1 when it saw anything suspect, and that report is its answer.
+WATCH = ("watch", "--json")
+WATCH_ACCEPTED = (0, 1)
+# The four ways the watchdog classifies a held slot. A word outside these is
+# another tool's, and grounding a row on it would say a state it never did.
+WATCH_STATES = frozenset({"finished", "healthy", "suspect", "wedge"})
 # How pacer says where its switch's answer came from.
 SWITCH_SOURCES = frozenset({"missing", "file", "corrupt", "env"})
 # A slot list longer than this is not a machine's slots; it is drawn as failed.
@@ -54,6 +73,9 @@ SAID_BYTES = 4096
 # How long the one call that reads a slot's folder is given. It answers from the
 # kernel's process table, so a call that takes longer is a machine in trouble.
 ROOT_SECONDS = 3.0
+# A stalled mount can hold a filesystem call past a read's deadline. The first
+# read installs its lock, shared by every subsequent read in this process.
+_PROJECT_LOCKS = {}
 
 
 def _source(config: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -90,8 +112,9 @@ def _whole(value: Any) -> int | None:
 
 
 def _seconds(value: Any) -> float | None:
-    """A non-negative number of seconds, or None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+    """A finite, non-negative number of seconds, or None."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 <= value <= sys.float_info.max):
         return None
     return float(value)
 
@@ -106,20 +129,24 @@ def _moment(value: Any) -> float | None:
         return None
     try:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return moment.timestamp() if moment.tzinfo is not None else None
+    except (OverflowError, OSError, ValueError):
+        # A moment the parser or the platform cannot place is no time at all,
+        # and a reader must not crash on a figure the tool itself wrote.
         return None
-    return moment.timestamp() if moment.tzinfo is not None else None
 
 
-def _roots(document: Mapping[str, Any],
-           environment: Mapping[str, str]) -> dict[int, Path]:
+def _roots(document: Mapping[str, Any], environment: Mapping[str, str],
+           seconds: float = ROOT_SECONDS, *, max_bytes: int) -> dict[int, Path]:
     """The folder each busy slot's run started in, by pid.
 
     Pacer publishes the folder's name only, so the folder is read from the
     process itself, one bounded lsof call for every pid at once, through the
     same reader the load section uses. A holder pacer already names a folder
     for is taken as written. A platform without lsof answers nothing, and a
-    slot then shows no project rather than a guess.
+    slot then shows no project rather than a guess. `seconds` is the bound on
+    that one call; the default is the kernel-lookup bound production uses, and
+    a test on a loaded machine may give it more room.
     """
     held: dict[int, Path] = {}
     wanted: list[int] = []
@@ -137,8 +164,8 @@ def _roots(document: Mapping[str, Any],
             held[pid] = Path(named.strip())
         else:
             wanted.append(pid)
-    if wanted:
-        for pid, directory in working_directories(wanted, environment, ROOT_SECONDS).items():
+    if wanted and seconds > 0:
+        for pid, directory in working_directories(wanted, environment, seconds, max_bytes).items():
             held.setdefault(pid, directory)
     return held
 
@@ -155,7 +182,45 @@ def _project(pid: int | None, roots: Mapping[int, Path]) -> str | None:
     return directory.name or None
 
 
-def _slot(entry: Any, limit: int, roots: Mapping[int, str]) -> dict[str, Any] | None:
+def _projects(roots: Mapping[int, Path], deadline: float) -> dict[int, str | None]:
+    """Return the project names the filesystem supplied before the shared deadline."""
+    if not roots or time.monotonic() >= deadline:
+        return {}
+    # Two simultaneous first reads both receive the lock setdefault kept.
+    guard = _PROJECT_LOCKS.setdefault(SOURCE, Lock())
+    if not guard.acquire(timeout=max(0, deadline - time.monotonic())):
+        return {}
+    answers: Queue[tuple[int, str | None]] = Queue()
+
+    def probe() -> None:
+        try:
+            for pid in roots:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    name = _project(pid, roots)
+                except (OSError, ValueError, RuntimeError):
+                    name = None
+                answers.put((pid, name))
+        finally:
+            guard.release()
+
+    try:
+        Thread(target=probe, daemon=True).start()
+    except RuntimeError:
+        guard.release()
+        return {}
+    found = {}
+    for _ in roots:
+        try:
+            pid, name = answers.get(timeout=max(0, deadline - time.monotonic()))
+        except Empty:
+            break
+        found[pid] = name
+    return found
+
+
+def _slot(entry: Any, limit: int) -> dict[str, Any] | None:
     """One slot, or None when it carries no number or no busy flag.
 
     The holder is the text pacer wrote into the lock file, and the lock, not the
@@ -172,9 +237,9 @@ def _slot(entry: Any, limit: int, roots: Mapping[int, str]) -> dict[str, Any] | 
     holder = holder if isinstance(holder, Mapping) else {}
     pid = _count(holder.get("pid"))
     return {"slot": number, "busy": busy, "pid": pid,
-            "name": cut(entry.get("name"), 24),
+            "name": cut(entry.get("name"), limit),
             "repo": cut(holder.get("repo"), limit),
-            "project": cut(_project(pid, roots), limit),
+            "project": None,
             "startedAt": _moment(holder.get("started_at"))}
 
 
@@ -189,12 +254,13 @@ def _waiting(value: Any, limit: int) -> list[dict[str, Any]] | None:
         since = _moment(entry.get("since"))
         if since is None:
             continue
-        callers.append({"pid": _count(entry.get("pid")), "repo": cut(entry.get("repo"), limit),
+        callers.append({"pid": _count(entry.get("pid")),
+                        "repo": cut(entry.get("repo"), limit),
                         "since": since})
     return callers
 
 
-def _recent(value: Any, limit: int) -> list[dict[str, Any]] | None:
+def _recent(value: Any, limit: int, reason_limit: int) -> list[dict[str, Any]] | None:
     """The runs that finished, newest first, or None when pacer did not say.
 
     A record without its time or its exit code is dropped: an exit nobody wrote
@@ -214,7 +280,8 @@ def _recent(value: Any, limit: int) -> list[dict[str, Any]] | None:
                      "waitSeconds": _seconds(entry.get("wait_s")),
                      "runSeconds": _seconds(entry.get("run_s")),
                      "exit": code, "slot": _count(entry.get("slot")),
-                     "mode": cut(entry.get("mode"), 24), "reason": cut(entry.get("reason"), limit)})
+                     "mode": cut(entry.get("mode"), 24),
+                     "reason": cut(entry.get("reason"), reason_limit)})
     return runs
 
 
@@ -238,8 +305,7 @@ def _outside(value: Any, limit: int) -> list[dict[str, Any]] | None:
     return processes
 
 
-def parse_status(document: Any, limit: int,
-                 environment: Mapping[str, str] | None = None) -> dict[str, Any]:
+def parse_status(document: Any, limit: int, *, reason_limit: int) -> dict[str, Any]:
     """Pacer's status as the pane reads it, or a failed document naming what is wrong."""
     if not isinstance(document, Mapping):
         return _empty("failed", "the status is not an object")
@@ -247,7 +313,7 @@ def parse_status(document: Any, limit: int,
     # reason: read as a status it would say only that the switch is missing.
     refused = document.get("error")
     if isinstance(refused, str) and refused.strip():
-        return _empty("failed", cut(refused, limit))
+        return _empty("failed", cut(refused, reason_limit))
     enabled = document.get("enabled")
     if not isinstance(enabled, bool):
         return _empty("failed", "the status has no enabled switch")
@@ -259,8 +325,7 @@ def parse_status(document: Any, limit: int,
     listed = document.get("slots")
     if not isinstance(listed, list) or len(listed) > MAX_SLOTS:
         return _empty("failed", "the status has no slots list")
-    roots = _roots(document, environment)
-    slots = [slot for slot in (_slot(entry, limit, roots) for entry in listed)
+    slots = [slot for slot in (_slot(entry, limit) for entry in listed)
              if slot is not None]
     # A slot dropped or never listed would be counted as free in "N of M busy".
     if len(slots) != len(listed):
@@ -268,11 +333,13 @@ def parse_status(document: Any, limit: int,
     if len(slots) != count:
         return _empty("failed", "the status lists {0} of {1} slots".format(len(slots), count))
     source = document.get("source")
+    if not isinstance(source, str):
+        source = None
     version = document.get("version")
     return {
         "state": "ready", "enabled": enabled,
         "switchSource": source if source in SWITCH_SOURCES else None,
-        "reason": cut(document.get("reason"), limit),
+        "reason": cut(document.get("reason"), reason_limit),
         "version": _count(version),
         "slotCount": count,
         "workersPerRun": _count(settings.get("workers_per_run")),
@@ -280,13 +347,74 @@ def parse_status(document: Any, limit: int,
         "nice": _whole(settings.get("nice")),
         "slots": sorted(slots, key=lambda slot: slot["slot"]),
         "waiting": _waiting(document.get("waiting"), limit),
-        "recent": _recent(document.get("recent"), limit),
-        "outside": _outside(document.get("outside"), limit),
+        "recent": _recent(document.get("recent"), limit, reason_limit),
+        "outside": _outside(document.get("outside"), reason_limit),
         "outsideCount": _count(document.get("outside_count")),
         "outsideCpu": _seconds(document.get("outside_cpu")),
         "outsideRssKb": _count(document.get("outside_rss_kb")),
         "errors": [],
     }
+
+
+def parse_watch(document: Any, limit: int) -> dict[tuple[int, int, float], dict[str, Any]]:
+    """The watchdog's readings by slot, holder PID, and holder start time.
+
+    The look is an extra on top of the status, never the status itself, so a
+    document that is not one is dropped rather than failing the section: a pacer
+    from before the watchdog answers a usage error, and one that failed on the
+    way prints something that is not this object. An entry without a number or
+    with an unknown state or missing holder identity is dropped alone.
+    """
+    if not isinstance(document, Mapping):
+        return {}
+    listed = document.get("slots")
+    if not isinstance(listed, list) or len(listed) > MAX_SLOTS:
+        return {}
+    readings: dict[tuple[int, int, float], dict[str, Any]] = {}
+    for entry in listed:
+        if not isinstance(entry, Mapping):
+            continue
+        number = _count(entry.get("slot"))
+        state = entry.get("state")
+        if number is None or not isinstance(state, str) or state not in WATCH_STATES:
+            continue
+        holder = entry.get("holder")
+        if not isinstance(holder, Mapping):
+            continue
+        pid = _count(holder.get("pid"))
+        started_at = _moment(holder.get("started_at"))
+        if pid is None or started_at is None:
+            continue
+        readings[(number, pid, started_at)] = {
+            "state": state, "reason": cut(entry.get("reason"), limit),
+            "ageSeconds": _seconds(entry.get("age_s")),
+            "unchangedSeconds": _seconds(entry.get("persisted_s")),
+        }
+    return readings
+
+
+def attach_liveness(slots: list[dict[str, Any]], resolved: list[str],
+                    child: Mapping[str, str], seconds: float, max_bytes: int,
+                    limit: int) -> None:
+    """Attach the watchdog's reading to each held slot it named, in place.
+
+    Nothing is asked on a machine holding no slot: the answer would be a list of
+    finished slots, which the pane draws just as it draws no liveness at all.
+    Any failure of this look is silence, not an error, and it gets only what is
+    left of the read's one time limit after the status answered.
+    """
+    if not any(slot["busy"] for slot in slots):
+        return
+    output, reason = run_bounded_json([*resolved, *WATCH], child, seconds, max_bytes,
+                                      accepted=WATCH_ACCEPTED)
+    if reason is not None:
+        return
+    readings = parse_watch(output, limit)
+    for slot in slots:
+        identity = (slot["slot"], slot["pid"], slot["startedAt"])
+        reading = readings.get(identity)
+        if reading is not None:
+            slot["liveness"] = reading
 
 
 def _command(config: Mapping[str, Any], environ: Mapping[str, str]
@@ -305,27 +433,98 @@ def _command(config: Mapping[str, Any], environ: Mapping[str, str]
     return resolved, None
 
 
+def _read_status(config: Mapping[str, Any], resolved: list[str], child: Mapping[str, str],
+                 deadline: float, root_seconds: float) -> dict[str, Any]:
+    limits = config["limits"]
+    limit = int(limits["nameCharacters"])
+    reason_limit = int(limits["questionCharacters"])
+    max_bytes = int(limits["jobStateBytes"])
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _empty("failed", "its status did not answer in time")
+    output, reason = run_bounded_json([*resolved, *STATUS], child, remaining, max_bytes)
+    if reason is not None:
+        return _empty("failed", reason)
+    document = parse_status(output, limit, reason_limit=reason_limit)
+    if document["state"] != "ready":
+        return document
+    slots = document["slots"]
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        attach_liveness(slots, resolved, child, remaining, max_bytes, reason_limit)
+    roots = _roots(output, child, min(root_seconds, deadline - time.monotonic()), max_bytes=max_bytes)
+    projects = _projects(roots, deadline)
+    for slot in slots:
+        slot["project"] = cut(projects.get(slot["pid"]), limit)
+    return document
+
+
 def read_pacer(config: Mapping[str, Any], *,
                environ: Mapping[str, str] | None = None,
-               timeout: float | None = None) -> dict[str, Any]:
-    """What pacer says about its slots, or why nothing was read.
-
-    `timeout` replaces the configured command limit, for a read that shares its
-    time with a switch made just before it.
-    """
-    environment = dict(os.environ if environ is None else environ)
+               timeout: float | None = None,
+               root_seconds: float = ROOT_SECONDS) -> dict[str, Any]:
+    """Read status and liveness, then fill project names within the remaining time."""
+    seconds = float(config["timeouts"]["commandSeconds"]) if timeout is None else timeout
+    deadline = time.monotonic() + seconds
+    environment = os.environ if environ is None else environ
     child = child_environment(config["runtime"]["childEnvironment"], environment)
     resolved, refusal = _command(config, child)
     if refusal is not None:
         return refusal
     assert resolved is not None
-    limit = int(config["limits"]["questionCharacters"])
-    seconds = float(config["timeouts"]["commandSeconds"]) if timeout is None else timeout
-    output, reason = run_bounded_json([*resolved, *STATUS], child, seconds,
-                                      int(config["limits"]["jobStateBytes"]))
-    if reason is not None:
-        return _empty("failed", reason)
-    return parse_status(output, limit, environment)
+    return _read_status(config, resolved, child, deadline, root_seconds)
+
+
+def _diagnostic(stream: BinaryIO, result: Queue[bytes]) -> None:
+    """Drain one pipe without retaining more than the prefix of a switch diagnostic."""
+    prefix = bytearray()
+    try:
+        with stream:
+            while chunk := stream.read(16384):
+                prefix.extend(chunk[:SAID_BYTES - len(prefix)])
+    except OSError:
+        pass
+    result.put(bytes(prefix))
+
+
+def _last_bytes(stream: "Queue[bytes]", deadline: float) -> bytes:
+    """What a reader thread stored for a child that has ended, or nothing.
+
+    The child has exited, so a thread that has not stored its last bytes yet
+    will not be waited on past the deadline: a switch that wrote nothing has
+    nothing to report, and a missing diagnostic is no bytes, never a timeout.
+    """
+    try:
+        return stream.get(timeout=max(0, deadline - time.monotonic()))
+    except Empty:
+        return b""
+
+
+def _run_switch(argv: list[str], child: Mapping[str, str], deadline: float) -> str | None:
+    """Run the switch to completion and prefer its stderr when it refuses."""
+    try:
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL, env=dict(child), bufsize=0)
+    except OSError as caught:
+        return caught.strerror or type(caught).__name__
+    assert process.stdout is not None and process.stderr is not None
+    stdout: Queue[bytes] = Queue(maxsize=1)
+    stderr: Queue[bytes] = Queue(maxsize=1)
+    try:
+        for stream, result in ((process.stdout, stdout), (process.stderr, stderr)):
+            Thread(target=_diagnostic, args=(stream, result), daemon=True).start()
+        code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        error = _last_bytes(stderr, deadline)
+        output = _last_bytes(stdout, deadline)
+    except subprocess.TimeoutExpired:
+        return "the switch did not answer in time"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if code == 0:
+        return None
+    return cut((error or output).decode("utf-8", "replace"), 200) or "the switch refused it"
 
 
 def set_pacer(config: Mapping[str, Any], on: bool, *,
@@ -345,22 +544,11 @@ def set_pacer(config: Mapping[str, Any], on: bool, *,
     assert resolved is not None
     word = "on" if on else "off"
     seconds = float(config["timeouts"]["commandSeconds"])
-    started = time.monotonic()
-    try:
-        finished = subprocess.run([*resolved, word], capture_output=True, env=child,
-                                  stdin=subprocess.DEVNULL, timeout=seconds)
-    except subprocess.TimeoutExpired:
-        return _empty("failed", "the switch did not answer in time")
-    except OSError as caught:
-        return _empty("failed", caught.strerror or type(caught).__name__)
-    if finished.returncode != 0:
-        printed = finished.stderr or finished.stdout or b""
-        said = printed[:SAID_BYTES].decode("utf-8", errors="replace").strip()
-        return _empty("failed", cut(said, 200) or "the switch refused it")
-    remaining = seconds - (time.monotonic() - started)
-    if remaining <= 0:
-        return _empty("failed", "pacer switched {0}; its status did not answer in time".format(word))
-    answer = read_pacer(config, environ=environment, timeout=remaining)
+    deadline = time.monotonic() + seconds
+    reason = _run_switch([*resolved, word], child, deadline)
+    if reason is not None:
+        return _empty("failed", reason)
+    answer = _read_status(config, resolved, child, deadline, ROOT_SECONDS)
     if answer["state"] == "failed" and answer["errors"]:
         answer["errors"][0]["reason"] = "pacer switched {0}; {1}".format(
             word, answer["errors"][0]["reason"])

@@ -14,6 +14,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import subprocess
 import sys
 import time
 import unicodedata
@@ -23,6 +24,9 @@ from urllib.parse import unquote
 MANIFEST = ".fleet-export.json"
 LOCK = ".fleet-export.lock"
 IDENTITY = "owner-identity.txt"
+# A code indexer's local ignore file is kept outside the publication.
+TOOL_FILE = ".cbmignore"
+TOOL_IGNORE_RULE = "/.[Cc][Bb][Mm][Ii][Gg][Nn][Oo][Rr][Ee]"
 # The private checkout's own configuration and sections, kept beside the source
 # and never published: a path under it is refused like the identity inventory.
 PERSONAL = "personal"
@@ -58,7 +62,8 @@ class ExportError(ValueError):
 def safe_name(name: str) -> bool:
     parts = PurePosixPath(name).parts
     return bool(parts) and not name.startswith("/") and parts[0] != PERSONAL and all(
-        part not in ("..", ".git", MANIFEST, LOCK, IDENTITY) for part in parts
+        part not in ("..", ".git", MANIFEST, LOCK, IDENTITY)
+        and part.casefold() != TOOL_FILE for part in parts
     ) and "\\" not in name and all(ord(char) >= 32 for char in name)
 
 
@@ -215,13 +220,34 @@ def scan(name: str, value: str, patterns: list[re.Pattern[str]],
             raise ExportError("a private identity term matched an exported path or file")
 
 
+def run_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Read this tree's Git metadata without inheriting hooks' Git overrides."""
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith("GIT_")}
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "core.fsmonitor=false", *args],
+        env=environment, capture_output=True, check=False, timeout=10,
+    )
+
+
 def identity_terms(source: Path) -> list[str]:
     """Owner-specific strings to refuse, read from a file that is never exported.
 
     Absent means there are none to check; empty means the same, since a private
     inventory that is not filled in is not a reason to refuse an export.
     """
-    path = source / "public-export" / IDENTITY
+    inventory_name = Path("public-export") / IDENTITY
+    path = source / inventory_name
+    if not path.is_file() and (source / ".git").exists():
+        message = "could not locate the main Git worktree for the identity inventory"
+        try:
+            result = run_git(source, "rev-parse", "--git-common-dir")
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ExportError(message) from error
+        if result.returncode != 0 or not result.stdout.strip():
+            raise ExportError(message)
+        common = source / os.fsdecode(result.stdout.rstrip(b"\r\n"))
+        path = common.parent / inventory_name
     if not path.is_file():
         return []
     reject_link_ancestors(path)
@@ -265,6 +291,8 @@ def asset_digest(value: bytes) -> str:
 
 def prepare(source: Path) -> tuple[dict[str, str], dict[str, bytes],
                                    list[re.Pattern[str]], list[str]]:
+    terms = identity_terms(source)
+    print(f"Identity terms checked: {len(terms)}" + (" (none)" if not terms else ""))
     allow = lines(source / "public-export" / "allowlist.txt")
     if any(not safe_name(pattern) for pattern in allow):
         raise ExportError("unsafe allowlist path")
@@ -278,7 +306,6 @@ def prepare(source: Path) -> tuple[dict[str, str], dict[str, bytes],
             raise ExportError("unsafe asset path")
     patterns = [re.compile(pattern, re.IGNORECASE) for pattern in
                 lines(source / "public-export" / "denylist.txt")]
-    terms = identity_terms(source)
     candidates = inventory(source)
     selected: dict[str, str] = {}
     assets: dict[str, bytes] = {}
@@ -309,11 +336,42 @@ def prepare(source: Path) -> tuple[dict[str, str], dict[str, bytes],
     return dict(sorted(selected.items())), dict(sorted(assets.items())), patterns, terms
 
 
+def check_tool_index(destination: Path) -> None:
+    """Refuse a tool file already tracked or staged, even if its working copy is gone."""
+    try:
+        listing = run_git(destination, "ls-files", "-z", "--",
+                          ":(top,icase,literal)" + TOOL_FILE)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ExportError("could not check destination Git index") from error
+    if listing.returncode != 0:
+        raise ExportError("could not check destination Git index")
+    if listing.stdout:
+        raise ExportError("destination Git index contains the code indexer file")
+
+
+def inspect_tool_file(path: Path, patterns: list[re.Pattern[str]], terms: list[str]) -> None:
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ExportError("destination code indexer file is not a regular file")
+    if metadata.st_nlink != 1:
+        raise ExportError("destination code indexer file has multiple hard links")
+    scan(path.name, text_file(path), patterns, terms)
+
+
 def previous_tree(destination: Path, selected: dict[str, str],
-                  assets: dict[str, bytes]) -> dict[str, str]:
+                  assets: dict[str, bytes], patterns: list[re.Pattern[str]],
+                  terms: list[str]) -> dict[str, str]:
     candidates = inventory(destination)
     candidates.pop(LOCK, None)
     manifest = candidates.pop(MANIFEST, None)
+    git_checkout = (destination / ".git").exists()
+    if git_checkout:
+        check_tool_index(destination)
+    tool_files = [path for path in destination.iterdir() if path.name.casefold() == TOOL_FILE] \
+        if destination.is_dir() else []
+    for path in tool_files:
+        inspect_tool_file(path, patterns, terms)
+        candidates.pop(path.name, None)
     old_names: set[str] = set()
     old_assets: set[str] = set()
     if manifest is not None:
@@ -332,10 +390,14 @@ def previous_tree(destination: Path, selected: dict[str, str],
         ):
             raise ExportError("unsafe export manifest")
         old_assets = set(binaries)
-    elif candidates:
+    elif candidates or (tool_files and not git_checkout):
         raise ExportError("destination is not empty or exporter-owned")
     if set(candidates) - old_names:
         raise ExportError("destination contains unmanaged files")
+    # Keep the tool file out of staging even if Git is initialized after export.
+    # The last ignore rule takes precedence over earlier patterns.
+    if tool_files and selected.get(".gitignore", "").splitlines()[-1:] != [TOOL_IGNORE_RULE]:
+        raise ExportError("exported .gitignore must exclude the code indexer file")
     # Reject every output symlink, including directories with no selected child.
     for directory, dirs, _ in os.walk(destination, followlinks=False):
         if Path(directory) == destination:
@@ -412,7 +474,7 @@ def export(source: Path, destination: Path, dry_run: bool) -> None:
     if source == destination or source in destination.parents or destination in source.parents:
         raise ExportError("source and destination must be separate, non-nested trees")
     selected, assets, patterns, terms = prepare(source)
-    previous = previous_tree(destination, selected, assets)
+    previous = previous_tree(destination, selected, assets, patterns, terms)
     print_plan(selected, assets, previous, patterns, terms)
     if dry_run:
         return

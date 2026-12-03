@@ -11,8 +11,10 @@ the machine on the previous build.
 This script closes that gap. It reads this tree's version, reads the installed
 record in every home it is pointed at, and either reports the drift or runs the
 host's own update for each stale home and reads the record again to prove it
-took. A home that has never installed the plugin is reported as absent and is
-not a failure: nothing is stale there.
+took. One key can hold an install per scope, and a project-scope copy is only
+resolved from that project's own folder, so every recorded scope is updated
+where it lives and read back on its own. A home that has never installed the
+plugin is reported as absent and is not a failure: nothing is stale there.
 
 Homes come from `--config-dir` (repeatable), or from every `~/.claude*`
 directory holding a `plugins/installed_plugins.json`. `--write` runs the
@@ -22,8 +24,11 @@ update; the default checks and exits non-zero on drift.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +38,8 @@ MANIFEST = ROOT / "plugins" / "llm-fleet" / ".claude-plugin" / "plugin.json"
 INSTALLED = Path("plugins") / "installed_plugins.json"
 # How long the host's own update may take before it is treated as not answering.
 UPDATE_TIMEOUT_SECONDS = 120
+PROJECT_SCOPES = ("project", "local")
+UPDATE_SCOPES = ("user", *PROJECT_SCOPES, "managed")
 
 
 def manifest() -> tuple[str, str]:
@@ -41,8 +48,30 @@ def manifest() -> tuple[str, str]:
     return str(document["name"]), str(document["version"])
 
 
-def installed_entries(home: Path, name: str) -> list[tuple[str, str]]:
-    """Every `<name>@<marketplace>` this home records, with the version it holds."""
+@dataclass(frozen=True)
+class Record:
+    """One install a home records, and the scope it was installed for.
+
+    A key can hold more than one install, one per scope. A project-scope copy is
+    resolved from that project's own folder, so an update asked for anywhere else
+    leaves it exactly where it was: the scope is part of the record, not a detail
+    to drop while reading.
+    """
+
+    identifier: str
+    version: str
+    scope: str
+    project: str | None
+
+    def label(self) -> str:
+        """How a line names this install: the identifier, and its project folder."""
+        if self.scope in PROJECT_SCOPES and self.project:
+            return self.identifier + " (" + self.scope + " " + self.project + ")"
+        return self.identifier
+
+
+def installed_entries(home: Path, name: str) -> list[Record]:
+    """Every `<name>@<marketplace>` this home records, with its version and scope."""
     path = home / INSTALLED
     if not path.is_file():
         return []
@@ -65,14 +94,28 @@ def installed_entries(home: Path, name: str) -> list[tuple[str, str]]:
         for record in records:
             if not isinstance(record, dict):
                 continue
-            found.append((key, str(record.get("version", ""))))
+            scope = record.get("scope")
+            project = record.get("projectPath")
+            found.append(Record(
+                key, str(record.get("version", "")),
+                scope if isinstance(scope, str) else "",
+                project if isinstance(project, str) and project else None))
     return found
+
+
+def held_version(records: list[Record], wanted: Record) -> str:
+    """What the record for this identifier and scope holds after a repair."""
+    for record in records:
+        if (record.identifier == wanted.identifier and record.scope == wanted.scope
+                and record.project == wanted.project):
+            return record.version
+    return ""
 
 
 def homes_named(options: argparse.Namespace) -> list[Path]:
     """The homes to check, each once, in the order they were named or found."""
     if options.config_dir:
-        return [Path(value).expanduser() for value in options.config_dir]
+        return [Path(value).expanduser().resolve() for value in options.config_dir]
     found = []
     for child in sorted(Path.home().glob(".claude*")):
         # A home that turns the plugin on but never fetched it holds settings and
@@ -152,14 +195,20 @@ def auto_updates(home: Path, marketplace: str) -> bool | None:
     return setting(home / INSTALLED.parent / "known_marketplaces.json", marketplace)
 
 
-def run_update(claude: str, claude_args: list[str], home: Path,
-               words: list[str]) -> tuple[bool, str]:
-    """Ask the host to do one thing in one home, and say whether it did."""
+def run_update(claude: str | None, claude_args: list[str], home: Path,
+               words: list[str], where: Path | None = None) -> tuple[bool, str]:
+    """Ask the host to do one thing in one home, and say whether it did.
+
+    A project or local install is only reachable from that record's own folder.
+    """
+    if claude is None:
+        return False, "The host executable was not found in the caller's environment."
     environment = dict(os.environ)
     environment["CLAUDE_CONFIG_DIR"] = str(home)
     try:
         result = subprocess.run([claude, *claude_args, *words],
                                 capture_output=True, text=True, env=environment,
+                                cwd=str(where) if where else None,
                                 timeout=UPDATE_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, str(error)
@@ -186,13 +235,21 @@ def main(argv: list[str] | None = None) -> int:
 
     name, version = manifest()
     homes = homes_named(options)
-    stale: list[tuple[Path, str, str]] = []
+    executable = shutil.which(options.claude)
+    claude = os.path.abspath(executable) if executable is not None else None
+    claude_args = []
+    for argument in options.claude_arg:
+        path = Path(argument)
+        claude_args.append(str(path.absolute()) if argument and not path.is_absolute()
+                           and path.exists() else argument)
+    stale: list[tuple[Path, Record, Path | None]] = []
     absent: list[Path] = []
     missing: list[tuple[Path, str, str | None]] = []
     auto_off: list[tuple[Path, str]] = []
+    failures: list[tuple[Path, str, str]] = []
     for home in homes:
         entries = installed_entries(home, name)
-        recorded = {identifier for identifier, _held in entries}
+        recorded = {entry.identifier for entry in entries}
         # Turned on in settings and absent from this home is a session with no
         # plugin: the enabled flag alone fetches nothing, so the fix is an
         # install here, not an update.
@@ -204,12 +261,26 @@ def main(argv: list[str] | None = None) -> int:
         if not entries:
             absent.append(home)
             continue
-        for identifier, held in entries:
-            if held == version:
-                print(str(home) + ": " + identifier + " at " + held + ", current")
+        for entry in entries:
+            where = None
+            if entry.scope in PROJECT_SCOPES:
+                where = Path(entry.project).expanduser() if entry.project else None
+                if where is None or not where.is_dir():
+                    reason = ("the recorded project folder no longer exists: "
+                              + (entry.project or "(no folder recorded)"))
+                    if where is not None:
+                        command = shlex.join(["claude", "plugin", "uninstall", entry.identifier,
+                                              "--scope", entry.scope, "--keep-data"])
+                        reason += ("; restore the folder and from that folder run `"
+                                   + "CLAUDE_CONFIG_DIR=" + shlex.quote(str(home))
+                                   + " " + command + "`")
+                    failures.append((home, entry.label(), reason))
+                    continue
+            if entry.version == version:
+                print(str(home) + ": " + entry.label() + " at " + entry.version + ", current")
             else:
-                stale.append((home, identifier, held or "an unstated version"))
-            marketplace = identifier.split("@", 1)[1] if "@" in identifier else ""
+                stale.append((home, entry, where))
+            marketplace = entry.identifier.split("@", 1)[1] if "@" in entry.identifier else ""
             if marketplace and auto_updates(home, marketplace) is not True:
                 auto_off.append((home, marketplace))
     # A home that leaves auto-update off stays current only until the next
@@ -235,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(str(len(absent)) + " other home"
                   + ("" if len(absent) == 1 else "s") + " have not installed " + name)
-    if not stale and not missing:
+    if not stale and not missing and not failures:
         if len(absent) == len(homes):
             print("No home has installed " + name + "; nothing to check.")
         else:
@@ -246,22 +317,25 @@ def main(argv: list[str] | None = None) -> int:
         for home, identifier, _source in missing:
             print(str(home) + ": " + identifier + " is enabled and not installed here,"
                   " so a session in this home loads nothing", file=sys.stderr)
-        for home, identifier, held in stale:
-            print(str(home) + ": " + identifier + " holds " + held
+        for home, entry, _where in stale:
+            print(str(home) + ": " + entry.label() + " holds "
+                  + (entry.version or "an unstated version")
                   + ", this tree is " + version, file=sys.stderr)
-        print("Run `make host-update` to install it where it is missing and bring"
-              " each home up to " + version + ", then restart the sessions that need it.",
-              file=sys.stderr)
+        for home, identifier, reason in failures:
+            print(str(home) + ": " + identifier + ": " + reason, file=sys.stderr)
+        if stale or missing:
+            print("Run `make host-update` to install it where it is missing and bring"
+                  " each home up to " + version + ", then restart the sessions that need it.",
+                  file=sys.stderr)
         return 1
 
-    failures = []
     for home, identifier, source in missing:
         marketplace = identifier.split("@", 1)[1] if "@" in identifier else ""
         if marketplace and source:
             # `plugin marketplace add` rather than a bare `marketplace add`: the
             # host's command tree has no top-level marketplace, and an
             # already-added source answers success, so a failure here is real.
-            added, output = run_update(options.claude, options.claude_arg, home,
+            added, output = run_update(claude, claude_args, home,
                                        ["plugin", "marketplace", "add", source])
             if output:
                 print(output)
@@ -269,26 +343,33 @@ def main(argv: list[str] | None = None) -> int:
                 failures.append((home, identifier,
                                  "the host's marketplace add exited unsatisfied"))
                 continue
-        ok, output = run_update(options.claude, options.claude_arg, home,
+        ok, output = run_update(claude, claude_args, home,
                                 ["plugin", "install", identifier])
         if output:
             print(output)
         if not ok:
             failures.append((home, identifier, "the host's install exited unsatisfied"))
             continue
-        if dict(installed_entries(home, name)).get(identifier, "") != version:
+        if not any(record.identifier == identifier and record.version == version
+                   for record in installed_entries(home, name)):
             failures.append((home, identifier, "the install left no record"))
-    for home, identifier, held in stale:
-        ok, output = run_update(options.claude, options.claude_arg, home,
-                                ["plugin", "update", identifier])
+    for home, entry, where in stale:
+        if entry.scope not in UPDATE_SCOPES:
+            failures.append((home, entry.label(), "the recorded scope cannot be updated: "
+                             + (entry.scope or "(missing)")))
+            continue
+        ok, output = run_update(claude, claude_args, home,
+                                ["plugin", "update", entry.identifier, "--scope", entry.scope],
+                                where)
         if output:
             print(output)
         if not ok:
-            failures.append((home, identifier, "the host's update exited unsatisfied"))
+            failures.append((home, entry.label(),
+                             "the host's update exited unsatisfied"))
             continue
-        again = dict(installed_entries(home, name)).get(identifier, "")
+        again = held_version(installed_entries(home, name), entry)
         if again != version:
-            failures.append((home, identifier,
+            failures.append((home, entry.label(),
                              "the record still holds " + (again or "no version")))
     if failures:
         for home, identifier, reason in failures:

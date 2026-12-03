@@ -20,6 +20,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 # The plugin's modules import one another from the plugin root, which is the
@@ -30,6 +31,7 @@ if str(PLUGIN) not in sys.path:
 
 from config.loader import ConfigError, load_config  # noqa: E402
 from readers.host import read_statusline  # noqa: E402
+from readers.rates import priced  # noqa: E402
 from readers.transcript import read_transcript  # noqa: E402
 
 RUNNER = ROOT / "components" / "statusline-run.ts"
@@ -130,16 +132,18 @@ def build_request(config: dict, payload: bytes, recorded: bool,
                   home: Path, width: int, sample: Path) -> tuple[dict, bool]:
     """The request the renderer takes, and whether the payload was recorded."""
     from io import BytesIO
-    document = read_statusline(BytesIO(payload), max_bytes=config["limits"]["hostPayloadBytes"])
+    document = read_statusline(BytesIO(payload), max_bytes=config["limits"]["hostPayloadBytes"],
+                               name_limit=config["limits"]["nameCharacters"])
     raw = json.loads(payload.decode("utf-8")) if payload.strip() else {}
     limit = config["limits"]["hostPayloadBytes"]
-    prices = config["sources"]["agents"]
+    prices = priced(config, time.time())[0] if recorded else config["sources"]["agents"]
     source = transcript_path(raw, home) if recorded and raw else sample_transcript(sample)
     economics = read_transcript(source,
                                 max_bytes=max(limit, 8 * 1024 * 1024),
                                 model_id=(raw.get("model") or {}).get("id"), prices=prices)
     cwd = (raw.get("cwd") or "") if raw else ""
     request = {"host": document, "transcript": economics, "width": width,
+               "nameCharacters": config["limits"]["nameCharacters"],
                "project": project_of(cwd) if recorded else "llm-fleet-private",
                "branch": branch_of(Path(cwd).expanduser()) if recorded and cwd
                else "task/statusline-core"}

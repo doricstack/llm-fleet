@@ -2,6 +2,7 @@
   "sources": {
     "statusline": {
       "enabled": true,
+      "payload": "/fixture/runner/state/{session}/payload.json",
       "sessionCosts": "/fixture/runner/state/statusline",
       "spendSeconds": 7200
     }

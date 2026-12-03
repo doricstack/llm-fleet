@@ -13,8 +13,9 @@ script-public-export: ## Invoke public-export.py with PUBLIC_TREE and EXPORT_MOD
 script-check-doc-format: ## Invoke check-doc-format.py on this source tree
 	$(PYTHON) scripts/check-doc-format.py --root "$(ROOT)"
 
-script-typescript-suite: ## Invoke typescript-suite.py with the configured Node
-	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)"
+script-typescript-suite: ## Invoke typescript-suite.py with the configured Node and SUITE
+	@set -euo pipefail; test -n "$(SUITE)" || { echo 'Set SUITE to the TypeScript suite to run'; exit 2; }
+	$(PYTHON) scripts/typescript-suite.py --node "$(NODE)" --suite "$(SUITE)"
 
 script-host-drift: ## Invoke host-drift.py against the configured declaration
 	$(PYTHON) scripts/host-drift.py --declaration "$(HOST_DECLARATION)" $(if $(HOST_DECLARATION_MAY_BE_ABSENT),--allow-unavailable,)

@@ -23,11 +23,16 @@
  */
 
 import type { Color, Node } from "./host.js";
+import { ATTENTION_DEFAULTS, attentionItems, hisSkill, isOwnJob } from "./attention.js";
 import { chip } from "./cards.js";
 import { box, fit, pressable, text } from "./layout.js";
-import { mask } from "./mask.js";
+import { DEFAULT_NAME_CHARACTERS, mask } from "./mask.js";
 import { active, failedOutcomes, waiting, working } from "./pane.js";
-import type { Job, Snapshot } from "./state.js";
+import type { Snapshot } from "./state.js";
+
+// The item model lives in attention.ts so the band and the pane count one list.
+// The names this module exported before that split are kept for its callers.
+export { hisSkill, isOwnJob };
 
 /** The address of the band's switch, which is what a press comes back on. */
 export const BAND_TOGGLE = "fleet.band.toggle";
@@ -93,25 +98,9 @@ export type BandItem = {
 /** The figures the band states, or null when there is no reading to state them from. */
 export type BandCounts = { working: number; waiting: number; failed: number };
 
-/**
- * Whether a job is this session's own.
- *
- * A job's id is the head of its session's identifier, and a job may carry the
- * whole identifier too; either one matching is the same session.
- */
-export function isOwnJob(job: Job, sessionId: string): boolean {
-  if (!sessionId) {
-    return false;
-  }
-  if (job.session_id && job.session_id === sessionId) {
-    return true;
-  }
-  return job.id !== "" && sessionId.startsWith(job.id);
-}
-
 /** What a value says once anything secret in it is masked. */
 function said(value: string | null | undefined): string {
-  return mask(value ?? "").text;
+  return mask(value, DEFAULT_NAME_CHARACTERS).text;
 }
 
 /** What the band shows and keeps, as the reading carries it. */
@@ -123,7 +112,7 @@ export type BandConfig = {
 };
 
 /** The schema's defaults, for a reading that carries no band document or an unusable value. */
-export const BAND_DEFAULTS: BandConfig = { hiddenLimit: 200, waitingJobSeconds: 86_400 };
+export const BAND_DEFAULTS: BandConfig = ATTENTION_DEFAULTS;
 
 /** The band settings a reading carries, each one the default when it is not a whole number above nought. */
 export function bandConfigFrom(documents: unknown): BandConfig {
@@ -151,108 +140,18 @@ export function hiddenLimitFrom(documents: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : null;
 }
 
-/** Whether a finding is in the owner's own skills.
- *
- * A row under a plugin install, a synced copy or a built-in is other people's
- * code: the pane shows it and neither the band nor an alert interrupts for it.
- * A reading written before rows carried a scope is his, because there was
- * nothing else for it to be.
- */
-export function hisSkill(scope: string | undefined): boolean {
-  return scope === undefined || scope === "own";
-}
-
-/** What a new skill finding says on the band, and whether it is an error or a wait. */
-function skillItem(skill: Snapshot["skills"]["new"][number]): BandItem {  const key = "skill:" + skill.target + ":" + skill.verdict + ":" + skill.hash;
-  if (skill.verdict === "flagged") {
-    return { key, level: "error",
-             text: "Skill flagged: " + said(skill.name) + ", " + said(skill.issue) };
-  }
-  if (skill.verdict === "failed") {
-    return { key, level: "warning", text: "Skill scan could not finish: " + said(skill.name) };
-  }
-  return { key, level: "warning",
-           text: "Skill to read: " + said(skill.name) + ", " + said(skill.issue) };
-}
-
 /**
  * Everything in a reading that needs a person, worst first.
  *
- * A run pacer refused, a pull request whose checks fail and a newly flagged
- * skill are errors; a session waiting on its person, and a new skill finding to
- * read or a scan that could not finish, are waits. The key of each carries what makes it the same item next time, so
- * a dismissed item stays hidden until it changes: a session that waits a second
- * time is a new item.
- *
- * A job that blocked longer ago than `waitingJobSeconds` is parked rather than
- * waiting on its person now, so it is no item at all and the tab holds no level
- * for it; the age is read against `now`, or against the reading's own clock
- * without one. A job no read has dated is kept, since nothing shows it parked.
+ * The model lives in `attention.ts` so the band's count and the pane's inbox
+ * read one list. This wrapper keeps the band's published shape, which is the
+ * three fields it draws, for the tab and the band's own callers.
  */
 export function bandItems(snapshot: Snapshot, dismissed: readonly string[],
                           sessionId: string,
                           settings: BandConfig & { now?: number } = BAND_DEFAULTS): BandItem[] {
-  const hidden = new Set(dismissed);
-  const errors: BandItem[] = [];
-  const waits: BandItem[] = [];
-  const now = settings.now ?? snapshot.generated_at;
-  // A run pacer refused, and that alone. A command that failed inside a run
-  // already said so where it ran, and repeating it here is a line a person
-  // dismisses every time without learning anything; the run stays in the pane.
-  //
-  // A refusal is one item per repository and reason, however many times it
-  // repeats. Its key carries those two and never the time, so dismissing it
-  // once holds: a machine that refuses the same run all afternoon asks its
-  // person once, and says how many times it happened.
-  const refusals = new Map<string, { repo: string | null; reason: string | null;
-                                     count: number; at: number }>();
-  for (const run of snapshot.pacer?.recent ?? []) {
-    if (run.mode !== "refused") {
-      continue;
-    }
-    const key = "pacer:" + (run.repo ?? "") + ":" + (run.reason ?? "");
-    const held = refusals.get(key);
-    if (held === undefined) {
-      refusals.set(key, { repo: run.repo, reason: run.reason, count: 1, at: run.at });
-    } else {
-      held.count += 1;
-      held.at = Math.max(held.at, run.at);
-    }
-  }
-  const refused = [...refusals].sort((first, second) => second[1].at - first[1].at);
-  for (const [key, held] of refused) {
-    errors.push({ key, level: "error",
-                  text: "Pacer refused " + (held.count === 1 ? "a run" : held.count + " runs")
-                    + " in " + said(held.repo ?? "a repository")
-                    + (held.reason ? ": " + said(held.reason) : "") });
-  }
-  for (const pull of snapshot.prs.prs) {
-    if (pull.checks === "fail") {
-      errors.push({ key: "pr:" + pull.repo + "#" + (pull.number ?? "") + ":" + pull.head,
-                    level: "error",
-                    text: "PR " + (pull.number === null ? "" : pull.number + " ")
-                      + "checks failing: " + said(pull.title) });
-    }
-  }
-  for (const skill of snapshot.skills.new) {
-    if (!hisSkill(skill.scope)) {
-      continue;
-    }
-    const item = skillItem(skill);
-    (item.level === "error" ? errors : waits).push(item);
-  }
-  for (const job of snapshot.roster.jobs) {
-    const dated = job.since !== null && job.since !== undefined;
-    if (dated && now - (job.since as number) > settings.waitingJobSeconds) {
-      continue;
-    }
-    if (waiting(job) && !isOwnJob(job, sessionId)) {
-      const since = dated ? ":" + Math.trunc(job.since as number) : "";
-      waits.push({ key: "job:" + job.id + ":blocked" + since, level: "warning",
-                   text: said(job.name) + " is waiting for you" });
-    }
-  }
-  return [...errors, ...waits].filter((item) => !hidden.has(item.key));
+  return attentionItems(snapshot, dismissed, sessionId, settings)
+    .map(({ key, level, text }) => ({ key, level, text }));
 }
 
 /**
@@ -450,7 +349,7 @@ export function bandTree(input: BandInput): Node {
     if (input.note) {
       // The note is the last part and the least of them, so it is cut to the
       // room that is left rather than drawing the line past its width.
-      const note = fit(input.note, Math.max(0, input.width - used - PART_GAP));
+      const note = fit(said(input.note), Math.max(0, input.width - used - PART_GAP));
       if (note !== "") {
         parts.push(text({ dimColor: true }, note));
         used += PART_GAP + note.length;

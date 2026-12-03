@@ -1,0 +1,1176 @@
+{
+  "width": 132,
+  "frames": [
+    {
+      "generated_at": 1795499996,
+      "roster": {
+        "state": "ready",
+        "jobs": [
+          {
+            "id": "4d2a91be",
+            "name": "api migrations",
+            "state": "working",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795496400,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "4d2a91be-0c11-4a2e-9c33-8a1f0e2d7b55",
+            "since": 1795496400,
+            "activity": "busy",
+            "agent": {
+              "state": "ready",
+              "model": "sonnet-5-5",
+              "turns": 12,
+              "contextTokens": 96000,
+              "contextWindow": 200000,
+              "costUsd": 1.18,
+              "tokens": {
+                "input": 210000,
+                "cacheWrite": 40000,
+                "cacheRead": 1600000,
+                "output": 51000
+              },
+              "steps": {
+                "done": 12,
+                "total": 25,
+                "phase": "migrating"
+              }
+            }
+          },
+          {
+            "id": "9b7c30aa",
+            "name": "docs refresh",
+            "state": "working",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795498800,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "9b7c30aa-77de-4b16-8bd9-1e5a0c4f2a10",
+            "since": 1795498800,
+            "activity": "idle",
+            "agent": {
+              "state": "ready",
+              "model": "haiku-5-5",
+              "turns": 3,
+              "contextTokens": 42000,
+              "contextWindow": 200000,
+              "costUsd": 0.18,
+              "tokens": {
+                "input": 60000,
+                "cacheWrite": 8000,
+                "cacheRead": 320000,
+                "output": 9000
+              },
+              "steps": {
+                "done": 3,
+                "total": 9,
+                "phase": "editing"
+              }
+            }
+          },
+          {
+            "id": "c1f8d602",
+            "name": "webhook retry",
+            "state": "blocked",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795497000,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "c1f8d602-55a1-4c88-9f70-2c3e5b1a9d44",
+            "needs": "Which queue should the retry read from?",
+            "since": 1795499880,
+            "activity": null,
+            "agent": {
+              "state": "ready",
+              "model": "sonnet-5-5",
+              "turns": 7,
+              "contextTokens": 124000,
+              "contextWindow": 200000,
+              "costUsd": 0.86,
+              "tokens": {
+                "input": 140000,
+                "cacheWrite": 26000,
+                "cacheRead": 900000,
+                "output": 33000
+              },
+              "steps": {
+                "done": 7,
+                "total": 14,
+                "phase": "asking"
+              }
+            }
+          },
+          {
+            "id": "e3a40f17",
+            "name": "billing tests",
+            "state": "done",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795495200,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "e3a40f17-2b0c-4dd4-8a63-0f9e7c1b5a22",
+            "since": 1795498200,
+            "activity": null,
+            "agent": {
+              "state": "ready",
+              "model": "haiku-5-5",
+              "turns": 1,
+              "contextTokens": 24000,
+              "contextWindow": 200000,
+              "costUsd": 0.04,
+              "tokens": {
+                "input": 12000,
+                "cacheWrite": 0,
+                "cacheRead": 60000,
+                "output": 3000
+              }
+            }
+          }
+        ],
+        "interactive": {
+          "primary": 2
+        },
+        "providers": {
+          "primary": {
+            "accounts": 1
+          }
+        },
+        "errors": [],
+        "sources": {
+          "jobs": "ready",
+          "interactive": "ready"
+        }
+      },
+      "session": {
+        "state": "ready",
+        "fiveHourUsedPercent": 72,
+        "fiveHourResetsAt": 1795508400,
+        "remainingPercent": 25,
+        "durationMs": 3600000,
+        "spendWindowUsd": 0.42,
+        "cacheReadTokens": 19700000,
+        "cacheCreationTokens": 1200000,
+        "limits": {
+          "state": "ready",
+          "provider": "codex",
+          "source": "Codex rollout",
+          "windows": [
+            {
+              "name": "primary",
+              "windowMinutes": 300,
+              "usedPercent": 36,
+              "resetsAt": 1795507200
+            }
+          ]
+        },
+        "sessionUsage": {
+          "state": "ready",
+          "complete": true,
+          "providers": [
+            {
+              "provider": "claude",
+              "state": "ready",
+              "runs": [
+                {
+                  "runId": "main",
+                  "model": "sonnet-5-5",
+                  "role": "main",
+                  "calls": 110,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 600000,
+                      "cacheRead": 19700000,
+                      "cacheWrite": 1200000,
+                      "output": 197000,
+                      "reasoning": 90000,
+                      "costUsd": 5.14
+                    }
+                  ]
+                },
+                {
+                  "runId": "agent-web-1",
+                  "model": "haiku-5-5",
+                  "role": "web fetch",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 0,
+                      "reasoning": 0,
+                      "costUsd": 0.01
+                    }
+                  ]
+                },
+                {
+                  "runId": "agent-web-2",
+                  "model": "haiku-5-5",
+                  "role": "web fetch",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 0,
+                      "reasoning": 0,
+                      "costUsd": 0.01
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "provider": "deepseek",
+              "state": "ready",
+              "runs": [
+                {
+                  "runId": "worker-1",
+                  "model": "deepseek-flash",
+                  "role": "research",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 8300,
+                      "reasoning": 0,
+                      "costUsd": 0.04
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "provider": "codex",
+              "state": "empty",
+              "runs": []
+            },
+            {
+              "provider": "gemini",
+              "state": "empty",
+              "runs": []
+            }
+          ]
+        },
+        "absent": [],
+        "parameters": {},
+        "errors": []
+      },
+      "prs": {
+        "state": "ready",
+        "errors": [],
+        "prs": [
+          {
+            "repo": "owner/project",
+            "number": 131,
+            "title": "Split the reader timeout from the job timeout",
+            "branch": "feat/timeout",
+            "head": "abc1234",
+            "is_draft": false,
+            "checks": "pass",
+            "check_runs": [
+              {
+                "name": "build",
+                "state": "pass"
+              },
+              {
+                "name": "lint",
+                "state": "pass"
+              },
+              {
+                "name": "test",
+                "state": "pass"
+              }
+            ],
+            "check_runs_more": 0
+          }
+        ]
+      },
+      "skills": {
+        "state": "empty",
+        "counts": {},
+        "items": [],
+        "new": [],
+        "running": null,
+        "errors": []
+      },
+      "worktrees": {
+        "state": "ready",
+        "cleaned": 4,
+        "errors": [],
+        "worktrees": [
+          {
+            "id": "wt-release-verification",
+            "name": "release-verification",
+            "path": "$PROVIDER_HOME/workbench-release-verification",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "fix/release-verification",
+            "state": "unknown",
+            "merged": false,
+            "archived": null,
+            "held": false,
+            "cleanup_command": null,
+            "checked_at": 1795499940,
+            "error": "Could not compare with the base branch"
+          },
+          {
+            "id": "wt-notes-merge",
+            "name": "notes-merge-exempt",
+            "path": "$PROVIDER_HOME/workbench-notes-merge-exempt",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "feat/notes-merge",
+            "state": "active",
+            "merged": false,
+            "archived": false,
+            "held": false,
+            "cleanup_command": "",
+            "checked_at": 1795499940
+          },
+          {
+            "id": "wt-promo-pc",
+            "name": "promo-pc",
+            "path": "$PROVIDER_HOME/workbench-promo-pc",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "feat/promo-lane-pc",
+            "state": "merged",
+            "merged": true,
+            "archived": true,
+            "held": false,
+            "change_state": "MERGED",
+            "cleanup_command": "git worktree remove $PROVIDER_HOME/workbench-promo-pc",
+            "checked_at": 1795499940
+          }
+        ]
+      },
+      "load": {
+        "state": "empty",
+        "sampled_at": null,
+        "total": 0,
+        "processes": [],
+        "errors": []
+      },
+      "pane": {
+        "state": "ready",
+        "order": [
+          "session",
+          "sessions",
+          "worktrees",
+          "prs"
+        ],
+        "sections": {
+          "session": {
+            "visible": true,
+            "collapsed": false
+          },
+          "sessions": {
+            "visible": true,
+            "collapsed": false
+          },
+          "worktrees": {
+            "visible": true,
+            "collapsed": false
+          },
+          "prs": {
+            "visible": true,
+            "collapsed": true
+          }
+        }
+      }
+    },
+    {
+      "generated_at": 1795499996,
+      "roster": {
+        "state": "ready",
+        "jobs": [
+          {
+            "id": "4d2a91be",
+            "name": "api migrations",
+            "state": "working",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795496400,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "4d2a91be-0c11-4a2e-9c33-8a1f0e2d7b55",
+            "since": 1795496400,
+            "activity": "busy",
+            "agent": {
+              "state": "ready",
+              "model": "sonnet-5-5",
+              "turns": 12,
+              "contextTokens": 96000,
+              "contextWindow": 200000,
+              "costUsd": 1.18,
+              "tokens": {
+                "input": 210000,
+                "cacheWrite": 40000,
+                "cacheRead": 1600000,
+                "output": 51000
+              },
+              "steps": {
+                "done": 12,
+                "total": 25,
+                "phase": "migrating"
+              }
+            }
+          },
+          {
+            "id": "9b7c30aa",
+            "name": "docs refresh",
+            "state": "working",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795498800,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "9b7c30aa-77de-4b16-8bd9-1e5a0c4f2a10",
+            "since": 1795498800,
+            "activity": "idle",
+            "agent": {
+              "state": "ready",
+              "model": "haiku-5-5",
+              "turns": 3,
+              "contextTokens": 42000,
+              "contextWindow": 200000,
+              "costUsd": 0.18,
+              "tokens": {
+                "input": 60000,
+                "cacheWrite": 8000,
+                "cacheRead": 320000,
+                "output": 9000
+              },
+              "steps": {
+                "done": 3,
+                "total": 9,
+                "phase": "editing"
+              }
+            }
+          },
+          {
+            "id": "c1f8d602",
+            "name": "webhook retry",
+            "state": "working",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795497000,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "c1f8d602-55a1-4c88-9f70-2c3e5b1a9d44",
+            "needs": null,
+            "since": 1795499940,
+            "activity": "busy",
+            "agent": {
+              "state": "ready",
+              "model": "sonnet-5-5",
+              "turns": 8,
+              "contextTokens": 138000,
+              "contextWindow": 200000,
+              "costUsd": 0.92,
+              "tokens": {
+                "input": 160000,
+                "cacheWrite": 30000,
+                "cacheRead": 1000000,
+                "output": 38000
+              },
+              "steps": {
+                "done": 8,
+                "total": 14,
+                "phase": "retrying"
+              }
+            }
+          },
+          {
+            "id": "e3a40f17",
+            "name": "billing tests",
+            "state": "done",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795495200,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "e3a40f17-2b0c-4dd4-8a63-0f9e7c1b5a22",
+            "since": 1795498200,
+            "activity": null,
+            "agent": {
+              "state": "ready",
+              "model": "haiku-5-5",
+              "turns": 1,
+              "contextTokens": 24000,
+              "contextWindow": 200000,
+              "costUsd": 0.04,
+              "tokens": {
+                "input": 12000,
+                "cacheWrite": 0,
+                "cacheRead": 60000,
+                "output": 3000
+              }
+            }
+          }
+        ],
+        "interactive": {
+          "primary": 2
+        },
+        "providers": {
+          "primary": {
+            "accounts": 1
+          }
+        },
+        "errors": [],
+        "sources": {
+          "jobs": "ready",
+          "interactive": "ready"
+        }
+      },
+      "session": {
+        "state": "ready",
+        "fiveHourUsedPercent": 79,
+        "fiveHourResetsAt": 1795508400,
+        "remainingPercent": 22,
+        "durationMs": 4800000,
+        "spendWindowUsd": 0.42,
+        "cacheReadTokens": 19700000,
+        "cacheCreationTokens": 1200000,
+        "limits": {
+          "state": "ready",
+          "provider": "codex",
+          "source": "Codex rollout",
+          "windows": [
+            {
+              "name": "primary",
+              "windowMinutes": 300,
+              "usedPercent": 41,
+              "resetsAt": 1795507200
+            }
+          ]
+        },
+        "sessionUsage": {
+          "state": "ready",
+          "complete": true,
+          "providers": [
+            {
+              "provider": "claude",
+              "state": "ready",
+              "runs": [
+                {
+                  "runId": "main",
+                  "model": "sonnet-5-5",
+                  "role": "main",
+                  "calls": 110,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 600000,
+                      "cacheRead": 19700000,
+                      "cacheWrite": 1200000,
+                      "output": 197000,
+                      "reasoning": 90000,
+                      "costUsd": 5.18
+                    }
+                  ]
+                },
+                {
+                  "runId": "agent-web-1",
+                  "model": "haiku-5-5",
+                  "role": "web fetch",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 0,
+                      "reasoning": 0,
+                      "costUsd": 0.01
+                    }
+                  ]
+                },
+                {
+                  "runId": "agent-web-2",
+                  "model": "haiku-5-5",
+                  "role": "web fetch",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 0,
+                      "reasoning": 0,
+                      "costUsd": 0.01
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "provider": "deepseek",
+              "state": "ready",
+              "runs": [
+                {
+                  "runId": "worker-1",
+                  "model": "deepseek-flash",
+                  "role": "research",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 8300,
+                      "reasoning": 0,
+                      "costUsd": 0.06
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "provider": "codex",
+              "state": "empty",
+              "runs": []
+            },
+            {
+              "provider": "gemini",
+              "state": "empty",
+              "runs": []
+            }
+          ]
+        },
+        "absent": [],
+        "parameters": {},
+        "errors": []
+      },
+      "prs": {
+        "state": "ready",
+        "errors": [],
+        "prs": [
+          {
+            "repo": "owner/project",
+            "number": 131,
+            "title": "Split the reader timeout from the job timeout",
+            "branch": "feat/timeout",
+            "head": "abc1234",
+            "is_draft": false,
+            "checks": "pass",
+            "check_runs": [
+              {
+                "name": "build",
+                "state": "pass"
+              },
+              {
+                "name": "lint",
+                "state": "pass"
+              },
+              {
+                "name": "test",
+                "state": "pass"
+              }
+            ],
+            "check_runs_more": 0
+          }
+        ]
+      },
+      "skills": {
+        "state": "empty",
+        "counts": {},
+        "items": [],
+        "new": [],
+        "running": null,
+        "errors": []
+      },
+      "worktrees": {
+        "state": "ready",
+        "cleaned": 4,
+        "errors": [],
+        "worktrees": [
+          {
+            "id": "wt-release-verification",
+            "name": "release-verification",
+            "path": "$PROVIDER_HOME/workbench-release-verification",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "fix/release-verification",
+            "state": "unknown",
+            "merged": false,
+            "archived": null,
+            "held": false,
+            "cleanup_command": null,
+            "checked_at": 1795499940,
+            "error": "Could not compare with the base branch"
+          },
+          {
+            "id": "wt-notes-merge",
+            "name": "notes-merge-exempt",
+            "path": "$PROVIDER_HOME/workbench-notes-merge-exempt",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "feat/notes-merge",
+            "state": "active",
+            "merged": false,
+            "archived": false,
+            "held": false,
+            "cleanup_command": "",
+            "checked_at": 1795499940
+          },
+          {
+            "id": "wt-promo-pc",
+            "name": "promo-pc",
+            "path": "$PROVIDER_HOME/workbench-promo-pc",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "feat/promo-lane-pc",
+            "state": "merged",
+            "merged": true,
+            "archived": true,
+            "held": false,
+            "change_state": "MERGED",
+            "cleanup_command": "git worktree remove $PROVIDER_HOME/workbench-promo-pc",
+            "checked_at": 1795499940
+          }
+        ]
+      },
+      "load": {
+        "state": "empty",
+        "sampled_at": null,
+        "total": 0,
+        "processes": [],
+        "errors": []
+      },
+      "pane": {
+        "state": "ready",
+        "order": [
+          "session",
+          "sessions",
+          "worktrees",
+          "prs"
+        ],
+        "sections": {
+          "session": {
+            "visible": true,
+            "collapsed": false
+          },
+          "sessions": {
+            "visible": true,
+            "collapsed": false
+          },
+          "worktrees": {
+            "visible": true,
+            "collapsed": false
+          },
+          "prs": {
+            "visible": true,
+            "collapsed": true
+          }
+        }
+      }
+    },
+    {
+      "generated_at": 1795499996,
+      "roster": {
+        "state": "ready",
+        "jobs": [
+          {
+            "id": "4d2a91be",
+            "name": "api migrations",
+            "state": "working",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795496400,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "4d2a91be-0c11-4a2e-9c33-8a1f0e2d7b55",
+            "since": 1795496400,
+            "activity": "busy",
+            "agent": {
+              "state": "ready",
+              "model": "sonnet-5-5",
+              "turns": 12,
+              "contextTokens": 96000,
+              "contextWindow": 200000,
+              "costUsd": 1.18,
+              "tokens": {
+                "input": 210000,
+                "cacheWrite": 40000,
+                "cacheRead": 1600000,
+                "output": 51000
+              },
+              "steps": {
+                "done": 12,
+                "total": 25,
+                "phase": "migrating"
+              }
+            }
+          },
+          {
+            "id": "9b7c30aa",
+            "name": "docs refresh",
+            "state": "working",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795498800,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "9b7c30aa-77de-4b16-8bd9-1e5a0c4f2a10",
+            "since": 1795498800,
+            "activity": "idle",
+            "agent": {
+              "state": "ready",
+              "model": "haiku-5-5",
+              "turns": 3,
+              "contextTokens": 42000,
+              "contextWindow": 200000,
+              "costUsd": 0.18,
+              "tokens": {
+                "input": 60000,
+                "cacheWrite": 8000,
+                "cacheRead": 320000,
+                "output": 9000
+              },
+              "steps": {
+                "done": 3,
+                "total": 9,
+                "phase": "editing"
+              }
+            }
+          },
+          {
+            "id": "c1f8d602",
+            "name": "webhook retry",
+            "state": "done",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795497000,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "c1f8d602-55a1-4c88-9f70-2c3e5b1a9d44",
+            "needs": null,
+            "since": 1795499980,
+            "activity": null,
+            "agent": {
+              "state": "ready",
+              "model": "sonnet-5-5",
+              "turns": 9,
+              "contextTokens": 141000,
+              "contextWindow": 200000,
+              "costUsd": 0.95,
+              "tokens": {
+                "input": 170000,
+                "cacheWrite": 32000,
+                "cacheRead": 1060000,
+                "output": 41000
+              },
+              "steps": {
+                "done": 14,
+                "total": 14,
+                "phase": "done"
+              }
+            }
+          },
+          {
+            "id": "e3a40f17",
+            "name": "billing tests",
+            "state": "done",
+            "cwd": "$PROVIDER_HOME/workbench",
+            "project": "workbench",
+            "started_at": 1795495200,
+            "provider": "primary",
+            "label": "Claude Code",
+            "session_id": "e3a40f17-2b0c-4dd4-8a63-0f9e7c1b5a22",
+            "since": 1795498200,
+            "activity": null,
+            "agent": {
+              "state": "ready",
+              "model": "haiku-5-5",
+              "turns": 1,
+              "contextTokens": 24000,
+              "contextWindow": 200000,
+              "costUsd": 0.04,
+              "tokens": {
+                "input": 12000,
+                "cacheWrite": 0,
+                "cacheRead": 60000,
+                "output": 3000
+              }
+            }
+          }
+        ],
+        "interactive": {
+          "primary": 2
+        },
+        "providers": {
+          "primary": {
+            "accounts": 1
+          }
+        },
+        "errors": [],
+        "sources": {
+          "jobs": "ready",
+          "interactive": "ready"
+        }
+      },
+      "session": {
+        "state": "ready",
+        "fiveHourUsedPercent": 84,
+        "fiveHourResetsAt": 1795508400,
+        "remainingPercent": 19,
+        "durationMs": 5400000,
+        "spendWindowUsd": 0.42,
+        "cacheReadTokens": 19700000,
+        "cacheCreationTokens": 1200000,
+        "limits": {
+          "state": "ready",
+          "provider": "codex",
+          "source": "Codex rollout",
+          "windows": [
+            {
+              "name": "primary",
+              "windowMinutes": 300,
+              "usedPercent": 44,
+              "resetsAt": 1795507200
+            }
+          ]
+        },
+        "sessionUsage": {
+          "state": "ready",
+          "complete": true,
+          "providers": [
+            {
+              "provider": "claude",
+              "state": "ready",
+              "runs": [
+                {
+                  "runId": "main",
+                  "model": "sonnet-5-5",
+                  "role": "main",
+                  "calls": 110,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 600000,
+                      "cacheRead": 19700000,
+                      "cacheWrite": 1200000,
+                      "output": 197000,
+                      "reasoning": 90000,
+                      "costUsd": 5.23
+                    }
+                  ]
+                },
+                {
+                  "runId": "agent-web-1",
+                  "model": "haiku-5-5",
+                  "role": "web fetch",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 0,
+                      "reasoning": 0,
+                      "costUsd": 0.01
+                    }
+                  ]
+                },
+                {
+                  "runId": "agent-web-2",
+                  "model": "haiku-5-5",
+                  "role": "web fetch",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 0,
+                      "reasoning": 0,
+                      "costUsd": 0.01
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "provider": "deepseek",
+              "state": "ready",
+              "runs": [
+                {
+                  "runId": "worker-1",
+                  "model": "deepseek-flash",
+                  "role": "research",
+                  "calls": 1,
+                  "complete": true,
+                  "requests": [
+                    {
+                      "newInput": 100000,
+                      "cacheRead": 0,
+                      "cacheWrite": 0,
+                      "output": 8300,
+                      "reasoning": 0,
+                      "costUsd": 0.08
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "provider": "codex",
+              "state": "empty",
+              "runs": []
+            },
+            {
+              "provider": "gemini",
+              "state": "empty",
+              "runs": []
+            }
+          ]
+        },
+        "absent": [],
+        "parameters": {},
+        "errors": []
+      },
+      "prs": {
+        "state": "ready",
+        "errors": [],
+        "prs": [
+          {
+            "repo": "owner/project",
+            "number": 131,
+            "title": "Split the reader timeout from the job timeout",
+            "branch": "feat/timeout",
+            "head": "abc1234",
+            "is_draft": false,
+            "checks": "pass",
+            "check_runs": [
+              {
+                "name": "build",
+                "state": "pass"
+              },
+              {
+                "name": "lint",
+                "state": "pass"
+              },
+              {
+                "name": "test",
+                "state": "pass"
+              }
+            ],
+            "check_runs_more": 0
+          }
+        ]
+      },
+      "skills": {
+        "state": "empty",
+        "counts": {},
+        "items": [],
+        "new": [],
+        "running": null,
+        "errors": []
+      },
+      "worktrees": {
+        "state": "ready",
+        "cleaned": 4,
+        "errors": [],
+        "worktrees": [
+          {
+            "id": "wt-release-verification",
+            "name": "release-verification",
+            "path": "$PROVIDER_HOME/workbench-release-verification",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "fix/release-verification",
+            "state": "merged",
+            "merged": true,
+            "archived": true,
+            "held": false,
+            "cleanup_command": "git worktree remove $PROVIDER_HOME/workbench-release-verification",
+            "checked_at": 1795499940,
+            "error": null,
+            "change_state": "MERGED"
+          },
+          {
+            "id": "wt-notes-merge",
+            "name": "notes-merge-exempt",
+            "path": "$PROVIDER_HOME/workbench-notes-merge-exempt",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "feat/notes-merge",
+            "state": "active",
+            "merged": false,
+            "archived": false,
+            "held": false,
+            "cleanup_command": "",
+            "checked_at": 1795499940
+          },
+          {
+            "id": "wt-promo-pc",
+            "name": "promo-pc",
+            "path": "$PROVIDER_HOME/workbench-promo-pc",
+            "project": "workbench",
+            "project_root": "$PROVIDER_HOME/workbench",
+            "branch": "feat/promo-lane-pc",
+            "state": "merged",
+            "merged": true,
+            "archived": true,
+            "held": false,
+            "change_state": "MERGED",
+            "cleanup_command": "git worktree remove $PROVIDER_HOME/workbench-promo-pc",
+            "checked_at": 1795499940
+          }
+        ]
+      },
+      "load": {
+        "state": "empty",
+        "sampled_at": null,
+        "total": 0,
+        "processes": [],
+        "errors": []
+      },
+      "pane": {
+        "state": "ready",
+        "order": [
+          "session",
+          "sessions",
+          "worktrees",
+          "prs"
+        ],
+        "sections": {
+          "session": {
+            "visible": true,
+            "collapsed": false
+          },
+          "sessions": {
+            "visible": true,
+            "collapsed": false
+          },
+          "worktrees": {
+            "visible": true,
+            "collapsed": false
+          },
+          "prs": {
+            "visible": true,
+            "collapsed": true
+          }
+        }
+      }
+    }
+  ]
+}

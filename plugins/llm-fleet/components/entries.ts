@@ -25,6 +25,7 @@ export const ENTRIES = {
   host: "readers/host.py",
   session: "readers/session.py",
   transcript: "readers/transcript.py",
+  payload: "readers/payload.py",
   doctor: "readers/doctor.py",
   setup: "readers/setup.py",
   rates: "readers/rates.py",

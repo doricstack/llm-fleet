@@ -184,6 +184,11 @@ test("a drawn pane fits the width it was given", () => {
     assert.ok(text.includes("\u2501"), "no bar was drawn at " + width);
     for (const line of text.split("\n")) {
       assert.ok(line.length <= width, width + ": " + JSON.stringify(line));
+      // A line that ran past the card is cut at the card's right rule, so a
+      // length check alone stayed green while the bar lost its end and a column
+      // header drew as "S...": a cut at the rule is what an overflow looks like
+      // from here. A cut inside a figure of its own is the figure's business.
+      assert.equal(line.trimEnd().endsWith("... │"), false, width + ": " + JSON.stringify(line));
     }
   }
 });

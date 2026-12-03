@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .load import project_of
-from .runtime import READ_FLAGS, cut, printable, read_bounded_json, read_json_handle, valid_job_id
+from .runtime import READ_FLAGS, clean_name, cut, printable, read_bounded_json, read_json_handle, valid_job_id
 
 
 def state_file(home: Path, job_id: Any) -> Path | None:
@@ -159,16 +159,19 @@ def question_of(state: Mapping[str, Any],
                 limit: int) -> tuple[str | None, str | None, str | None]:
     """A state's question and suggested reply, cut and made printable, and the question's hash."""
     needs = state.get("needs")
-    return cut(needs, limit), cut(state.get("suggestedReply"), limit), question_digest(needs)
+    # The action keeps the same printable, length-limited text the job supplied.
+    suggested = printable(state.get("suggestedReply"))[:limit] or None
+    return cut(needs, limit), suggested, question_digest(needs)
 
 
 def job_question(home: Path, job_id: Any,
-                 limits: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
-    """What a waiting job asks, the reply it suggests, and the hash of the whole question."""
+                 limits: Mapping[str, Any]) -> tuple[str | None, str | None, str | None, str | None]:
+    """The question, suggested action, question hash, and safe display of the suggestion."""
     state = read_job_state(home, job_id, int(limits["jobStateBytes"]))
     if state is None:
-        return None, None, None
-    return question_of(state, int(limits["questionCharacters"]))
+        return None, None, None, None
+    limit = int(limits["questionCharacters"])
+    return (*question_of(state, limit), clean_name(state.get("suggestedReply"), limit))
 
 
 def job_activity(home: Path, job_id: Any,
@@ -186,7 +189,7 @@ def job_activity(home: Path, job_id: Any,
             continue
         if not all(isinstance(entry.get(key), str) for key in ("kind", "label")):
             continue
-        item: dict[str, Any] = {key: printable(entry[key])[:limit] for key in ("kind", "label")}
+        item: dict[str, Any] = {key: clean_name(entry[key], limit) for key in ("kind", "label")}
         for key in ("startedAt", "doneAt"):
             value = entry.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool) \
@@ -202,11 +205,13 @@ def _file_time(value: Any) -> float | None:
         return None
     try:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if moment.tzinfo is None:
+            return None
+        seconds = moment.timestamp()
+    except (OverflowError, OSError, ValueError):
+        # A moment the parser or the platform cannot place is no time at all,
+        # and a reader must not end on a figure the job itself wrote.
         return None
-    if moment.tzinfo is None:
-        return None
-    seconds = moment.timestamp()
     return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
@@ -238,15 +243,17 @@ def job_entered_at(home: Path, job_id: Any, registry_state: str,
     return state_entered_at(state, registry_state)
 
 
-def short_path(path: Any, home: Path) -> str:
-    """A working directory with its provider home folded to a tilde."""
-    text = printable(path)
-    prefix = str(home)
-    if text == prefix:
-        return "~"
-    if text.startswith(prefix + os.sep):
-        return "~" + text[len(prefix):]
-    return text
+def short_path(path: Any, home: Path | None, limit: int) -> str:
+    """Fold a literal home prefix before masking and bounding the display path."""
+    if not isinstance(path, str):
+        return ""
+    if home is not None:
+        prefix = str(home)
+        if path == prefix:
+            path = "~"
+        elif path.startswith(prefix + os.sep):
+            path = "~" + path[len(prefix):]
+    return clean_name(path, limit)
 
 
 def project_name(path: Any, limit: int) -> str | None:
@@ -261,4 +268,7 @@ def project_name(path: Any, limit: int) -> str | None:
     directory = Path(path)
     found = project_of(directory)
     name = found[0] if found is not None else directory.name
-    return cut(name, limit) if name else None
+    # A folder named with spaces alone is no project, the same rule every other
+    # display field keeps: cut masks the name and answers None for a blank one,
+    # so only a name of spaces alone is dropped and a real name is not trimmed.
+    return cut(name, limit)

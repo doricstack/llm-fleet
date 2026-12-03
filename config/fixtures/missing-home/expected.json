@@ -5,6 +5,10 @@
       "tempDirectory": "<TEMP>"
     },
     "sources": {
+      "sessionUsage": {
+        "state": "unavailable",
+        "providers": []
+      },
       "jobs": {
         "state": "unconfigured"
       },
@@ -42,6 +46,7 @@
         "home": "/fixture/runner/homes/absent",
         "enabled": true,
         "adapter": "claude-code",
+        "usageProvider": "claude",
         "state": "unavailable"
       },
       {
@@ -50,6 +55,7 @@
         "home": null,
         "enabled": false,
         "adapter": "claude-code",
+        "usageProvider": "claude",
         "state": "disabled"
       }
     ]

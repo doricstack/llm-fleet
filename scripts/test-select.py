@@ -80,7 +80,7 @@ SKIP_DIRECTORIES = frozenset({
     ".mypy_cache", ".pytest_cache", ".ruff_cache",
 })
 PLUGIN_ROOT = "plugins/llm-fleet"
-HOST_KIT = PLUGIN_ROOT + "/tests/"
+HOST_KIT = (PLUGIN_ROOT + "/tests/", "plugins/secret-shield/tests/")
 PYTHON_TESTS = re.compile(r"^tests/test_[A-Za-z0-9_]+\.py$")
 TS_SUITES = re.compile(r"^(?:components|config)/[A-Za-z0-9_.-]+\.test\.ts$")
 # What runs every Python test: a change here reaches all of them whether or not

@@ -12,7 +12,9 @@ import { firstName, speakRequest, speakStatus, speechInfo, voiceList, voiceOrder
          voiceSetting, type SpeechInfo } from "../plugins/llm-fleet/components/speech.ts";
 
 const VOICES = { female: ["af_sky", "af_kore", "af_nicole"], male: ["am_michael", "am_onyx"] };
-const INFO: SpeechInfo = { state: "ready", reason: null, group: "female", voice: null, voices: VOICES };
+const INFO: SpeechInfo = {
+  state: "ready", reason: null, group: "female", voice: null, voices: VOICES, speakMs: 93_200,
+};
 
 test("the helper's answer is read, and anything else is not", () => {
   const read = speechInfo(JSON.stringify(INFO));
@@ -24,6 +26,23 @@ test("the helper's answer is read, and anything else is not", () => {
   // A voice that is not a name is not offered.
   const odd = speechInfo(JSON.stringify({ ...INFO, voices: { female: ["af_sky", 3], male: null } }));
   assert.deepEqual(odd?.voices, { female: ["af_sky"], male: [] });
+});
+
+test("the helper must report a positive safe integer timeout", () => {
+  for (const speakMs of [undefined, null, "93200", true, 0, -1, 93_200.5, 2 ** 53]) {
+    assert.equal(speechInfo(JSON.stringify({ ...INFO, speakMs })), null, String(speakMs));
+  }
+  assert.equal(speechInfo(JSON.stringify({ ...INFO, speakMs: 63_201 }))?.speakMs, 63_201);
+});
+
+test("a machine with speech switched off in its configuration is its own state", () => {
+  const off: SpeechInfo = { ...INFO, state: "off",
+                            reason: "speech is off in the configuration (speech.enabled)" };
+  assert.deepEqual(speechInfo(JSON.stringify(off)), off);
+  assert.match(speakStatus({ isOn: true, voice: "female" }, null, off),
+               /^llm-fleet cannot speak: speech is off in the configuration \(speech\.enabled\)\./);
+  // Asking /speak on keeps naming the switch that has to be turned on.
+  assert.match(voiceReply(null, off.reason), /speech\.enabled/);
 });
 
 test("a stored pick is kept while the configuration still lists it", () => {

@@ -20,11 +20,12 @@ export type VoiceSetting = { isOn: boolean; voice: VoiceKind; name?: string };
 
 /** What the helper says about speech on this machine. */
 export type SpeechInfo = {
-  state: "ready" | "unavailable";
+  state: "ready" | "unavailable" | "off";
   reason: string | null;
   group: VoiceKind;
   voice: string | null;
   voices: Voices;
+  speakMs: number;
 };
 
 export const SPEAK_USAGE = "/speak on, off, female, male, list, or a voice name.";
@@ -48,8 +49,9 @@ export function speechInfo(stdout: string): SpeechInfo | null {
   }
   const info = value as Record<string, unknown>;
   const raw = info.voices as Record<string, unknown> | undefined;
-  if ((info.state !== "ready" && info.state !== "unavailable") || !isKind(info.group)
-      || typeof raw !== "object" || raw === null) {
+  if ((info.state !== "ready" && info.state !== "unavailable" && info.state !== "off")
+      || !isKind(info.group) || typeof raw !== "object" || raw === null
+      || typeof info.speakMs !== "number" || !Number.isSafeInteger(info.speakMs) || info.speakMs < 1) {
     return null;
   }
   const voices: Voices = { female: [], male: [] };
@@ -63,6 +65,7 @@ export function speechInfo(stdout: string): SpeechInfo | null {
     group: info.group,
     voice: typeof info.voice === "string" ? info.voice : null,
     voices,
+    speakMs: info.speakMs,
   };
 }
 

@@ -44,3 +44,6 @@ logs/
 
 # Mutation receipts: the shared store the gate writes and the pull-request guard reads
 .mutation-receipts/
+
+# The root indexer file is local in both the working and published checkouts.
+/.[Cc][Bb][Mm][Ii][Gg][Nn][Oo][Rr][Ee]

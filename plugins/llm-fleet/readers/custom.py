@@ -12,12 +12,15 @@ answers for itself, so one command that fails leaves the others drawn.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import json
 import os
+import json
+from queue import Empty, Queue
 import subprocess
-from typing import Any, Mapping
+from threading import Thread
+import time
+from typing import Any, BinaryIO, Mapping
 
-from .runtime import child_environment, cut, resolve_command
+from .runtime import child_environment, cut, read_byte_limit, read_with_sentinel, resolve_command
 
 PREFIX = "custom:"
 # A pane row per entry, and no more: a command that prints a thousand rows is
@@ -65,23 +68,62 @@ def custom_row(entry: Any, limit: int) -> dict[str, Any] | None:
     }
 
 
-def run_bounded_json(argv: list[str], environment: Mapping[str, str], timeout: float,
-                     max_bytes: int) -> tuple[Any, str | None]:
-    """The parsed output of one command, or the reason there is none."""
+def _capture_stdout(stream: BinaryIO, max_bytes: int,
+                    result: Queue[bytearray | OSError]) -> None:
+    with stream:
+        try:
+            output = read_with_sentinel(stream, max_bytes)
+        except OSError as error:
+            result.put(error)
+        else:
+            result.put(output)
+
+
+def run_bounded_output(argv: list[str], environment: Mapping[str, str], timeout: float,
+                       max_bytes: int, *, accepted: tuple[int, ...] | None = (0,)
+                       ) -> tuple[bytearray | None, str | None]:
+    """Capture a command's bounded stdout. A caller may accept partial results on any exit."""
+    max_bytes = read_byte_limit(max_bytes)
+    deadline = time.monotonic() + timeout
     try:
-        completed = subprocess.run(argv, capture_output=True, env=dict(environment),
-                                   timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return None, "timed out after {0:g}s".format(timeout)
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   env=dict(environment), stdin=subprocess.DEVNULL, bufsize=0)
     except OSError as caught:
         return None, caught.strerror or type(caught).__name__
-    if completed.returncode != 0:
-        return None, "exit {0}".format(completed.returncode)
-    if len(completed.stdout) > max_bytes:
-        return None, "output over {0} bytes".format(max_bytes)
+    assert process.stdout is not None
+    result: Queue[bytearray | OSError] = Queue(maxsize=1)
+    # The reader owns the pipe. On a timeout the caller can return even if a
+    # descendant inherited stdout and has yet to close it.
+    reader = Thread(target=_capture_stdout, args=(process.stdout, max_bytes, result), daemon=True)
     try:
-        return json.loads(completed.stdout.decode("utf-8")), None
-    except (UnicodeDecodeError, ValueError):
+        reader.start()
+        output = result.get(timeout=max(0, deadline - time.monotonic()))
+        if isinstance(output, OSError):
+            return None, output.strerror or type(output).__name__
+        if len(output) > max_bytes:
+            return None, "output over {0} bytes".format(max_bytes)
+        code = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except (Empty, subprocess.TimeoutExpired):
+        return None, "timed out after {0:g}s".format(timeout)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if accepted is not None and code not in accepted:
+        return None, "exit {0}".format(code)
+    return output, None
+
+
+def run_bounded_json(argv: list[str], environment: Mapping[str, str], timeout: float,
+                     max_bytes: int, *, accepted: tuple[int, ...] = (0,)
+                     ) -> tuple[Any, str | None]:
+    """Parse a command's bounded stdout, accepting the specified exit codes."""
+    output, reason = run_bounded_output(argv, environment, timeout, max_bytes, accepted=accepted)
+    if output is None:
+        return None, reason
+    try:
+        return json.loads(output.decode("utf-8")), None
+    except (ValueError, RecursionError):
         return None, "output was not JSON"
 
 

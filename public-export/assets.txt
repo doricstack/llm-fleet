@@ -1,2 +1,4 @@
 plugins/llm-fleet/.claude-plugin/icon.png
 plugins/llm-fleet/assets/pane-example.png
+plugins/llm-fleet/assets/pane-demo.gif
+plugins/secret-shield/.claude-plugin/icon.png

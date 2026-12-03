@@ -37,6 +37,32 @@ function rendered(documents: Parameters<typeof snapshotFrom>[0]): string[] {
   return renderedText(renderPane(paneFrom(snapshotFrom(documents, NOW - 4), OPTIONS)));
 }
 
+test("the watchdog's reading is kept when it is one, and dropped when it is not", () => {
+  const read = snapshotFrom({ pacer: {
+    state: "ready", enabled: true, slotCount: 4,
+    slots: [{ slot: 0, busy: true, repo: "r", startedAt: NOW - 5,
+              liveness: { state: "wedge", reason: "gone", ageSeconds: 5.5,
+                          unchangedSeconds: 60 } },
+            // A state the watchdog does not classify is not grounded on.
+            { slot: 1, busy: true, liveness: { state: "zombie", reason: "x" } },
+            // A figure that is not one, and a word that is not text, are absent.
+            { slot: 2, busy: true, liveness: { state: "suspect", reason: 7,
+                                              ageSeconds: -1, unchangedSeconds: "long" } },
+            { slot: 3, busy: false, liveness: "gone" }],
+    errors: [] } }, NOW);
+  assert.deepEqual(read.pacer?.slots[0]?.liveness,
+                   { state: "wedge", reason: "gone", ageSeconds: 5.5, unchangedSeconds: 60 });
+  assert.equal(read.pacer?.slots[1]?.liveness, undefined);
+  assert.deepEqual(read.pacer?.slots[2]?.liveness,
+                   { state: "suspect", reason: null, ageSeconds: null,
+                     unchangedSeconds: null });
+  assert.equal(read.pacer?.slots[3]?.liveness, undefined);
+  // A reading from a status alone carries no liveness at all, not a nought.
+  const older = snapshotFrom({ pacer: { state: "ready", enabled: true, slotCount: 1,
+                                        slots: [{ slot: 0, busy: true }], errors: [] } }, NOW);
+  assert.equal(older.pacer?.slots[0]?.liveness, undefined);
+});
+
 test("this session's figures reach the pane from the document that carried them", () => {
   // Read off the reader's own document as it prints it, rather than off a
   // snapshot a test built: the mapping between the two is where a field the
@@ -317,6 +343,15 @@ test("a job's subagent tasks are kept as the state file listed them, and broken 
   const bare = snapshotFrom({ roster: { state: "ready", jobs: [{ id: "b", fan: "nope" }] } }, NOW);
   assert.deepEqual(bare.roster.jobs[0]?.fan, []);
   assert.equal(bare.roster.jobs[0]?.attach_command, null);
+});
+
+test("a registry failure carries its own reason independent of activity detail", () => {
+  const reading = snapshotFrom({ roster: { state: "ready", jobs: [
+    { id: "a", state: "failed", reason: "Model unavailable", detail: "Checking build" },
+    { id: "b", state: "error", reason: { damaged: true } },
+  ] } }, NOW);
+  assert.deepEqual(reading.roster.jobs.map((job) => job.reason), ["Model unavailable", null]);
+  assert.equal(reading.roster.jobs[0]?.detail, "Checking build");
 });
 
 test("a waiting job's question hash travels, and one that is not text is none", () => {

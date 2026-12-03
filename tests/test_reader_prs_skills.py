@@ -111,6 +111,24 @@ class PullRequestTests(StubCase):
         self.assertIn("--limit 30", call)
         self.assertIn("statusCheckRollup", call)
 
+    def test_pr_names_are_cleaned_and_bounded(self):
+        self.answer("owner/one", [{"number": 7, "title": "a  b\x00" + "x" * 30,
+                                   "headRefName": "to\u034fken=abc12345"}])
+        config = self.config(**self.repositories("owner/one"), limits={"nameCharacters": 12})
+        row = prs.read_prs(config, environ=self.environment(), now=NOW)["prs"][0]
+        self.assertEqual(row["branch"], "[masked]")
+        self.assertEqual(row["title"], "a  b" + "x" * 8)
+        self.assertEqual(row["repo"], "owner/one")
+
+    def test_repository_display_name_is_bounded_without_changing_its_address(self):
+        repository = "owner/" + "p" * 30
+        self.answer(repository, [{"number": 7}])
+        config = self.config(**self.repositories(repository), limits={"nameCharacters": 12})
+        row = prs.read_prs(config, environ=self.environment(), now=NOW)["prs"][0]
+        self.assertEqual(row["repo"], repository)
+        self.assertEqual(row["repo_display"], "owner/pppppp")
+        self.assertIn("--repo " + repository, self.calls()[0])
+
     def test_at_me_reads_each_repository_holding_the_persons_own_pull_requests(self):
         (self.root / "search.json").write_text(json.dumps([
             {"repository": {"nameWithOwner": "owner/two"}},
@@ -409,6 +427,20 @@ class CheckRunTests(StubCase):
         # Each dot keeps its own verdict; only the label is cut.
         self.assertEqual(sorted(run["state"] for run in runs), ["fail", "pass"])
         self.assertEqual([run["name"] for run in runs], [shared, shared])
+
+    def test_the_whole_name_tells_two_checks_apart_far_past_the_label(self):
+        # The label is cut to what a dot shows, but the name two runs are told
+        # apart by is the whole one: checks that differ only past any fixed cut
+        # are still two checks, and one cannot hide the other's failure.
+        shared = "integration / " + "x" * 200
+        runs = self.both_orders([
+            {"name": shared + " linux", "conclusion": "FAILURE",
+             "completedAt": "2026-10-12T10:00:00Z"},
+            {"name": shared + " windows", "conclusion": "SUCCESS",
+             "completedAt": "2026-10-12T11:00:00Z"}])
+        self.assertEqual(sorted(run["state"] for run in runs), ["fail", "pass"])
+        self.assertEqual([run["name"] for run in runs],
+                         [shared[:prs.CHECK_NAME_LENGTH]] * 2)
 
     def test_unnamed_and_malformed_checks_stay_countable_as_pending(self):
         runs, more = self.runs([{"conclusion": "SUCCESS"}, "not a check", 7,

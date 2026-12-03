@@ -24,7 +24,7 @@
  * config rather than in the line every host draws.
  */
 
-import { MASK, mask } from "./mask.js";
+import { DEFAULT_NAME_CHARACTERS, MASK, mask } from "./mask.js";
 import { barCells, fit, type Slot } from "./layout.js";
 
 export type SourceState = "ready" | "empty" | "unavailable" | "failed";
@@ -76,6 +76,7 @@ export type StatuslineInput = {
   branch?: string | null;
   /** The project directory's name, when it could be read. */
   project?: string | null;
+  nameCharacters?: number;
   /** The columns the host will draw into. */
   width: number;
   /** The local clock, as seconds since the epoch. */
@@ -88,8 +89,8 @@ const WIDE = 110;
 const CONTEXT_CELLS = 10;
 const NARROW_CELLS = 5;
 
-function hidden(value: string | null | undefined): Slot {
-  const result = mask(value ?? "");
+function hidden(value: string | null | undefined, limit: number): Slot {
+  const result = mask(value, limit);
   return { text: result.text, dim: result.rules.length > 0 };
 }
 
@@ -136,9 +137,10 @@ function percentOfLimit(limit: LimitReading | undefined): Slot[] {
 /** The identity line: when, what, which model, how much room, what is cached. */
 export function identityLine(input: StatuslineInput): Slot[] {
   const { host } = input;
+  const limit = input.nameCharacters ?? DEFAULT_NAME_CHARACTERS;
   if (host.state === "failed") {
     return [{ text: "session", bold: true },
-            { text: "| the host payload failed to read: " + (host.reason ?? "no reason given") }];
+            { text: "| the host payload failed to read: " + hidden(host.reason ?? "no reason given", limit).text }];
   }
   if (host.state === "empty") {
     return [{ text: "session", bold: true },
@@ -147,25 +149,25 @@ export function identityLine(input: StatuslineInput): Slot[] {
   const slots: Slot[] = [];
   slots.push({ text: clockText(input.now ?? Date.now() / 1000), dim: true });
 
-  const name = host.session?.name;
-  const project = input.project ?? null;
-  if (name) {
+  const name = hidden(host.session?.name, limit);
+  const project = hidden(input.project, limit);
+  if (name.text) {
     // A session named after its own project repeats the project, so one of them
     // is dropped. Either direction counts: sessions are named both ways.
-    const lower = name.toLowerCase();
-    const projectLower = (project ?? "").toLowerCase();
+    const lower = name.text.toLowerCase();
+    const projectLower = project.text.toLowerCase();
     const repeats = projectLower.length > 0
       && (projectLower.includes(lower) || lower.includes(projectLower));
     if (!repeats) {
-      slots.push(hidden(name));
+      slots.push(name);
     }
   }
 
   const model = host.model?.displayName ?? host.model?.id;
-  const badge: Slot[] = [{ text: model ? model : "model unknown", bold: true }];
+  const badge: Slot[] = [{ text: model ? hidden(model, limit).text : "model unknown", bold: true }];
   const effort = host.effort?.level;
   if (effort) {
-    badge.push({ text: effort, dim: effort !== "high" && effort !== "max" && effort !== "xhigh" });
+    badge.push({ text: hidden(effort, limit).text, dim: effort !== "high" && effort !== "max" && effort !== "xhigh" });
   }
   if (host.thinking?.enabled === true) {
     badge.push({ text: "thinking", dim: true });
@@ -174,12 +176,12 @@ export function identityLine(input: StatuslineInput): Slot[] {
 
   const version = host.session?.version;
   if (version && input.width >= NARROW) {
-    slots.push({ text: version, dim: true });
+    slots.push({ text: hidden(version, limit).text, dim: true });
   }
-  if (project) {
-    const where: Slot[] = [{ text: project }];
+  if (project.text) {
+    const where: Slot[] = [project];
     if (input.branch) {
-      where.push(hidden(input.branch));
+      where.push(hidden(input.branch, limit));
     }
     if (host.pr?.number !== undefined) {
       where.push({ text: "#" + host.pr.number });
@@ -275,10 +277,7 @@ export function composeLines(input: StatuslineInput): Slot[][] {
 
 /** The lines as plain text, which is what a test and a preview read. */
 export function renderedLines(input: StatuslineInput): string[] {
-  return composeLines(input).map((slots) => fit(slots.map((slot) => slot.text)
-                                                   .join(" ")
-                                                   .replace(/\s+/g, " ")
-                                                   .trim(), input.width));
+  return composeLines(input).map((slots) => fit(slots.map((slot) => slot.text).join(" "), input.width));
 }
 
 export { MASK };

@@ -57,7 +57,7 @@ def command_check(argv: Sequence[str] | None, environ: Mapping[str, str]) -> dic
     return {"argv": list(argv), "found": found}
 
 
-def source_hint(group: Mapping[str, Any], state: str) -> str | None:
+def source_hint(group: Mapping[str, Any], state: str, values: Mapping[str, Any]) -> str | None:
     """The setting a source in this state waits on, in the schema's own words."""
     path = group["path"]
     if state == "disabled":
@@ -65,13 +65,26 @@ def source_hint(group: Mapping[str, Any], state: str) -> str | None:
     if state == "unconfigured":
         if group.get("requiresReadyProvider"):
             return "add a provider whose home exists under `providers`"
-        fields = ["`{0}.{1}`".format(path, rule["field"]) for rule in group.get("requires", [])]
+        fields = []
+        for rule in group.get("requires", []):
+            names = rule["anyPresent"] if "anyPresent" in rule else [rule["field"]]
+            fields.append(" or ".join("`{0}.{1}`".format(path, name) for name in names))
         return "set " + " and ".join(fields) if fields else None
     if state == "unavailable":
-        targets = ["`{0}.{1}` to an existing {2}".format(path, target["field"], target["kind"])
-                   for target in group.get("targets", [])]
+        targets = []
+        for target in group.get("targets", []):
+            name = target["field"]
+            value = values.get(name)
+            if value is None:
+                continue
+            key = "`{0}.{1}`".format(path, name)
+            template = target.get("template")
+            if template and isinstance(value, str) and template in value:
+                targets.append("check the directory before {0} in {1}".format(template, key))
+            else:
+                targets.append("point {0} to an existing {1}".format(key, target["kind"]))
         if targets:
-            return "point " + " and ".join(targets)
+            return " and ".join(targets)
         if group.get("requiresReadyProvider"):
             return "add a provider whose home exists under `providers`"
     return None
@@ -116,7 +129,7 @@ def diagnose(config_path: str | None = None,
             body = resolved["sources"][group["id"]]
             state = str(body.get("state"))
             sources.append({"id": group["id"], "state": state,
-                            "hint": source_hint(group, state),
+                            "hint": source_hint(group, state, body),
                             "problem": bool(body.get("enabled")) and state in NEEDS_SETTING})
         # The roster starts claude for jobs and for interactive sessions; the
         # agents source reads transcripts and starts nothing.

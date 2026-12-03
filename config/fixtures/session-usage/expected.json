@@ -1,0 +1,24 @@
+{
+  "config": {
+    "stateDir": "<FIXTURE>/machine/.local/state/llm-fleet",
+    "speech": {"tempDirectory": "<TEMP>"},
+    "mods": {"typing": {"stateDir": "<FIXTURE>/machine/.local/state/llm-fleet/typing"}},
+    "providers": [
+      {"id": "one", "label": "one", "home": "<FIXTURE>/east", "enabled": true,
+       "adapter": "claude-code", "usageProvider": "claude", "state": "ready"},
+      {"id": "two", "label": "two", "home": "<FIXTURE>/west", "enabled": true,
+       "adapter": "claude-code", "usageProvider": "deepseek", "state": "ready"},
+      {"id": "three", "label": "three", "home": "<FIXTURE>/other", "enabled": true,
+       "adapter": "claude-code", "usageProvider": "claude", "state": "ready"}
+    ],
+    "sources": {
+      "jobs": {"state": "ready", "providers": ["one", "two", "three"]},
+      "interactive": {"state": "ready", "providers": ["one", "two", "three"]},
+      "agents": {"state": "ready", "providers": ["one", "two", "three"]},
+      "rates": {"state": "ready"},
+      "sessionUsage": {"enabled": true, "state": "ready", "providers": ["one", "two", "three"]},
+      "statusline": {"enabled": false, "state": "disabled", "codexSessions": "<FIXTURE>/rollouts"}
+    },
+    "limits": {"sessionUsageFiles": 1}
+  }
+}

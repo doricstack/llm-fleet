@@ -66,19 +66,20 @@ import type { PaneConfig } from "../components/options.js";
 import type { FleetFold } from "../types";
 import { GEOMETRY, paneConfigFrom, paneOptions, SECTIONS } from "../components/options.js";
 import { recolor, THEME } from "../components/palette.js";
-import { CLOSE, DETAILS_PREFIX, drawnFolds, FOCUS_CLEAR, FOCUS_PREFIX, HIDE_PREFIX,
+import { CLOSE, DETAILS_PREFIX, drawnFolds, FOCUS_CLEAR, FOCUS_PREFIX, HIDE_PREFIX, SUBGROUP_PREFIX,
          REPLY_PENDING_SECONDS, replyKey, replyText, SHOW_ALL_PREFIX, switchedOff, TOGGLE_ALL,
          TOGGLE_PREFIX, unreadableKey,
          type Focus, type PaneActions, type PaneOptions, type RepliesPaused }
   from "../components/pane.js";
-import { mask } from "../components/mask.js";
+import { DEFAULT_NAME_CHARACTERS, mask } from "../components/mask.js";
 import { pendingSources, stepStream } from "../components/stream.js";
 import { isReading, isRefusal, surfaceTree } from "../components/surface.js";
 import { bandConfigFrom, bandCounts, bandItems, bandTree, hiddenLimitFrom } from "../components/band.js";
+import { attentionCount, attentionItems } from "../components/attention.js";
 import { bindPrimitives, drawsFields, mount, type HostElements } from "../components/mount.js";
 import { snapshotFrom } from "../components/snapshot.js";
 import { newEvents, type FleetEvent } from "../components/alerts.js";
-import { money, pricedCost, sessionDocument, withSession } from "../components/session.js";
+import { bandSpend, money, pricedCost, sessionDocument, withSession } from "../components/session.js";
 import { animate, BLINK_MS, motionMemory, SLIDE_MS, type Motion } from "../components/motion.js";
 import type { Pane } from "../components/layout.js";
 import { firstName, speakRequest, speakStatus, speechInfo, SPEAK_USAGE, voiceList, voiceOrder,
@@ -157,6 +158,16 @@ const FRAME_LIMIT = Math.ceil((BLINK_MS + SLIDE_MS) / FRAME_MS) + 2;
  */
 export const READING_KEY = "last-reading";
 /**
+ * The largest reading drawn from the store, until a reading says otherwise
+ * (`limits.storedReadingBytes`).
+ *
+ * The store outlives the process and is written by whatever build ran last, so
+ * a value there is untrusted input like a reader's output. A reading over this
+ * bound is not drawn: it is more than this pane is willing to validate and
+ * render, and refusing it costs one read of the machine.
+ */
+export const STORED_READING_BYTES = 8 * 1024 * 1024;
+/**
  * Where a live governor run's counts are kept, apart from the whole reading.
  *
  * A count read never writes the whole reading back. The store has no
@@ -231,6 +242,86 @@ export function needsSessionRead(hasReading: boolean, sessionId: string,
 export function sessionVoiceKey(sessionId: string): string {
   return VOICE_KEY + ":" + sessionId;
 }
+
+/**
+ * How long one store read may stand before this session stops waiting on it.
+ *
+ * The declared engine has no cancellable or bounded store read, so a store that
+ * never answers would otherwise hold the pane on its reading sentence for the
+ * session. One look interval is the bound; the read itself is left to finish
+ * where the host can still use its answer.
+ */
+export const STORE_READ_MS = LOOK_MS;
+/**
+ * One value from the plugin store, or nothing once the store has had its bound
+ * to answer.
+ *
+ * Every read that decides whether to read the machine goes through here. Each
+ * read is listed while it is out and stamped with the session's clock when it
+ * started, so the look timer can give up on the ones that have stood past
+ * `STORE_READ_MS`. A store that misses the bound is marked hung for the session:
+ * the reads after it answer at once and the machine is read on every look
+ * instead of being waited on.
+ */
+function readStore($: Engine, state: State, key: string): Promise<unknown> {
+  if (state.storeHung) {
+    return Promise.resolve(undefined);
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const wait: StoreWait = { seenAt: null,
+                              finish: (value: unknown): void => {
+                                if (done) {
+                                  return;
+                                }
+                                done = true;
+                                state.storeWaits.delete(wait);
+                                resolve(value);
+                              } };
+    state.storeWaits.add(wait);
+    try {
+      void $.clock.now().then((ms) => { wait.seenAt = ms; }).catch(() => undefined);
+    } catch {
+      // No clock: the first turn of the look timer stamps it instead.
+    }
+    try {
+      void $.store.get(key).then(wait.finish, () => wait.finish(undefined));
+    } catch {
+      // A store that refuses the read outright is the same answer as one that
+      // failed it: nothing to draw from here.
+      wait.finish(undefined);
+    }
+  });
+}
+/**
+ * Give up on every store read that has stood past its bound.
+ *
+ * Called from the timer, never from a paint: a paint says nothing about how long
+ * a read has been out, and the look timer is the engine's own clock for this
+ * session. A read the timer first sees here is stamped and given a full bound;
+ * one it has seen before is given up on once that bound has passed. A read that
+ * lands after it is not used; the machine read it frees is the fresher answer.
+ */
+function expireStoreWaits(state: State, nowMs: number): void {
+  if (state.storeWaits.size === 0) {
+    return;
+  }
+  const due: StoreWait[] = [];
+  for (const wait of state.storeWaits) {
+    if (wait.seenAt === null) {
+      wait.seenAt = nowMs;
+    } else if (nowMs - wait.seenAt >= STORE_READ_MS) {
+      due.push(wait);
+    }
+  }
+  if (due.length === 0) {
+    return;
+  }
+  state.storeHung = true;
+  for (const wait of due) {
+    wait.finish(undefined);
+  }
+}
 /**
  * When speech was switched on, in epoch milliseconds, for every session running
  * then; `false`, absent, or anything else is off.
@@ -250,6 +341,7 @@ export function speechIsOn(value: unknown): boolean {
 }
 /** How often a session looks for the switch another session pressed. */
 export const SPEECH_POLL_MS = 1_500;
+const SPEECH_DISABLED = "Speech is disabled in the configuration (speech.enabled).";
 /** Where the person's own word on the key tips is kept: false is off, anything else is no word. */
 export const TIPS_KEY = "key-tips";
 /** Where the tab color is written, inside the plugin. */
@@ -271,12 +363,12 @@ export const SETTINGS_MS = 10_000;
  * carries it, and what stands in before one lands.
  */
 type AlertConfig = { toast: boolean; notify: boolean; toastMs: number; snapshotMs: number;
-                     synthesisMs: number; snapshotSeconds: number; liveMs: number;
+                     snapshotSeconds: number; liveMs: number;
                      copyToastMs: number; tabCommandMs: number; keyTipMs: number; tint: TabTint;
                      helperMs: number; worktreeHelperMs: number; clockMs: number;
                      streamStepMs: number };
 const ALERT_DEFAULTS: AlertConfig = { toast: true, notify: true, toastMs: 8000,
-                                      snapshotMs: LOOK_MS, synthesisMs: 30_000,
+                                      snapshotMs: LOOK_MS,
                                       snapshotSeconds: STALE_SECONDS, liveMs: LIVE_MS,
                                       copyToastMs: 6000, tabCommandMs: 5_000, keyTipMs: 30_000,
                                       tint: TINT_DEFAULTS, helperMs: 25_000, worktreeHelperMs: 60_000,
@@ -290,7 +382,7 @@ export function alertConfigFrom(documents: unknown): AlertConfig {
   }
   const flag = (key: "toast" | "notify") =>
     typeof carried[key] === "boolean" ? carried[key] as boolean : ALERT_DEFAULTS[key];
-  const span = (key: "toastMs" | "snapshotMs" | "synthesisMs" | "snapshotSeconds"
+  const span = (key: "toastMs" | "snapshotMs" | "snapshotSeconds"
                       | "liveMs" | "copyToastMs" | "tabCommandMs" | "keyTipMs"
                       | "helperMs" | "worktreeHelperMs" | "clockMs" | "streamStepMs") => {
     const value = carried[key];
@@ -303,7 +395,7 @@ export function alertConfigFrom(documents: unknown): AlertConfig {
   // it, and the panes would drift apart again.
   const shared = typeof carried.liveMs === "number";
   return { toast: flag("toast"), notify: flag("notify"), toastMs: span("toastMs"),
-           snapshotMs: shared ? span("snapshotMs") : ALERT_DEFAULTS.snapshotMs, synthesisMs: span("synthesisMs"),
+           snapshotMs: shared ? span("snapshotMs") : ALERT_DEFAULTS.snapshotMs,
            snapshotSeconds: span("snapshotSeconds"), liveMs: span("liveMs"),
            copyToastMs: span("copyToastMs"), tabCommandMs: span("tabCommandMs"),
            keyTipMs: span("keyTipMs"), tint: tintFrom(carried.tabTint),
@@ -389,10 +481,25 @@ function setView(state: State,
  * and a reading is not state that outlives it.
  */
 type Held = { documents: unknown; at: number; liveAt?: number } | { reason: string; at: number };
+/** One store read this session is waiting on, and when it was seen to start. */
+type StoreWait = { finish: (value: unknown) => void; seenAt: number | null };
 type State = {
   held: Held | null;
   /** Whether a look at the store is out. */
   looking: boolean;
+  /**
+   * The store reads this session has out, each settled by the answer, by a
+   * refusal, or by the look timer giving up on it.
+   */
+  storeWaits: Set<StoreWait>;
+  /**
+   * Whether the store has missed a look interval here.
+   *
+   * From then on this session asks it nothing and reads the machine on every
+   * look: a store that did not answer one read is not the cheaper answer it is
+   * meant to be, and waiting on it again would hold the pane a second time.
+   */
+  storeHung: boolean;
   /** Whether this session is reading the whole machine for every session. */
   readingWhole: boolean;
   /** Whether this session is reading a live run's counts for every session. */
@@ -492,6 +599,7 @@ type State = {
   bandFloor: number;
   /** The rows a person pressed open, by the key the row carries. */
   details: Record<string, true>;
+  expandedGroups: Record<string, boolean>;
   /**
    * Whether pacer's switch-off waits for the press that confirms it.
    */
@@ -516,6 +624,10 @@ type State = {
   sessionId: string;
   /** The identifier the reading in hand was taken with, so a later one can tell it priced this session. */
   sessionIdRead: string;
+  sessionUsage?: { id: string; at: number; value: unknown };
+  usageRead?: { id: string; at: number };
+  /** Start order across whole and session-only reads, including reads started in the same tick. */
+  usageGeneration: number;
   /** The model this session runs, for pricing a routed session; empty until the engine says. */
   modelId?: string;
   /** The event keys already raised, or null before the first fresh reading. */
@@ -624,13 +736,49 @@ type Carried = { documents: unknown; at: number; liveAt?: number };
  * is not a reading is not drawn as one, and the test for that is the surface's
  * own, so a stored value can never be a shape the pane would refuse to draw.
  */
-function isCarried(value: unknown): value is Carried {
+function isCarried(value: unknown, limit = STORED_READING_BYTES): value is Carried {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
   const candidate = value as { documents?: unknown; at?: unknown };
   return typeof candidate.at === "number" && Number.isFinite(candidate.at)
-    && isReading(candidate.documents as ReaderDocuments | null);
+    && isReading(candidate.documents as ReaderDocuments | null)
+    && withinStoredBound(value, limit);
+}
+
+/**
+ * Whether a stored value fits the reading's byte bound.
+ *
+ * The value crosses a process boundary as JSON and is measured the way it
+ * arrived, in UTF-8 bytes. A value that cannot be serialized at all is one no
+ * build wrote as JSON, so it is refused too.
+ */
+function withinStoredBound(value: unknown, limit: number): boolean {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    return false;
+  }
+  if (text === undefined) {
+    return false;
+  }
+  let bytes = 0;
+  for (let index = 0; index < text.length && bytes <= limit; index += 1) {
+    const code = text.codePointAt(index) as number;
+    if (code > 0xffff) {
+      index += 1;
+    }
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes <= limit;
+}
+
+/** The largest stored reading, as the reading in hand asks: its own, or the packaged default. */
+function storedReadingLimit(documents: unknown): number {
+  const bound = paneConfigFrom(documents)?.storedReadingBytes;
+  return typeof bound === "number" && Number.isFinite(bound) && bound >= 1
+    ? bound : STORED_READING_BYTES;
 }
 
 /** What the store holds under `COUNTS_KEY`: pacer's slots and when they were read. */
@@ -969,6 +1117,13 @@ function keepTime($: Engine, state: State): void {
  * place a process may run.
  */
 function refresh($: Engine, state: State, from: "timer" | "paint" | "press" = "timer"): void {
+  // The look timer is the one clock this session is handed, so it is what gives
+  // up on a store read that has stood past its bound: see `expireStoreWaits`.
+  if (from === "timer") {
+    void $.clock.now()
+      .then((ms) => expireStoreWaits(state, ms))
+      .catch(() => undefined);
+  }
   // Every paint of a stale pane lands here while a look is out, so nothing
   // before this line may ask for a frame: asking on every paint drew sixty
   // frames a second until the read landed. A paint asks only because the whole
@@ -998,12 +1153,14 @@ function refresh($: Engine, state: State, from: "timer" | "paint" | "press" = "t
  */
 async function share($: Engine, state: State): Promise<void> {
   const [stored, counts, replied] = await Promise.all([
-    $.store.get(READING_KEY).catch(() => undefined),
-    $.store.get(COUNTS_KEY).catch(() => undefined),
-    $.store.get(REPLIED_KEY).catch(() => undefined),
+    readStore($, state, READING_KEY),
+    readStore($, state, COUNTS_KEY),
+    readStore($, state, REPLIED_KEY),
   ]);
   heardReplies($, state, replied);
-  if (isCarried(stored) && newer(stored, state.held)) {
+  const limit = state.held !== null && "documents" in state.held
+    ? storedReadingLimit(state.held.documents) : STORED_READING_BYTES;
+  if (isCarried(stored, limit) && newer(stored, state.held)) {
     adopt($, state, stored);
   }
   if (isLive(counts)) {
@@ -1035,6 +1192,9 @@ function look($: Engine, state: State, now: number): void {
   const held = state.held;
   const interval = state.alerts.snapshotSeconds;
   const age = held === null ? Number.POSITIVE_INFINITY : now - held.at;
+  if (held && "documents" in held && age >= 0 && age < interval) {
+    readOwnUsage($, state, held);
+  }
   // A reading dated well ahead of this clock is as unusable as an old one: every
   // age drawn from it is negative, and it never ages into being read again.
   if ((age >= interval || age < -AHEAD_SECONDS) && !state.readingWhole) {
@@ -1173,9 +1333,47 @@ function fold($: Engine, state: State, counts: Live): void {
  * session may never read the machine itself; what was already seen is not
  * raised again, and the first reading a session holds starts its record.
  */
+function sharedDocuments(documents: unknown): unknown {
+  const session = (documents as ReaderDocuments | null)?.session as Record<string, unknown> | undefined;
+  if (!session || !session.sessionUsage) return documents;
+  const { sessionUsage, ...fields } = session;
+  return { ...(documents as ReaderDocuments), session: { ...fields, readOwnUsage: true } };
+}
+
+function ownDocuments(state: State, documents: unknown): unknown {
+  const kept = state.sessionUsage;
+  if (!kept || kept.id !== state.sessionId) return documents;
+  // A document that is no object is not one to attach anything to: it goes to
+  // the surface as it came, which draws its own broken-read or failed notice
+  // instead of a paint that throws.
+  if (typeof documents !== "object" || documents === null) return documents;
+  const reading = documents as ReaderDocuments;
+  return { ...reading, session: { ...(reading.session as object), sessionUsage: kept.value } };
+}
+
+function readOwnUsage($: Engine, state: State, held: { documents: unknown; at: number }): void {
+  const session = (held.documents as ReaderDocuments | null)?.session as { readOwnUsage?: boolean } | undefined;
+  const id = state.sessionId;
+  if (!id || !session?.readOwnUsage || (state.sessionUsage?.id === id && state.sessionUsage.at >= held.at)
+      || (state.usageRead?.id === id && state.usageRead.at >= held.at)) return;
+  const request = { id, at: held.at };
+  const generation = ++state.usageGeneration;
+  state.usageRead = request;
+  void readOnce($, state.alerts.helperMs, ["--only", "session", "--session", id, "--model", state.modelId ?? ""])
+    .then((answer) => {
+      if (state.ended || state.sessionId !== id || generation !== state.usageGeneration || !answer) return;
+      const result = "documents" in answer ? (answer.documents as ReaderDocuments | null)?.session : null;
+      const usage = (result as { sessionUsage?: { sessionId?: string } } | null)?.sessionUsage;
+      const value = usage?.sessionId === id ? usage : { sessionId: id, state: "unavailable", providers: [],
+        reason: "reason" in answer ? answer.reason : "session reader returned no matching usage" };
+      state.sessionUsage = { ...request, value };
+      $.ui.invalidate("ui.render");
+    }).finally(() => { if (state.usageRead === request) state.usageRead = undefined; });
+}
+
 function adopt($: Engine, state: State, stored: Carried): void {
   const fresh = state.held === null || !("documents" in state.held) || stored.at > state.held.at;
-  const kept = withNewerLive(state.held, stored.documents,
+  const kept = withNewerLive(state.held, sharedDocuments(stored.documents),
                                typeof stored.liveAt === "number" ? stored.liveAt : stored.at);
   state.held = { documents: kept.documents, at: stored.at, liveAt: kept.liveAt };
   state.alerts = alertConfigFrom(stored.documents);
@@ -1217,6 +1415,7 @@ async function readWhole($: Engine, state: State, fresh = false): Promise<void> 
   const started = (await $.clock.now()) / 1000;
   // A probe of every worktree takes longer than a read from their cache.
   const asked = state.sessionId;
+  const generation = ++state.usageGeneration;
   const result = await readOnce($, fresh ? state.alerts.worktreeHelperMs : state.alerts.helperMs,
                                [...(fresh ? [FRESH_WORKTREES] : []), FRESH_RATES,
                                 "--session", state.sessionId, "--model", state.modelId ?? ""])
@@ -1241,6 +1440,13 @@ async function readWhole($: Engine, state: State, fresh = false): Promise<void> 
   // landed is known for what it is and read again with it.
   state.sessionIdRead = asked;
   if ("documents" in result) {
+    const session = (result.documents as ReaderDocuments | null)?.session;
+    const usage = (session as { sessionUsage?: { sessionId?: string } } | null)?.sessionUsage;
+    if (!state.ended && generation === state.usageGeneration && asked && asked === state.sessionId
+        && usage?.sessionId === asked) {
+      state.sessionUsage = { id: asked, at: result.at, value: usage };
+    }
+    result.documents = sharedDocuments(result.documents);
     const kept = withNewerLive(state.held, result.documents, started);
     state.held = { documents: kept.documents, at: result.at, liveAt: kept.liveAt };
   } else {
@@ -1260,8 +1466,8 @@ async function readWhole($: Engine, state: State, fresh = false): Promise<void> 
     // written before the claim is let go, so a session that claims next finds it,
     // and not over a newer whole reading: two sessions read at once when a claim
     // lapses, and the one that finishes last is not the one that read last.
-    const stored: unknown = await $.store.get(READING_KEY).catch(() => undefined);
-    if (!(isCarried(stored) && stored.at > result.at)) {
+    const stored: unknown = await readStore($, state, READING_KEY);
+    if (!(isCarried(stored, storedReadingLimit(result.documents)) && stored.at > result.at)) {
       await $.store.set(READING_KEY, { at: result.at, liveAt: started,
                                        documents: result.documents })
         .catch(() => undefined);
@@ -1335,7 +1541,7 @@ async function readPacerLive($: Engine, state: State, liveAt: number): Promise<v
   fold($, state, counts);
   // Kept only when no newer slots are there: two sessions read at once when a
   // claim lapses, and the one that finishes last is not the one that read last.
-  const stored: unknown = await $.store.get(COUNTS_KEY).catch(() => undefined);
+  const stored: unknown = await readStore($, state, COUNTS_KEY);
   if (!(isLive(stored) && stored.at >= liveAt)) {
     await $.store.set(COUNTS_KEY, counts).catch(() => undefined);
   }
@@ -1351,7 +1557,7 @@ async function readPacerLive($: Engine, state: State, liveAt: number): Promise<v
  * rather than a pane that never reads again.
  */
 async function claim($: Engine, state: State, key: string, now: number): Promise<boolean> {
-  const current = await $.store.get(key).catch(() => undefined) as
+  const current = await readStore($, state, key) as
     { at?: unknown; by?: unknown } | undefined;
   if (typeof current === "object" && current !== null && typeof current.at === "number"
       && current.by !== state.token && current.at <= now + AHEAD_SECONDS
@@ -1369,7 +1575,7 @@ async function claim($: Engine, state: State, key: string, now: number): Promise
  * and letting the other session's claim go would let a third read beside it.
  */
 async function release($: Engine, state: State, key: string): Promise<void> {
-  const current = await $.store.get(key).catch(() => undefined) as { by?: unknown } | undefined;
+  const current = await readStore($, state, key) as { by?: unknown } | undefined;
   if (typeof current === "object" && current !== null && current.by !== state.token) {
     return;
   }
@@ -1390,11 +1596,10 @@ function hydrate($: Engine, state: State): void {
     return;
   }
   state.hydrated = true;
-  void $.store.get(READING_KEY)
-    .catch(() => undefined)
+  void readStore($, state, READING_KEY)
     .then((stored: unknown) => {
       if (state.held === null && isCarried(stored)) {
-        state.held = { documents: stored.documents, at: stored.at,
+        state.held = { documents: sharedDocuments(stored.documents), at: stored.at,
                        ...(typeof stored.liveAt === "number"
                          ? { liveAt: stored.liveAt } : {}) };
         // The settings travel with the reading, so a pane opened on the one the
@@ -1403,6 +1608,7 @@ function hydrate($: Engine, state: State): void {
         state.alerts = alertConfigFrom(stored.documents);
         state.timesKnown = true;
         limitHidden(state, stored.documents);
+        readOwnUsage($, state, state.held);
         $.ui.invalidate("ui.render");
       } else if (state.held === null) {
         refresh($, state);
@@ -1657,7 +1863,7 @@ function heardReplies($: Engine, state: State, value: unknown): void {
  * them may show there what the pane hides.
  */
 async function say($: Engine, text: string, timeoutMs: number): Promise<void> {
-  await $.ui.toast(mask(text).text, { timeoutMs });
+  await $.ui.toast(mask(text, DEFAULT_NAME_CHARACTERS).text, { timeoutMs });
 }
 
 /**
@@ -1669,19 +1875,19 @@ async function say($: Engine, text: string, timeoutMs: number): Promise<void> {
  * said nothing is a press that looks broken.
  */
 async function copyLine($: Engine, state: State, surface: string, text: string,
-                        what: string): Promise<void> {
+                        what: string, display = text): Promise<void> {
   const timeoutMs = state.alerts.copyToastMs;
   try {
     // The clipboard gets the real line; only what is said about it is masked.
     const copied = await $.ui.copy({ text, surface });
     if (copied.isCopied) {
-      await say($, "fleet: copied " + what + ": " + text, timeoutMs);
+      await say($, "fleet: copied " + what + ": " + display, timeoutMs);
       return;
     }
     await say($, "fleet: could not copy " + what + " ("
-              + (copied.reason ?? "no reason given") + "): " + text, timeoutMs);
+              + (copied.reason ?? "no reason given") + "): " + display, timeoutMs);
   } catch {
-    await say($, "fleet: could not copy " + what + ": " + text, timeoutMs);
+    await say($, "fleet: could not copy " + what + ": " + display, timeoutMs);
   }
 }
 
@@ -2016,7 +2222,9 @@ async function sendHeld($: Engine, state: State, job: Job,
 /** The presses a pane drawn on `surface` answers, each one run off the paint. */
 function paneActions($: Engine, state: State, surface: string): PaneActions {
   return {
-    copy: (text, what) => { void copyLine($, state, surface, text, what).catch(() => undefined); },
+    copy: (text, what, display) => {
+      void copyLine($, state, surface, text, what, display).catch(() => undefined);
+    },
     refuse: (why) => {
       void Promise.resolve()
         .then(() => say($, "fleet: " + why, state.alerts.copyToastMs))
@@ -2026,6 +2234,18 @@ function paneActions($: Engine, state: State, surface: string): PaneActions {
     resend: (job) => { void resendReply($, state, job).catch(() => undefined); },
     clearAnswered: () => { void clearAnswered($, state).catch(() => undefined); },
     clearUnreadable: (job) => { void clearUnreadable($, state, job).catch(() => undefined); },
+    // An inbox row pressed opens the section the item came from, because the
+    // item's state is not where it is drawn: a worktree that needs a decision
+    // waits for its person, and a pane narrowed to what waits holds no worktree
+    // row. The press sets no filter: the inbox is drawn only on a pane that has
+    // none, and a filter left standing when the view ended narrowed the next
+    // open to the figures' own sections, stranding a worktree or pacer item
+    // behind "Showing 0 waiting rows". A filter is a narrowing a person chose
+    // with a figure's press, and this is not one.
+    focus: (_filter, section) => {
+      setView(state, { section: section ?? null, chosen: true });
+      $.ui.invalidate("ui.render");
+    },
   };
 }
 
@@ -2033,12 +2253,18 @@ function paneActions($: Engine, state: State, surface: string): PaneActions {
  * What this session has spent, as the band's chip says it, or null when nothing
  * priced it or it has spent nothing yet.
  *
- * The figure is the one the pane's own Cost tile draws, by the same rule: the
- * reader's price of a routed session where it took one, and the host's figure
- * otherwise. Two surfaces that disagreed about the money would be a lie in one
- * of them.
+ * When the session reader has produced a card, the chip is the card's total and
+ * says which model it came from, because that figure covers every provider the
+ * session used. Without a card the chip falls back to the figure the pane's own
+ * cost tile draws, by the same rule, so two surfaces never disagree about one
+ * session's money; a card that priced nothing is no fallback at all, since the
+ * host's table is not that session's bill.
  */
 function sessionSpend(snapshot: Snapshot | null): string | null {
+  const card = snapshot?.session?.usageCard;
+  if (card !== undefined) {
+    return bandSpend(card);
+  }
   const cost = pricedCost(snapshot?.session);
   // A spend of nothing is no news: the chip is for a figure worth the band's
   // width, and a session that has spent nothing already says so on its row.
@@ -2462,7 +2688,7 @@ async function alert($: Engine, state: State, fired: FleetEvent) {
   if ((await helper($, ["claim", fired.key])).exitCode !== 0) {
     return;
   }
-  await $.ui.notify(mask(fired.text).text, { title: "llm-fleet" }).catch(() => undefined);
+  await $.ui.notify(mask(fired.text, DEFAULT_NAME_CHARACTERS).text, { title: "llm-fleet" }).catch(() => undefined);
   // Said aloud by the one session that took the claim, so the machine says it
   // once. Not awaited: a voice that is slow must not hold up the next alert.
   if (fired.spoken !== undefined) {
@@ -2480,8 +2706,14 @@ async function alert($: Engine, state: State, fired: FleetEvent) {
  * another session, and speech going off stops the clip playing here.
  */
 async function speechOn($: Engine, state: State): Promise<boolean> {
-  const isOn = speechIsOn(await $.store.get(SPEECH_ON_KEY).catch(() => undefined));
+  const switchedOn = speechIsOn(await $.store.get(SPEECH_ON_KEY).catch(() => undefined));
+  const info = switchedOn ? await readSpeech($, state) : null;
+  const isOn = switchedOn && info?.state !== "off";
+  const wasOn = state.speechOn === true;
   heard($, state, isOn);
+  if (state.interactive && isOn && !wasOn && info?.state === "unavailable") {
+    await say($, "fleet: " + voiceReply(null, info.reason), state.alerts.toastMs).catch(() => undefined);
+  }
   return isOn;
 }
 
@@ -2529,6 +2761,13 @@ async function switchSpeech($: Engine, state: State, isOn: boolean): Promise<voi
   await $.store.set(SPEECH_ON_KEY, turnedAt);
 }
 
+async function readSpeech($: Engine, state: State): Promise<SpeechInfo | null> {
+  if (state.speech === null) {
+    state.speech = speechInfo((await helper($, ["voices"])).stdout);
+  }
+  return state.speech;
+}
+
 /**
  * What speech is on this machine and the voice this session picked, with
  * whether speech is on now. The voices are asked once; the session's pick is
@@ -2536,22 +2775,19 @@ async function switchSpeech($: Engine, state: State, isOn: boolean): Promise<voi
  * before picks were each session's own.
  */
 async function voiced($: Engine, state: State): Promise<VoiceSetting | null> {
-  if (state.speech === null) {
-    const info = speechInfo((await helper($, ["voices"])).stdout);
-    if (info === null) {
-      return null;
-    }
-    state.speech = info;
+  const info = await readSpeech($, state);
+  if (info === null) {
+    return null;
   }
   if (state.voice === null || state.voiceFor !== state.sessionId) {
     const own = state.sessionId === "" ? undefined
       : await $.store.get(sessionVoiceKey(state.sessionId)).catch(() => undefined);
     const stored = own ?? await $.store.get(VOICE_KEY).catch(() => undefined);
-    state.voice = voiceSetting(stored, state.speech);
+    state.voice = voiceSetting(stored, info);
     state.voiceFor = state.sessionId;
   }
   const isOn = await speechOn($, state);
-  return state.speech.state === "ready" ? { ...state.voice, isOn } : null;
+  return { ...state.voice, isOn };
 }
 
 /** Say a line after whatever this session is saying now, never over it. */
@@ -2602,14 +2838,16 @@ async function sayNow($: Engine, state: State, text: string | ((voice: string) =
   if (info === null) {
     return { voice: null, reason: "speech has not been read" };
   }
+  if (info.state !== "ready") {
+    return { voice: null, reason: info.reason };
+  }
   let reason: string | null = null;
   for (const voice of voiceOrder(setting, state.voiceName, info.voices)) {
     if (!(await speechOn($, state)) || state.speechEpoch !== epoch) {
       return { voice: null, reason: "speech is off" };
     }
     const line = typeof text === "string" ? text : text(voice);
-    const run = await helper($, ["speak", "--voice=" + voice, "--", line],
-                             state.alerts.synthesisMs + 5_000);
+    const run = await helper($, ["speak", "--voice=" + voice, "--", line], info.speakMs);
     let file: string | null = null;
     try {
       const answer = JSON.parse(run.stdout) as { file?: unknown; reason?: unknown };
@@ -2828,6 +3066,9 @@ async function selectVoice($: Engine, state: State, args: string, generation: nu
   if (asked === "status") {
     return { text: speakStatus(current, state.voiceName, info) };
   }
+  if (asked.isOn && info.state === "off") {
+    return { text: SPEECH_DISABLED };
+  }
   if (!newest()) {
     return overtaken;
   }
@@ -2859,6 +3100,12 @@ async function selectVoice($: Engine, state: State, args: string, generation: nu
   if (!newest()) {
     return overtaken;
   }
+  if (info.state === "unavailable") {
+    if (!current.isOn) {
+      await say($, "fleet: " + voiceReply(null, info.reason), state.alerts.toastMs).catch(() => undefined);
+    }
+    return { text: speakStatus(asked, state.voiceName, info) };
+  }
   return { greeting: speak($, state,
                            (voice) => "Hi, it's " + firstName(voice)
                              + ". I'll let you know when a job needs you.", asked) };
@@ -2866,7 +3113,8 @@ async function selectVoice($: Engine, state: State, args: string, generation: nu
 
 export const register: Register = (on, options) => {
   launch = launchFrom(options);
-  const state: State = { held: null, looking: false, readingWhole: false, counting: false, hydrated: false, pressed: {},
+  const state: State = { held: null, looking: false, storeWaits: new Set(), storeHung: false,
+                         readingWhole: false, counting: false, hydrated: false, pressed: {},
                          restored: false, pressWrites: Promise.resolve(),
                          shownAll: {}, shownAllRestored: false,
                          putAway: {}, putAwayRestored: false, switchWrites: Promise.resolve(),
@@ -2874,11 +3122,11 @@ export const register: Register = (on, options) => {
                          bandOpens: 0,
                          bandBase: null, bandPending: false, bandLanded: 0, bandGeneration: 0,
                          bandFloor: 0,
-                         details: {},
+                         details: {}, expandedGroups: {},
                          confirmingPacer: false, pacerArmedAt: 0,
                          hidden: [], replied: [], replying: new Set(), cleared: [],
                          paused: null,
-                         sessionId: "", sessionIdRead: "", open: false,
+                         sessionId: "", sessionIdRead: "", usageGeneration: 0, open: false,
                          seen: null, alerts: ALERT_DEFAULTS, timesKnown: false, notify: options?.notify !== false,
                          speech: null, voice: null, voiceName: null, voiceSelection: 0, voiceFor: "",
                          speechOn: null, playing: null, voiceQueue: Promise.resolve(),
@@ -2999,10 +3247,21 @@ export const register: Register = (on, options) => {
   on("ui.close", async ($, event, next) => {
     if (event.id === PANE) {
       state.open = false;
-      // Escape ends no view: a filter is still there when the pane is opened
+      // Escape ends a one-section view, which is a look and not a choice: left
+      // standing it pinned that section open and folded every other one on the
+      // next open, with no press behind it. A filter is a
+      // narrowing a person chose and is still there when the pane is opened
       // again. It does count, so an open still in flight finds the person has
       // moved on and changes nothing when it lands.
-      setView(state);
+      setView(state, { section: null });
+      // The host's values are re-read when the pane opens again. Another load
+      // over this session may have pressed a fold, a switch or Show all since
+      // this one read them, and this load holds a snapshot from before that:
+      // reopening would draw the old snapshot until the next reload. The read
+      // merges under this load's own presses, so nothing it pressed is lost.
+      state.restored = false;
+      state.shownAllRestored = false;
+      state.putAwayRestored = false;
     }
     return next(event);
   });
@@ -3108,6 +3367,7 @@ export const register: Register = (on, options) => {
     // closes still asks the host, because closing is placed nowhere.
     if (asked === "close") {
       state.open = false;
+      setView(state, { section: null });
       await $.ui.close({ id: PANE });
       $.ui.invalidate("ui.render");
       return { text: `llm-fleet pane closed (${MARK}).` };
@@ -3118,6 +3378,7 @@ export const register: Register = (on, options) => {
     // answered empty.
     if (state.open) {
       state.open = false;
+      setView(state, { section: null });
       await $.ui.close({ id: PANE });
       $.ui.invalidate("ui.render");
       return { text: `llm-fleet pane closed (${MARK}).` };
@@ -3157,6 +3418,7 @@ export const register: Register = (on, options) => {
     const closer = (element: string): void => {
       if (element === CLOSE) {
         state.open = false;
+        setView(state, { section: null });
         void $.ui.close({ id: PANE })
           .then(() => $.ui.invalidate("ui.render"))
           .catch(() => undefined);
@@ -3225,10 +3487,39 @@ export const register: Register = (on, options) => {
     // Drawn while open, so the ages on it count between readings.
     keepTime($, state);
     const shown = streamed($, state, state.held);
+    // The pane derives the inbox from these inputs: the same dismissals, the
+    // same session and the same waiting span the band's count reads.
+    const band = bandConfigFrom(state.held.documents);
+    const options: PaneOptions = {
+      ...base,
+      // Presses only: what each section draws is worked out by the pane, from
+      // these and what stands now.
+      folded: state.pressed,
+      shownAll: state.shownAll,
+      expandedGroups: state.expandedGroups,
+      putAway: state.putAway,
+      viewSection: state.view.section,
+      // What the person chose stands; until they choose, the pane works out
+      // its own open from the reading this paint draws, and holds none of it.
+      focus: state.view.chosen ? state.view.focus : null,
+      focusAuto: !state.view.chosen,
+      details: state.details,
+      actions: paneActions($, state, e.surface),
+      replied: state.replied,
+      replyPendingSeconds: paneNumberFrom(state.held.documents, "replyPendingSeconds",
+                                          REPLY_PENDING_SECONDS),
+      cleared: state.cleared,
+      paused: state.paused,
+      fields: drawsFields(e.surface),
+      dismissed: state.hidden,
+      sessionId: state.sessionId,
+      waitingJobSeconds: band.waitingJobSeconds,
+    };
     // The age drawn beside the counts is the reading's, not this paint's: a
     // reading carried over from the last session is that old, and a reading
     // whose own clock is missing is still no newer than when it was read.
-    return surfaceTree({ documents: withSession(shown, state.engineSession) as never,
+    return surfaceTree({ documents: withSession(ownDocuments(state, shown), state.engineSession,
+                                                 state.sessionId) as never,
                          width, now, surface: e.surface,
                          takenAt: state.held.at,
                          transform: (drawn: Pane) => {
@@ -3261,6 +3552,15 @@ export const register: Register = (on, options) => {
                            // A section's "show all rows" control raises its
                            // ceiling for the rest of the session, and stands
                            // against a later reading the same way a fold does.
+                           if (element.startsWith(SUBGROUP_PREFIX)) {
+                             const id = element.slice(SUBGROUP_PREFIX.length);
+                             state.expandedGroups[id] = !state.expandedGroups[id];
+                             // A fold removes its rows immediately, including their presses.
+                             // Only a change in the reading should animate a departing job.
+                             state.motion = motionMemory();
+                             $.ui.invalidate("ui.render");
+                             return;
+                           }
                            if (element.startsWith(SHOW_ALL_PREFIX)) {
                              const name = element.slice(SHOW_ALL_PREFIX.length);
                              if (names.includes(name) && state.shownAll[name] !== true) {
@@ -3378,27 +3678,7 @@ export const register: Register = (on, options) => {
                              $.ui.invalidate("ui.render");
                            }
                          },
-                         options: withTipsWord(state, {
-                           ...base,
-                           // Presses only: what each section draws is worked
-                           // out by the pane, from these and what stands now.
-                           folded: state.pressed,
-                           shownAll: state.shownAll,
-                           putAway: state.putAway,
-                           viewSection: state.view.section,
-                           // What the person chose stands; until they choose,
-                           // the pane works out its own open from the reading
-                           // this paint draws, and holds none of it.
-                           focus: state.view.chosen ? state.view.focus : null,
-                           focusAuto: !state.view.chosen,
-                           details: state.details,
-                           actions: paneActions($, state, e.surface),
-                           replied: state.replied,
-                           replyPendingSeconds: paneNumberFrom(state.held.documents, "replyPendingSeconds",
-                                                               REPLY_PENDING_SECONDS),
-                           cleared: state.cleared,
-                           paused: state.paused,
-                           fields: drawsFields(e.surface) }) },
+                         options: withTipsWord(state, options) },
                        primitives);
   });
 
@@ -3433,7 +3713,8 @@ export const register: Register = (on, options) => {
     // This session's own figures come from the host where it has them, as they
     // do on the pane: the chip states the same money the pane's tile does.
     const snapshot = held !== null
-      ? snapshotFrom(withSession(held.documents, state.engineSession) as ReaderDocuments, held.at)
+      ? snapshotFrom(withSession(ownDocuments(state, held.documents), state.engineSession,
+                                 state.sessionId) as ReaderDocuments, held.at)
       : null;
     // The band draws states in the pane's tones, so a theme recolors both.
     const theme = paneConfigFrom(held?.documents)?.theme ?? THEME;
@@ -3443,8 +3724,8 @@ export const register: Register = (on, options) => {
     // there are instead of calling the machine quiet. Found by review,
     // 2026-11-23.
     const attention = snapshot !== null && held !== null
-      ? bandItems(snapshot, state.hidden, state.sessionId,
-                  { ...bandConfigFrom(held.documents), now: held.at }).length
+      ? attentionCount(attentionItems(snapshot, state.hidden, state.sessionId,
+                                      { ...bandConfigFrom(held.documents), now }))
       : undefined;
     return mount(recolor(bandTree({
       counts: snapshot ? bandCounts(snapshot, state.sessionId) : null,
@@ -3470,6 +3751,16 @@ export const register: Register = (on, options) => {
         return $.store.get(SPEECH_ON_KEY)
           .then((value) => speechIsOn(value), () => state.speechOn === true)
           .then(async (wasOn) => {
+            const info = await readSpeech($, state).catch(() => null);
+            if (info?.state === "off") {
+              await say($, SPEECH_DISABLED, state.alerts.toastMs);
+              return;
+            }
+            if (!wasOn && info === null) {
+              await say($, "fleet: " + voiceReply(null, "voice settings could not be read"),
+                        state.alerts.toastMs);
+              return;
+            }
             await switchSpeech($, state, !wasOn);
             if (!wasOn) {
               greet($, state);
@@ -3486,6 +3777,12 @@ export const register: Register = (on, options) => {
         // a press that trusted the paint would close a pane already closed.
         const flip = (isOpen: boolean) => {
           state.open = !isOpen;
+          if (isOpen) {
+            // A close is a close whichever control made it: the one-section
+            // view is a look and ends with the pane, as Escape and the close
+            // control already end it. A filter the person chose stands.
+            setView(state, { section: null });
+          }
           $.ui.invalidate("ui.render");
           return isOpen ? $.ui.close({ id: PANE })
             : $.ui.open({ id: PANE, title: `llm-fleet (${MARK})`, closeOnEscape: true });

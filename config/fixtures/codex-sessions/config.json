@@ -1,8 +1,10 @@
 {
   "sources": {
+    "sessionUsage": {"enabled": false},
     "statusline": {
       "enabled": true,
       "codexSessions": "/fixture/runner/.codex/sessions"
     }
-  }
+  },
+  "limits": {"sessionUsageFiles": 5}
 }

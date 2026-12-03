@@ -43,10 +43,10 @@ A session started before the update has no pane until it restarts. From a checko
 - The figures at the top are controls. Press **Working sessions**, **Waiting on you** or **Failed outcomes** to narrow the pane to those rows; a line under the controls says how many rows that is, with **Show all** to widen it again.
 - The pane opens on what failed when anything did: the sections holding a failure open on those rows and the rest are folded where they are, so no section leaves the pane. A fold you press yourself stands, and pressing a figure or **Show all** is your choice for the rest of the session.
 - A row that holds more than its two lines says so on its figures: press them to open the rest (path, provider, cleanup line, check list), and press again to close it.
-- A section heading folds it, and the keys section lists every binding the pane draws.
+- A section heading folds it, and the keys section lists every binding the pane draws: **This pane** over its own controls and the prompt tips, then **tmux** over the terminal bindings, which ship packaged so a machine that runs tmux needs no configuration.
 - The skills heading counts the findings in your own skills, apart from the ones under plugin installs, synced copies and built-ins, which it states beside that number. It counts what the scan found rather than the rows the pane had room to draw, so a count never shrinks to the size of the section.
 - On the band above the prompt, the figures open the pane narrowed to their state and the same figure pressed again widens it; what this session has spent sits beside them on a chip. A skill finding reaches the band only when it is in one of your own skills; one under a plugin install or another tool's folder stays in the pane.
-- The Pacer section draws every slot as a row of columns: the slot's own name, the project the run works for, its worktree, and how long it has been running. A slot pacer reserves is named rather than numbered. The project is read from the folder the run started in; a slot whose folder cannot be read shows its Worktree and no project rather than a guess.
+- The Pacer section draws every slot as a row of columns: the slot's own name, the project the run works for, its worktree, and how long it has been running. A slot pacer reserves is named rather than numbered. The project is read from the folder the run started in; a slot whose folder cannot be read shows its Worktree and no project rather than a guess. While a slot is held, pacer's own watchdog is asked too: a run the watchdog doubts is marked **suspect**, and one its condition has stood long enough to call stuck is marked **wedge**, each with the watchdog's reason and how long the condition has stood. A machine whose pacer predates the watchdog, or whose watchdog cannot answer, draws the table exactly as before.
 - What a row offers is copied or opened from its title: a job's attach line, a worktree's cleanup line, a pull request's page, a skill report command.
 
 ## Commands
@@ -55,8 +55,33 @@ A session started before the update has no pane until it restarts. From a checko
 - `/llm-fleet unhide` clears item dismissals recorded by an earlier version, so their alerts return.
 - `/llm-fleet doctor` and `/llm-fleet setup` are the two commands from the first run.
 - `/worktrees` opens the pane on its worktrees section with a fresh probe.
-- `/keys` opens the pane on its keys section, and `/keys tips off` turns off the key tip under the prompt.
+- `/keys` opens the pane on its keys section, and `/keys tips off` turns off the key tip under the prompt and both tip parts in the section, leaving the pane's own controls standing.
 - `/speak` picks this session's voice or switches speech on or off in every running session, once you have configured a speech command. A session started later joins speech as it stands: on when it is on in any session, off when it is off everywhere. Off stops the line playing and every line waiting.
+
+## Recording the status line's payload
+
+Claude Code hands every statusline command one JSON payload on stdin: the model, the session identifier, the context window, the cost, the rate-limit windows. The pane's Session section reads that payload from a file, so it needs one command in the middle that keeps it. `readers/payload.py` is that command: it records what arrived at `sources.statusline.payload` and prints nothing.
+
+Switch the source on and name the file, then call the writer from the statusline command you already run. The host hands the payload over once, so the command saves it and feeds the same bytes to your renderer:
+
+```sh
+#!/bin/sh
+exec python3 "<plugin folder>/readers/payload.py" --render your-statusline-command
+```
+
+Set the command to that script in your settings under `statusLine.command`, and set these in the configuration file:
+
+```json
+{
+  "sources": {
+    "statusline": { "enabled": true, "payload": "~/.local/state/llm-fleet/statusline.json" }
+  }
+}
+```
+
+For a custom configuration location, put `--config "<your config file>"` before `--render`. Pass any renderer arguments after its command. The writer reads up to the configured limit plus one byte, refuses oversized input before starting the renderer, and returns the renderer's exit status when it runs. On Windows, invoke the writer with `python`.
+
+A path holding `{session}` writes one file per session (`statusline-{session}.json`), which is what several sessions on one machine want; with no identifier in the payload that path records nothing rather than another session's figures. A payload over `limits.hostPayloadBytes` (one megabyte by default) is refused, never cut; an empty stream is recorded as empty; a write is a rename, so two sessions writing at once leave one whole payload. The writer also runs when the source is off, because the switch is about what the pane reads, not about what your status line is allowed to record.
 
 ## Settings
 
@@ -82,7 +107,7 @@ The pane draws in the terminal, the Claude desktop app and the VS Code extension
 
 Nothing about you or your sessions leaves your machine through the plugin. It holds no key and reads no credential to send anywhere. Every fact in the pane is read on this machine and drawn on it. A desktop notification (`$.ui.notify`) is shown by Claude Code on this machine and goes nowhere else, and the only messages it sends are `$.session.send` notes to the other Claude sessions on the same machine, each holding a job identifier and a short line such as a speech reply. It reads the conversation only through the transcripts and events the host hands it, never sends that text anywhere, and never changes it.
 
-The plugin makes one network request of its own, on by default: once a day it reads each model's public rate card from the page its provider publishes (Anthropic's pricing page for Claude, and the DeepSeek, Kimi and MiMo pricing pages for theirs), so a session's cost is priced at the rate the host it ran on charges. Each is a plain HTTPS GET for a public page, sent with no credential, cookie, session text, model usage or identifier of yours, from a background `readers/rates.py --refresh` that the pane's read starts and never waits on. `sources.rates.enabled: false` turns it off, and the pane then prices from the starter table it ships with; `sources.rates.cards` names the pages, so you can point a model at the host you use or drop one.
+The plugin makes one network request of its own, on by default: once a day it reads each model's public rate card from the page its provider publishes (the Anthropic, OpenAI, Gemini, DeepSeek, Kimi and MiMo pricing pages), so a session's cost is priced at the rate the host it ran on charges. Each is a plain HTTPS GET for a public page, sent with no credential, cookie, session text, model usage or identifier of yours, from a background `readers/rates.py --refresh` that the pane's read starts and never waits on. `sources.rates.enabled: false` turns it off, and the pane then prices from the starter table it ships with; `sources.rates.cards` names the pages, so you can point a model at the host you use or drop one.
 
 Two more things reach the network, and only because you turn them on: the pull-request source asks GitHub through your own `gh` login, and a custom section runs whatever command you give it. The one web address in the pane is a pull request's page on github.com, opened only when you press its row.
 
@@ -101,33 +126,42 @@ Every hook either answers its own command or drawing and returns, or passes the 
 
 ### The programs it runs, and why
 
-Every program runs as your user, from the list below, with its arguments built by the plugin and never through a shell.
+Every program runs as your user. The plugin starts programs directly except for Windows batch synthesizers, which run through the Windows command shell.
 
 The one place a command is assembled rather than written out in full is `hooks/llm-fleet.ts` around its only `$.process.run` call: it takes the interpreter from the plugin option, joins a reader's script name and that reader's own arguments to it, and starts it. The reader it starts is always one of the fixed names in the table below, so the program is your Python interpreter and the script is one of the plugin's own; nothing from a reading, a session or a configuration can add a program or an argument to it.
 
 | Program | Why |
 | --- | --- |
-| Your Python interpreter (the plugin option, `python3` by default) on the plugin's own scripts: `readers/snapshot.py`, `readers/alerts.py`, `readers/tab.py`, `readers/doctor.py`, `readers/setup.py`, `readers/pacer.py` and `readers/rates.py` | The reading behind the pane, alerts and speech, the terminal tab's color, the two first-run commands, pacer's switch, and the daily rate-card refresh, started detached after a read when a card is older than a day. The statusline scripts (`readers/host.py`, `readers/session.py`, `readers/transcript.py`) run only when your statusline starts them. |
+| `taskkill.exe` from the Windows system directory | Stops a reader command and its descendants when the reader has to end the command. |
+| Your Python interpreter (the plugin option, `python3` by default) on the plugin's own scripts: `readers/snapshot.py`, `readers/alerts.py`, `readers/tab.py`, `readers/doctor.py`, `readers/setup.py`, `readers/pacer.py`, `readers/rates.py` and `readers/payload.py` | The reading behind the pane, alerts and speech, the terminal tab's color, the two first-run commands, pacer's switch, the daily rate-card refresh started detached after a read when a card is older than a day, and the statusline payload your own statusline command hands it. The statusline scripts (`readers/host.py`, `readers/session.py`, `readers/transcript.py`) run only when your statusline starts them. |
 | `tmux show-options -gqv allow-passthrough` and `tmux display-message -p #{client_tty}` | Inside tmux only: whether the tab can be colored, and which terminal to color. |
 | `claude` | The session roster. |
 | `ps` | The machine's load, and which terminal a session runs in. |
 | `top -l 2 -n 0 -s 1` on macOS, or `wmic` (with PowerShell behind it) on Windows, or a plain read of `/proc/stat`, `/proc/loadavg` and `/proc/meminfo` on Linux | The processor and memory shares the Load section draws as meters. Nothing is run where the platform states nothing. |
 | `git` and `lsof` | A worktree's branch and state, and which process holds it, when the worktrees source is on. |
 | `gh` | Pull requests, when that source is on. |
-| Commands your configuration names | The speech command, your custom sections, pacer (asked for its status, and given on or off when you press its switch), and the cleanup, skill report and process-list commands. None runs until you configure it. |
+| `cmd.exe` | Runs a configured Windows `.cmd` or `.bat` synthesizer. The speech text goes to standard input. |
+| Commands your configuration names | The speech command, your custom sections, pacer's status, watchdog and switch commands, the cleanup, skill report and process-list commands, and the existing statusline renderer supplied to `readers/payload.py --render`. None runs until you configure it. |
 
-The outside commands run with your Anthropic variables and the common provider API key variables removed from their environment, and the configuration can add to that list but never shorten it.
+In a Windows batch wrapper, reading speech with `set /p` and expanding `%LINE%` in a command reintroduces command injection. Let the synthesizer read standard input directly. This wrapper assumes `synth.exe` is beside the batch file and accepts text on standard input.
+
+```bat
+@echo off
+"%~dp0synth.exe" %*
+```
+
+The statusline renderer is your own status line command, run the way the host runs it, so it receives the environment the host gave the statusline unchanged, credential variables included. Every other outside command runs with your Anthropic variables and the common provider API key variables removed from their environment.
 
 ### The files it writes
 
 - The starter configuration, once, from `/llm-fleet setup`, and never over a file already there.
 - Small records under its state directory (`$XDG_STATE_HOME/llm-fleet`, `%LOCALAPPDATA%\llm-fleet` or `~/.local/state/llm-fleet`): which alert was claimed, which reply was sent, whose turn the voice is, each terminal tab's color, and the rate cards last read with the time each was read (`records/rate-cards.json`).
-- Speech clips in the system temporary folder while speech is on, each removed once played.
+- Each synthesis call uses its own directory under `speech.tempDirectory`, which defaults to the system temporary folder. The helper removes the directory if it cannot hand back a clip. The session discards the directory after each playback attempt.
 - In Claude Code's own plugin store: the last reading, pacer's slot counts, the band items you dismissed, the replies sent, which session reads for the others, your speech and voice choice, and whether key tips are on. Your folds are never written there: a fold or switch you press lives in that session alone.
 
 ### The environment it reads
 
-The hooks module reads terminal identity only: `TERM_PROGRAM`, `TMUX`, `ITERM_SESSION_ID` and `LC_TERMINAL`. The Python scripts read `FLEET_CONFIG`, `HOME`, `USERPROFILE`, `CLAUDE_CONFIG_DIR`, `PATH`, `TMPDIR` and the XDG and Windows folder variables to find your configuration, homes and commands, and hand the rest of the environment, minus the removed variables above, to the commands they start. None of it is sent anywhere.
+The hooks module reads terminal identity only: `TERM_PROGRAM`, `TMUX`, `ITERM_SESSION_ID` and `LC_TERMINAL`. The Python scripts read `FLEET_CONFIG`, `HOME`, `USERPROFILE`, `CLAUDE_CONFIG_DIR`, `PATH`, `TMPDIR` and the XDG and Windows folder variables to find your configuration, homes and commands. Windows speech reads `PATHEXT` for program lookup. The scripts pass the rest of the environment to child commands with the variable removals listed above; the statusline renderer is the one child that keeps the host's environment. None of it is sent anywhere.
 
 No part of this plugin reads a credential from the environment or from a file: there is no API key, token or password among the names above, the pane and the hooks module read no environment variable at all beyond the four terminal-identity ones, and the plugin ships no credential of its own. Anything that needs a credential uses your own `gh` login through the `gh` command, which keeps and sends it itself; the plugin neither sees it nor forwards it.
 

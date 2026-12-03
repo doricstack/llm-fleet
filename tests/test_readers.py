@@ -46,6 +46,12 @@ if mode == "notalist":
 if mode == "sleep":
     time.sleep(30)
 rows = home / "rows.json"
+if mode in ("raw", "overflow"):
+    sys.stdout.buffer.write(rows.read_bytes())
+    sys.stdout.buffer.flush()
+    if mode == "overflow":
+        time.sleep(30)
+    sys.exit(0)
 print(rows.read_text(encoding="utf-8") if rows.exists() else "[]")
 '''
 
@@ -124,6 +130,18 @@ class RosterWindowTests(ReaderCase):
         # Past the window the read runs again and the new answer is drawn.
         after = roster.read_providers(config, environ=self.environment(), now=1_700_000_161.0)
         self.assertEqual([job["id"] for job in after["jobs"]], ["two"])
+
+    def test_changing_the_name_limit_refreshes_the_roster_inside_the_ttl(self):
+        self.rows(self.primary, [provider_row("one", name="x" * 40)])
+        config = self.config({"providers": self.homes("primary"),
+                              "cache": {"rosterSeconds": 60},
+                              "limits": {"nameCharacters": 12}})
+        for now, bound in ((100.0, 12), (101.0, 30), (102.0, 8)):
+            with self.subTest(bound=bound):
+                config["limits"]["nameCharacters"] = bound
+                result = roster.read_providers(config, environ=self.environment(), now=now)
+                self.assertEqual(result["state"], "ready")
+                self.assertEqual(result["jobs"][0]["name"], "x" * bound)
 
     def test_the_packaged_window_keeps_no_roster_at_all(self):
         self.rows(self.primary, [provider_row("one", state="working")])
@@ -313,6 +331,94 @@ class ReadingTests(ReaderCase):
         result = roster.read_providers(config, environ=self.environment(), now=1.0)
         self.assertEqual(result["jobs"][0]["cwd"], os.path.join("~", "work", "app"))
 
+    def test_a_name_past_the_question_bound_reaches_the_reading_whole(self):
+        # A name is not a question: the row draws it complete, and the bound that
+        # fits a question would cut a real branch or session name in two.
+        name = "session-" + "n" * 120
+        project = self.root / "spaces" / ("p" * 120)
+        project.mkdir(parents=True)
+        self.rows(self.primary, [provider_row("long-name", state="working", name=name,
+                                              cwd=str(project))])
+        config = self.config({"providers": self.homes("primary"),
+                              "limits": {"questionCharacters": 40}})
+        result = roster.read_providers(config, environ=self.environment(), now=1.0)
+        job = result["jobs"][0]
+        self.assertEqual(job["name"], name)
+        self.assertEqual(job["project"], "p" * 120)
+
+    def test_two_names_differing_only_in_their_last_character_stay_two(self):
+        prefix = "branch-" + "b" * 120
+        self.rows(self.primary, [provider_row("one", state="working", name=prefix + "a"),
+                                 provider_row("two", state="working", name=prefix + "b")])
+        config = self.config({"providers": self.homes("primary"),
+                              "limits": {"questionCharacters": 40}})
+        result = roster.read_providers(config, environ=self.environment(), now=1.0)
+        names = {job["id"]: job["name"] for job in result["jobs"]}
+        self.assertEqual(names["one"], prefix + "a")
+        self.assertEqual(names["two"], prefix + "b")
+
+    def test_a_name_past_the_name_bound_is_cut_at_the_bound(self):
+        # A name keeps a finite bound, far above any real one, and not none.
+        self.rows(self.primary, [provider_row("long", state="working", name="s" * 80)])
+        config = self.config({"providers": self.homes("primary"),
+                              "limits": {"nameCharacters": 50}})
+        result = roster.read_providers(config, environ=self.environment(), now=1.0)
+        self.assertEqual(result["jobs"][0]["name"], "s" * 50)
+
+    def test_names_are_cleaned_and_masked_before_the_bound(self):
+        self.rows(self.primary, [
+            provider_row("masked", name="token=abc12345"),
+            provider_row("invisible", name="to\u034fken=abc12345",
+                         cwd=str(self.root / "to\u034fken=abc12345")),
+            provider_row("spaced", name="  a  b\x00\u200bc  "),
+        ])
+        config = self.config({"providers": self.homes("primary"),
+                              "limits": {"nameCharacters": 12}})
+        result = roster.read_providers(config, environ=self.environment(), now=1.0)
+        self.assertEqual(result["state"], "ready")
+        names = {job["id"]: job["name"] for job in result["jobs"]}
+        self.assertEqual(names["masked"], "[masked]")
+        self.assertEqual(names["invisible"], "[masked]")
+        job = next(job for job in result["jobs"] if job["id"] == "invisible")
+        self.assertEqual(job["project"], "[masked]")
+        self.assertEqual(names["spaced"], "  a  bc  ")
+
+    def test_an_overlong_cwd_component_does_not_abort_roster(self):
+        project = "p" * 600
+        self.rows(self.primary, [provider_row("long-cwd", cwd=str(self.root / project))])
+        config = self.config({"providers": self.homes("primary"),
+                              "limits": {"nameCharacters": 700}})
+        result = roster.read_providers(config, environ=self.environment(), now=1.0)
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["jobs"][0]["project"], project)
+
+    def test_provider_output_at_the_byte_bound_is_read_and_one_more_byte_fails(self):
+        payload = json.dumps([provider_row("one")]).encode("utf-8")
+        self.rows(self.primary, [], mode="raw")
+        output = self.primary / "rows.json"
+        output.write_bytes(payload)
+        config = self.config({"providers": self.homes("primary"),
+                              "limits": {"commandOutputBytes": len(payload)}})
+        ready = roster.read_providers(config, environ=self.environment(), now=1.0)
+        self.assertEqual([job["id"] for job in ready["jobs"]], ["one"])
+        output.write_bytes(payload + b" ")
+        failed = roster.read_providers(config, environ=self.environment(), now=2.0)
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["jobs"], [])
+        self.assertEqual(failed["errors"][0]["reason"], f"output over {len(payload)} bytes")
+
+    def test_overflow_is_refused_while_the_provider_is_still_writing(self):
+        self.rows(self.primary, [], mode="overflow")
+        (self.primary / "rows.json").write_bytes(b"x" * 1025)
+        config = self.config({"providers": self.homes("primary"),
+                              "timeouts": {"commandSeconds": 2},
+                              "limits": {"commandOutputBytes": 1024}})
+        result = roster.read_providers(config, environ=self.environment(), now=1.0)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["jobs"], [])
+        self.assertEqual(result["errors"][0]["reason"], "output over 1024 bytes")
+
     def test_a_provider_row_without_a_usable_identity_still_reads(self):
         self.rows(self.primary, [{"kind": "background", "cwd": None},
                                  "not a row", 17])
@@ -415,9 +521,10 @@ class JobFileTests(ReaderCase):
 
     def test_a_waiting_job_carries_its_question_and_suggested_reply(self):
         self.state(self.primary, "waiting", {"needs": "Deploy?\x07", "suggestedReply": " yes "})
-        question, reply, digest = jobs.job_question(self.primary, "waiting", self.limits())
+        question, reply, digest, shown = jobs.job_question(self.primary, "waiting", self.limits())
         self.assertEqual(question, "Deploy?")
         self.assertEqual(reply, "yes")
+        self.assertEqual(shown, " yes ")
         self.assertEqual(digest, hashlib.sha256("Deploy?\x07".encode("utf-8")).hexdigest())
 
     def test_the_question_is_known_by_a_hash_of_all_of_it(self):
@@ -443,7 +550,7 @@ class JobFileTests(ReaderCase):
 
     def test_a_question_longer_than_the_limit_is_cut(self):
         self.state(self.primary, "waiting", {"needs": "abcdefghij"})
-        question, _, _ = jobs.job_question(self.primary, "waiting", self.limits(characters=4))
+        question, _, _, _ = jobs.job_question(self.primary, "waiting", self.limits(characters=4))
         self.assertEqual(question, "abcd")
 
     def test_detail_and_fan_entries_are_kept_and_malformed_entries_dropped(self):
@@ -464,7 +571,7 @@ class JobFileTests(ReaderCase):
                          / "state.json")
         self.assertEqual(jobs.read_job_state(self.primary, "../escape", 1024), None)
         self.assertEqual(jobs.job_question(self.primary, None, self.limits()),
-                         (None, None, None))
+                         (None, None, None, None))
 
     def test_a_state_file_that_is_not_a_regular_file_is_not_read(self):
         folder = Path(self.primary) / "jobs" / "odd"
