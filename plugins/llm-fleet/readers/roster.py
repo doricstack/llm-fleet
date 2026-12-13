@@ -9,6 +9,7 @@ its reason, never as a provider with nothing running.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -485,13 +486,24 @@ def read_providers(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
         states = _previous_states(previous)
         jobs: list[dict[str, Any]] = []
         counts: dict[str, int] = {}
-        for provider in ready:
-            label = provider["id"]
+        def _probe_provider(provider: Mapping[str, Any]) -> tuple[Any, ReaderFailure | None]:
             child = child_environment(policy, environment,
                                       CLAUDE_CONFIG_DIR=str(provider["home"]))
             try:
-                rows = run_json([*resolved, "agents", "--json", "--all"], child, timeout, max_bytes)
+                return run_json([*resolved, "agents", "--json", "--all"], child, timeout, max_bytes), None
             except ReaderFailure as failure:
+                return None, failure
+
+        if len(ready) <= 1:
+            probed = [(provider, *_probe_provider(provider)) for provider in ready]
+        else:
+            with ThreadPoolExecutor(max_workers=len(ready)) as pool:
+                futs = [(provider, pool.submit(_probe_provider, provider)) for provider in ready]
+                probed = [(provider, *fut.result()) for provider, fut in futs]
+
+        for provider, rows, failure in probed:
+            label = provider["id"]
+            if failure is not None:
                 result["providers"][label] = {"state": "failed", "reason": str(failure)}
                 errors.append({"source": "jobs:" + label, "reason": str(failure)})
                 continue

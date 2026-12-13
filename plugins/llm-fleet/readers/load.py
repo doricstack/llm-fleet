@@ -18,6 +18,7 @@ unavailable rather than as a machine under no load.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 from pathlib import Path
@@ -485,6 +486,148 @@ def windows_system() -> dict[str, Any] | None:
             "memoryUsedBytes": max(0, total - available), "memoryTotalBytes": total}
 
 
+def darwin_system() -> dict[str, Any] | None:
+    """macOS CPU, load average, and working memory via Mach APIs (0.1s, no `top` spawn).
+
+    Uses `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` rather than
+    `host_statistics(HOST_CPU_LOAD_INFO)` because macOS Tahoe rate-limits the
+    latter to zero-delta snapshots under repeated reads, which would silently
+    fall back to spawning `top -l 2`.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+    except ImportError:
+        return None
+    PROCESSOR_CPU_LOAD_INFO = 2
+    CPU_STATE_MAX = 4
+    HOST_VM_INFO64 = 4
+    HOST_VM_INFO64_COUNT = 38  # sizeof(vm_statistics64_data_t) / sizeof(natural_t)
+
+    class _VmStat64(ctypes.Structure):
+        _fields_ = [
+            ("free_count", ctypes.c_uint32),
+            ("active_count", ctypes.c_uint32),
+            ("inactive_count", ctypes.c_uint32),
+            ("wire_count", ctypes.c_uint32),
+            ("zero_fill_count", ctypes.c_uint64),
+            ("reactivations", ctypes.c_uint64),
+            ("pageins", ctypes.c_uint64),
+            ("pageouts", ctypes.c_uint64),
+            ("faults", ctypes.c_uint64),
+            ("cow_faults", ctypes.c_uint64),
+            ("lookups", ctypes.c_uint64),
+            ("hits", ctypes.c_uint64),
+            ("purges", ctypes.c_uint64),
+            ("purgeable_count", ctypes.c_uint32),
+            ("speculative_count", ctypes.c_uint32),
+            ("decompressions", ctypes.c_uint64),
+            ("compressions", ctypes.c_uint64),
+            ("swapins", ctypes.c_uint64),
+            ("swapouts", ctypes.c_uint64),
+            ("compressor_page_count", ctypes.c_uint32),
+            ("throttled_count", ctypes.c_uint32),
+            ("external_page_count", ctypes.c_uint32),
+            ("internal_page_count", ctypes.c_uint32),
+            ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+        ]
+
+    try:
+        libc = ctypes.CDLL(None)
+        libc.mach_host_self.restype = ctypes.c_uint
+        libc.mach_task_self.restype = ctypes.c_uint
+        libc.host_processor_info.argtypes = [
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        libc.host_processor_info.restype = ctypes.c_int
+        libc.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t]
+        libc.vm_deallocate.restype = ctypes.c_int
+        libc.host_statistics64.argtypes = [
+            ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint),
+        ]
+        libc.host_statistics64.restype = ctypes.c_int
+        host = libc.mach_host_self()
+        task = libc.mach_task_self()
+
+        def _cpu_ticks() -> list[tuple[int, int, int, int]] | None:
+            ncpu = ctypes.c_uint(0)
+            info_ptr = ctypes.POINTER(ctypes.c_uint32)()
+            info_cnt = ctypes.c_uint(0)
+            rc = libc.host_processor_info(
+                host, PROCESSOR_CPU_LOAD_INFO,
+                ctypes.byref(ncpu), ctypes.byref(info_ptr), ctypes.byref(info_cnt),
+            )
+            if rc != 0 or not info_ptr:
+                return None
+            try:
+                count = int(ncpu.value)
+                needed = count * CPU_STATE_MAX
+                if int(info_cnt.value) < needed or count <= 0:
+                    return None
+                return [
+                    (
+                        int(info_ptr[i * CPU_STATE_MAX]),
+                        int(info_ptr[i * CPU_STATE_MAX + 1]),
+                        int(info_ptr[i * CPU_STATE_MAX + 2]),
+                        int(info_ptr[i * CPU_STATE_MAX + 3]),
+                    )
+                    for i in range(count)
+                ]
+            finally:
+                libc.vm_deallocate(
+                    task,
+                    ctypes.cast(info_ptr, ctypes.c_void_p),
+                    int(info_cnt.value) * ctypes.sizeof(ctypes.c_uint32),
+                )
+
+        first = _cpu_ticks()
+        time.sleep(PROC_SAMPLE_SECONDS)
+        second = _cpu_ticks()
+        cpu: float | None = None
+        if first is not None and second is not None:
+            total_t = 0
+            idle_t = 0
+            for a, b in zip(first, second):
+                du = (b[0] - a[0]) & 0xFFFFFFFF
+                ds = (b[1] - a[1]) & 0xFFFFFFFF
+                di = (b[2] - a[2]) & 0xFFFFFFFF
+                dn = (b[3] - a[3]) & 0xFFFFFFFF
+                total_t += du + ds + di + dn
+                idle_t += di
+            if total_t > 0:
+                cpu = max(0.0, min(100.0, 100.0 * (total_t - idle_t) / total_t))
+
+        averages: list[float] | None = None
+        try:
+            averages = [round(x, 2) for x in os.getloadavg()]
+        except OSError:
+            pass
+
+        used: int | None = None
+        total: int | None = None
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            total = page_size * phys_pages
+            vm = _VmStat64()
+            vcount = ctypes.c_uint(HOST_VM_INFO64_COUNT)
+            if libc.host_statistics64(host, HOST_VM_INFO64, ctypes.byref(vm), ctypes.byref(vcount)) == 0:
+                app_pages = max(0, int(vm.internal_page_count) - int(vm.purgeable_count))
+                used_pages = app_pages + int(vm.wire_count) + int(vm.compressor_page_count)
+                used = min(total, used_pages * page_size)
+        if cpu is None and averages is None and used is None:
+            return None
+        return {"cpuPercent": cpu, "loadAverage": averages,
+                "memoryUsedBytes": used, "memoryTotalBytes": total}
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
 def system_load(environment: Mapping[str, str], seconds: float) -> dict[str, Any] | None:
     """What the whole machine is doing, or None where the platform does not say."""
     try:
@@ -514,10 +657,10 @@ def system_load(environment: Mapping[str, str], seconds: float) -> dict[str, Any
                                      "-Command", _POWERSHELL_SYSTEM], seconds + 4.0) or "",
                 "")
         if sys.platform == "darwin":
-            # `top` computes its first sample since boot and every later one
-            # since the sample before it, so two samples a second apart are what
-            # make the number say what the machine is doing now rather than how
-            # it has averaged over its uptime. The parser keeps the last block.
+            direct = darwin_system()
+            if direct is not None and direct["cpuPercent"] is not None and direct["memoryUsedBytes"] is not None:
+                return direct
+            # Fallback to `top -l 2 -n 0 -s 1` if Mach host_statistics is unavailable.
             printed = _print(environment, ["top", "-l", "2", "-n", "0", "-s", "1"],
                              seconds + 1.0)
             return parse_top_system(printed) if printed is not None else None
@@ -545,21 +688,23 @@ def read_load(config: Mapping[str, Any], *, now: float | None = None,
     # Both calls are handed the same stripped environment, and every command is
     # resolved on the PATH the child actually receives.
     environment = child_environment(config["runtime"]["childEnvironment"], inherited)
-    # The machine's own figures are read before the process list, so a platform
-    # that states no process table still draws its meters: Windows has no
-    # process command unless one is configured, and the meters do not depend on
-    # that list at all.
-    result["system"] = system_load(environment, float(config["timeouts"]["commandSeconds"]))
-    try:
-        rows, unreadable = _sample(config, environment)
-    except MissingCommand as missing:
-        result["state"] = "unavailable"
-        errors.append({"source": "load", "reason": str(missing)})
-        return result
-    except ReaderFailure as failure:
-        result["state"] = "failed"
-        errors.append({"source": "load", "reason": str(failure)})
-        return result
+    # Run system meters concurrently with the process table sample so the 0.1s
+    # CPU tick window overlaps `ps -Ao` instead of serializing behind it.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sys_future = pool.submit(system_load, environment, float(config["timeouts"]["commandSeconds"]))
+        try:
+            rows, unreadable = _sample(config, environment)
+        except MissingCommand as missing:
+            result["system"] = sys_future.result()
+            result["state"] = "unavailable"
+            errors.append({"source": "load", "reason": str(missing)})
+            return result
+        except ReaderFailure as failure:
+            result["system"] = sys_future.result()
+            result["state"] = "failed"
+            errors.append({"source": "load", "reason": str(failure)})
+            return result
+        result["system"] = sys_future.result()
     if not rows:
         result["state"] = "failed" if unreadable else "empty"
         if unreadable:
