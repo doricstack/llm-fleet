@@ -370,6 +370,7 @@ export type LoadProcess = {
   elapsed_seconds: number;
   project?: string;
   project_root?: string;
+  owner?: string;
 };
 
 /**

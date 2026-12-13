@@ -18,6 +18,7 @@ unavailable rather than as a machine under no load.
 
 from __future__ import annotations
 
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
 import math
 import os
@@ -163,22 +164,103 @@ def project_of(directory: Path) -> tuple[str, str] | None:
     return None
 
 
+_SYSTEM_BIN_PREFIXES = ("/usr/sbin/", "/usr/bin/", "/bin/")
+_LOCAL_LLM_PROCS = frozenset({"llama-server", "ollama", "mlx_lm.server", "vllm"})
+_LLM_CLI_PROCS = frozenset({"claude", "codex", "agy", "opencode"})
+_GENERIC_OWNER_PROCS = frozenset({
+    "python", "python3", "find", "sh", "bash", "zsh", "node", "bun", "ruby", "perl",
+    "lsof", "top", "du", "rclone", "fswatch", "cloudflared", "tmutil",
+})
+_SCRIPT_EXTS = (".py", ".mjs", ".js", ".ts", ".sh", ".rb", ".pl")
+_SAFE_SUBCMDS = frozenset({
+    "pytest", "vitest", "jest", "tsc", "eslint", "ruff", "mypy", "cargo", "rustc",
+    "sync", "copy", "bisync", "check", "serve", "build", "test", "install",
+})
+_AMBIGUOUS_DIR_NAMES = frozenset({
+    "main", "master", "src", "lib", "bin", "dist", "build", "out", "tests", "test",
+    "scripts", "config", "docs", "tmp", "var", "usr", "opt", "etc", "private",
+})
+_TMUX_CACHE: tuple[float, dict[int, tuple[str, bool]]] = (0.0, {})
+_TMUX_TTL_SECONDS = 15.0
+_PROC_PIDVNODEPATHINFO = 9
+_VNODE_PATH_BUF_SIZE = 2352
+_CWD_PATH_OFFSET = 152
+_LIBPROC_HANDLE: Any = None
+_LIBPROC_INITIALIZED = False
+
+
+def _native_cwd_macos(pids: list[int]) -> dict[int, Path] | None:
+    """Read process CWDs in-process via macOS libproc proc_pidinfo (zero lsof spawns)."""
+    global _LIBPROC_HANDLE, _LIBPROC_INITIALIZED
+    if not _LIBPROC_INITIALIZED:
+        _LIBPROC_INITIALIZED = True
+        try:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            _LIBPROC_HANDLE = lib
+        except OSError:
+            _LIBPROC_HANDLE = None
+    if _LIBPROC_HANDLE is None:
+        return None
+    found: dict[int, Path] = {}
+    buf = ctypes.create_string_buffer(_VNODE_PATH_BUF_SIZE)
+    for pid in pids:
+        try:
+            n = _LIBPROC_HANDLE.proc_pidinfo(int(pid), _PROC_PIDVNODEPATHINFO, 0, buf, _VNODE_PATH_BUF_SIZE)
+            if n <= _CWD_PATH_OFFSET:
+                continue
+            raw = buf.raw[_CWD_PATH_OFFSET:n].split(b"\x00", 1)[0]
+            if raw:
+                found[int(pid)] = Path(raw.decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def _native_cwd_linux(pids: list[int]) -> dict[int, Path] | None:
+    """Read process CWDs in-process via /proc/<pid>/cwd (zero lsof spawns)."""
+    if not Path("/proc").is_dir():
+        return None
+    found: dict[int, Path] = {}
+    for pid in pids:
+        try:
+            target = os.readlink(f"/proc/{int(pid)}/cwd")
+            if target:
+                found[int(pid)] = Path(target)
+        except OSError:
+            continue
+    return found
+
+
+def _has_system_path(environment: Mapping[str, str]) -> bool:
+    raw = environment.get("PATH") or ""
+    entries = {part.rstrip("/") for part in raw.split(os.pathsep) if part}
+    return bool(entries & {"/usr/bin", "/usr/sbin", "/bin"})
+
+
 def working_directories(pids: list[int], environment: Mapping[str, str],
                         seconds: float, max_bytes: int) -> dict[int, Path]:
-    """The working directory of each pid, from one bounded lsof call.
-
-    An empty map is this machine declining to answer: no lsof, a refusal of the
-    pids it may not inspect, or a timeout. It is not evidence that no process
-    has a working directory, so callers draw no project rather than one that
-    guesses.
-    """
+    """The working directory of each pid, preferring zero-subprocess OS APIs
+    (macOS libproc / Linux /proc) when running with standard system tools, and
+    honoring a custom lsof executable on PATH when present."""
     if not pids:
         return {}
     argv = [CWD_ARGV, "-a", "-d", "cwd", "-Fpn", "-p", ",".join(str(pid) for pid in pids)]
     resolved = resolve_command(argv, environment)
+    is_custom_lsof = resolved is not None and not str(resolved[0]).startswith(_SYSTEM_BIN_PREFIXES)
+    if not is_custom_lsof and (resolved is not None or _has_system_path(environment)):
+        if sys.platform == "darwin":
+            native = _native_cwd_macos(pids)
+            if native is not None:
+                return native
+        elif sys.platform.startswith("linux"):
+            native = _native_cwd_linux(pids)
+            if native is not None:
+                return native
     if resolved is None:
         return {}
-    # lsof can name some working directories while refusing other pids.
+    # Fallback: bounded lsof call (also used by tests supplying a custom lsof stub on PATH).
     output, _ = run_bounded_output(resolved, environment, seconds, max_bytes, accepted=None)
     if output is None:
         return {}
@@ -674,6 +756,286 @@ def system_load(environment: Mapping[str, str], seconds: float) -> dict[str, Any
         return None
 
 
+def _proc_basename(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    head = text.split()[0].strip("'\"")
+    return os.path.basename(head).lower()
+
+
+def _is_local_llm_proc(cmdline: str, proc_name: str = "") -> bool:
+    if _proc_basename(proc_name) in _LOCAL_LLM_PROCS:
+        return True
+    tokens = str(cmdline or "").strip().split()
+    if not tokens:
+        return False
+    if _proc_basename(tokens[0]) in _LOCAL_LLM_PROCS:
+        return True
+    for idx in range(len(tokens) - 1):
+        if tokens[idx] == "-m":
+            mod = tokens[idx + 1].strip("'\"").lower()
+            if mod in ("mlx_lm.server", "vllm") or mod.startswith("vllm."):
+                return True
+    return False
+
+
+def extract_local_llm_label(cmdline: str) -> str:
+    """Return a sanitized model alias or filename stem from a local LLM server command line."""
+    tokens = str(cmdline or "").strip().split()
+    if not tokens:
+        return ""
+    alias = ""
+    model_path = ""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--alias" and idx + 1 < len(tokens):
+            alias = tokens[idx + 1].strip("'\"")
+            idx += 2
+            continue
+        if tok.startswith("--alias="):
+            alias = tok.split("=", 1)[1].strip("'\"")
+            idx += 1
+            continue
+        if tok in ("-m", "--model") and idx + 1 < len(tokens):
+            model_path = tokens[idx + 1].strip("'\"")
+            idx += 2
+            continue
+        if tok.startswith("--model="):
+            model_path = tok.split("=", 1)[1].strip("'\"")
+            idx += 1
+            continue
+        idx += 1
+    if alias and re.fullmatch(r"[A-Za-z0-9._:/@-]{2,64}", alias):
+        return alias[:48]
+    if model_path:
+        stem = os.path.basename(model_path.replace("\\", "/"))
+        stem = re.sub(r"\.(?:gguf|safetensors|bin|pt|pth|mlx)$", "", stem, flags=re.IGNORECASE)
+        stem = re.sub(r"(?:[-._]0\d{4}-of-0\d{4})+$", "", stem, flags=re.IGNORECASE)
+        stem = re.sub(
+            r"(?:[-._](?:UD-)?(?:I?Q\d+(?:_[A-Z0-9]+)*|F(?:P)?16|BF16|FP8|INT[48]|[48]bit))+$",
+            "",
+            stem,
+            flags=re.IGNORECASE,
+        )
+        if stem and re.fullmatch(r"[A-Za-z0-9._:/@-]{2,64}", stem):
+            return stem[:48]
+    return ""
+
+
+def parse_process_owner(cmdline: str, project: str = "", proc_name: str = "") -> str:
+    """Derive a concise, secret-free owner label (model, script/job, or VM) from command text."""
+    text = str(cmdline or "").strip()
+    pname = _proc_basename(proc_name)
+    if pname.startswith("(") and pname.endswith(")") and len(pname) > 2:
+        inner = pname[1:-1]
+        if re.fullmatch(r"[a-z0-9._-]{2,24}", inner):
+            return f"exited {inner}"
+    if _is_local_llm_proc(text, proc_name):
+        return extract_local_llm_label(text)
+    low = text.lower()
+    exe = _proc_basename(text) or pname
+    if exe.startswith("com.apple.virtualization") or pname.startswith("com.apple.virtualization"):
+        if "docker" in low or not text:
+            return "Docker Desktop VM"
+        return ""
+    if exe.startswith("com.docker.back") or pname.startswith("com.docker.back") or exe == "docker-agent":
+        return "Docker Desktop"
+    if exe == "lsof" and ("-d cwd" in low or "-a -d cwd" in low):
+        return "cwd probe"
+    if exe in ("mcp-broker-client", "mcp-broker-daemon"):
+        return "mcp-broker"
+    if exe == "cloudflared":
+        return "tunnel" if "tunnel" in low else "cloudflared"
+    if exe == "tmutil":
+        return "Time Machine"
+
+    repo = str(project or "").strip()
+    script = ""
+    job = ""
+    subcmd = ""
+    tokens = text.split() if text else []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--job" and idx + 1 < len(tokens):
+            raw_job = re.sub(r"^com\.[^.]+\.", "", tokens[idx + 1].strip())
+            if re.fullmatch(r"[A-Za-z0-9._-]{2,48}", raw_job):
+                job = raw_job
+            idx += 2
+            continue
+        if tok == "-m" and idx + 1 < len(tokens):
+            mod = tokens[idx + 1].strip().split(".")[0]
+            if re.fullmatch(r"[A-Za-z0-9_-]{2,32}", mod):
+                subcmd = mod
+            idx += 2
+            continue
+        if idx > 0 and not tok.startswith("-"):
+            tok_low = tok.lower()
+            if not script and any(tok_low.endswith(ext) for ext in _SCRIPT_EXTS):
+                base = os.path.basename(tok.replace("\\", "/"))
+                if re.fullmatch(r"[A-Za-z0-9._-]{2,48}", base):
+                    script = base
+            elif not subcmd and tok_low in _SAFE_SUBCMDS:
+                subcmd = tok_low
+        idx += 1
+
+    parts: list[str] = []
+    primary = job or script or subcmd
+    if primary:
+        parts.append(primary)
+    if repo and repo not in primary:
+        parts.append(repo)
+    return " · ".join(parts)[:48]
+
+
+def _batch_pid_cmdlines(pids: list[int], environment: Mapping[str, str],
+                        seconds: float) -> dict[int, tuple[int, str]]:
+    """Read (ppid, cmdline) for a small set of PIDs (procfs on Linux, single ps on macOS)."""
+    clean_pids = sorted({int(p) for p in pids if isinstance(p, int) and p > 0
+                         and (sys.platform != "darwin" or p <= 99999)})
+    if not clean_pids:
+        return {}
+    out: dict[int, tuple[int, str]] = {}
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        for pid in clean_pids:
+            try:
+                raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+                cmd = " ".join(part.decode("utf-8", "replace") for part in raw_cmd.split(b"\x00") if part)
+                stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat_txt.rfind(")")
+                ppid = int(stat_txt[rparen + 2:].split()[1]) if rparen > 0 else 0
+                out[pid] = (ppid, cmd)
+            except (OSError, ValueError, IndexError):
+                continue
+        return out
+    if os.name == "nt":
+        return out
+    resolved = resolve_command(["ps", "-p", ",".join(str(p) for p in clean_pids),
+                                "-o", "pid=,ppid=,command="], environment)
+    if resolved is None:
+        return out
+    try:
+        completed = subprocess.run(resolved, capture_output=True, text=True,
+                                   env=dict(environment), timeout=min(seconds, 1.5),
+                                   errors="replace")
+    except (subprocess.TimeoutExpired, OSError):
+        return out
+    # ps exits non-zero if one PID in the batch exited while still writing rows for live ones.
+    for line in (completed.stdout or "").splitlines():
+        fields = line.strip().split(None, 2)
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            out[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) > 2 else "")
+    return out
+
+
+def _tmux_pane_map(environment: Mapping[str, str], seconds: float) -> dict[int, tuple[str, bool]]:
+    """Cached map of tmux pane_pid -> (session_name, is_attached) for CLI attribution."""
+    global _TMUX_CACHE
+    now = time.monotonic()
+    if now - _TMUX_CACHE[0] < _TMUX_TTL_SECONDS:
+        return _TMUX_CACHE[1]
+    found: dict[int, tuple[str, bool]] = {}
+    resolved = resolve_command(
+        ["tmux", "list-panes", "-a", "-F", "#{pane_pid}\t#{session_name}\t#{session_attached}"],
+        environment,
+    )
+    if resolved is not None:
+        try:
+            completed = subprocess.run(resolved, capture_output=True, text=True,
+                                       env=dict(environment), timeout=min(seconds, 1.0),
+                                       errors="replace")
+            if completed.returncode == 0:
+                for line in (completed.stdout or "").splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 3 and parts[0].isdigit():
+                        found[int(parts[0])] = (parts[1].strip(), parts[2].strip() not in ("0", ""))
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    _TMUX_CACHE = (now, found)
+    return found
+
+
+def enrich_process_owners(chosen: list[dict[str, Any]], directories: Mapping[int, Path],
+                          environment: Mapping[str, str], seconds: float,
+                          name_limit: int) -> None:
+    """Attach secret-free owner labels (model alias, ancestor script/job, detached tmux)."""
+    if not chosen:
+        return
+    pids = [int(row["pid"]) for row in chosen if isinstance(row.get("pid"), int)]
+    has_sys_path = _has_system_path(environment)
+    info = _batch_pid_cmdlines(pids, environment, seconds) if has_sys_path else {}
+    # Climb up to 3 ancestor hops for generic tools or LLM CLIs so trigger jobs and tmux panes resolve.
+    frontier = [
+        info[pid][0] for pid in pids
+        if pid in info and info[pid][0] > 1 and info[pid][0] not in info
+    ]
+    for _ in range(3):
+        if not frontier:
+            break
+        parents = _batch_pid_cmdlines(frontier, environment, seconds)
+        info.update(parents)
+        frontier = [
+            ppid for ppid, _ in parents.values()
+            if ppid > 1 and ppid not in info
+        ]
+
+    has_cli = has_sys_path and any(_proc_basename(row.get("command", "")) in _LLM_CLI_PROCS for row in chosen)
+    tmux_map = _tmux_pane_map(environment, seconds) if has_cli else {}
+
+    for row in chosen:
+        pid = int(row["pid"])
+        proc_name = str(row.get("command", ""))
+        pname = _proc_basename(proc_name)
+        ppid, cmdline = info.get(pid, (0, ""))
+
+        if _is_local_llm_proc(cmdline, proc_name):
+            label = extract_local_llm_label(cmdline or proc_name)
+            if label:
+                row["owner"] = clean_name(label, name_limit)
+            row.pop("project", None)
+            row.pop("project_root", None)
+            continue
+
+        if pname in _LLM_CLI_PROCS:
+            base_label = str(row.get("project") or "").strip()
+            if not base_label:
+                cwd = directories.get(pid)
+                if cwd is not None and cwd.name and cwd.name.lower() not in _AMBIGUOUS_DIR_NAMES:
+                    base_label = cwd.name
+            tmux_note = ""
+            cur = pid
+            for _ in range(5):
+                if cur in tmux_map:
+                    sess_name, attached = tmux_map[cur]
+                    if not attached:
+                        tmux_note = f"detached tmux:{sess_name}" if sess_name else "detached tmux"
+                    break
+                cur = info.get(cur, (0, ""))[0]
+                if cur <= 1:
+                    break
+            parts = [p for p in (base_label, tmux_note) if p]
+            if parts:
+                row["owner"] = clean_name(" · ".join(parts), name_limit)
+            continue
+
+        owner = parse_process_owner(cmdline, str(row.get("project") or ""), proc_name)
+        if not owner and pname in _GENERIC_OWNER_PROCS:
+            cur = ppid
+            for _ in range(4):
+                if cur <= 1 or cur not in info:
+                    break
+                cur_ppid, cur_cmd = info[cur]
+                cand = parse_process_owner(cur_cmd, str(row.get("project") or ""), "")
+                if cand:
+                    owner = f"<- {cand}"
+                    break
+                cur = cur_ppid
+        if owner and owner != row.get("project"):
+            row["owner"] = clean_name(owner, name_limit)
+
+
 def read_load(config: Mapping[str, Any], *, now: float | None = None,
               environ: Mapping[str, str] | None = None) -> dict[str, Any]:
     """The processes under the most load, each with the project it works in."""
@@ -723,6 +1085,8 @@ def read_load(config: Mapping[str, Any], *, now: float | None = None,
             project, root = found
             row["project_root"] = clean_name(root, len(root))
             row["project"] = clean_name(project, name_limit)
+    enrich_process_owners(chosen, directories, environment,
+                          float(config["timeouts"]["commandSeconds"]), name_limit)
     result.update(state="ready", total=len(rows), processes=chosen)
     return result
 
