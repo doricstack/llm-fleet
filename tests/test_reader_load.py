@@ -473,6 +473,52 @@ class UnreadableProcessListTests(LoadCase):
         assert result["system"] is not None
         self.assertLessEqual(result["system"]["cpuPercent"], 100.0)
 
+    def test_native_cwd_reads_current_process_without_spawning_lsof(self):
+        # On macOS (libproc) and Linux (/proc/<pid>/cwd), standard system PATH uses
+        # zero-subprocess native OS APIs instead of spawning lsof.
+        if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+            self.skipTest("POSIX native CWD test")
+        cwds = load.working_directories([os.getpid()], {"PATH": "/usr/bin:/bin:/usr/sbin"}, 1.0, 65536)
+        self.assertIn(os.getpid(), cwds)
+        self.assertEqual(cwds[os.getpid()].resolve(), Path.cwd().resolve())
+
+    def test_process_owner_labels_local_llms_vms_scripts_and_exited_procs(self):
+        self.assertEqual(
+            load.parse_process_owner(
+                "/opt/homebrew/bin/llama-server --alias qwen4-35b -m /models/Qwen4-35B-Q4_K_M.gguf",
+                project="unrelated-repo",
+                proc_name="llama-server",
+            ),
+            "qwen4-35b",
+        )
+        self.assertEqual(
+            load.extract_local_llm_label("llama-server -m /models/Qwen4-35B-UD-IQ4_XS.gguf"),
+            "Qwen4-35B",
+        )
+        self.assertEqual(
+            load.parse_process_owner("com.apple.Virtualization.VirtualMachine Docker", proc_name="com.apple.Virtualization.VirtualMachine"),
+            "Docker Desktop VM",
+        )
+        self.assertEqual(
+            load.parse_process_owner("", proc_name="(Python)"),
+            "exited python",
+        )
+        self.assertEqual(
+            load.parse_process_owner("python3 scripts/worker.py", project="demo-repo", proc_name="python3"),
+            "worker.py · demo-repo",
+        )
+
+    def test_enrich_process_owners_strips_random_project_on_local_llm_and_keeps_live_self(self):
+        rows = [
+            {"pid": os.getpid(), "command": "python3", "cpu_percent": 1.0, "memory_bytes": 1024, "elapsed_seconds": 1.0},
+            {"pid": 999999, "command": "llama-server --alias local-qwen", "cpu_percent": 0.0,
+             "memory_bytes": 4096, "elapsed_seconds": 5.0, "project": "wrong-cwd-repo", "project_root": "/tmp/wrong"},
+        ]
+        load.enrich_process_owners(rows, {}, {"PATH": os.pathsep.join(["/usr/bin", "/bin", "/usr/sbin"])}, 1.0, 64)
+        self.assertEqual(rows[1].get("owner"), "local-qwen")
+        self.assertNotIn("project", rows[1])
+        self.assertNotIn("project_root", rows[1])
+
 
 if __name__ == "__main__":
     unittest.main()

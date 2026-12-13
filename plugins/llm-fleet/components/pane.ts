@@ -2507,10 +2507,13 @@ function loadRow(entry: LoadProcess): Row {
   const project: Slot[] = entry.project?.trim()
     ? [{ text: shown(entry.project).text }]
     : [{ text: "no project", dim: true }];
+  const owner: Slot[] = entry.owner?.trim()
+    ? [{ text: shown(entry.owner).text }]
+    : project;
   return {
     key: "load:" + entry.pid,
     title: commandName(command),
-    meta: [...project,
+    meta: [...owner,
            { text: " \u00b7 pid " + entry.pid, dim: true },
            { text: " \u00b7 " + durationOf(entry.elapsed_seconds * 1000), dim: true }],
     // Two columns, each its own width and both right-aligned, which is what
