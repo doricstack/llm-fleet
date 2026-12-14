@@ -73,7 +73,7 @@ class SnapshotCase(unittest.TestCase):
 
     def test_every_document_is_present_when_everything_is_off(self):
         result = snapshot.read_snapshot(self.config({}), now=1_700_000_000.0)
-        self.assertEqual(sorted(result), ["alerts", "band", "custom", "generated_at",
+        self.assertEqual(sorted(result), ["alerts", "band", "custom", "disk", "generated_at",
                                           "load", "pacer", "pane", "prs", "roster",
                                           "session", "skills", "worktrees"])
         # The job roster is on by default, so with no provider home configured it
@@ -90,19 +90,18 @@ class SnapshotCase(unittest.TestCase):
         result = snapshot.read_snapshot(self.config({}), now=1_700_000_000.0)
         pane = result["pane"]
         self.assertEqual(pane["state"], "ready")
-        # This session leads, then the machine's load; the warnings fold away
-        # while empty, and a section a person rarely opens starts folded.
         self.assertEqual(pane["order"],
-                         ["session", "load", "pacer", "prs", "worktrees", "sessions",
+                         ["load", "pacer", "disk", "session", "prs", "worktrees", "sessions",
                           "skills", "warnings", "keys"])
         self.assertEqual(pane["sections"]["warnings"]["hideWhenEmpty"], True)
         self.assertEqual(pane["sections"]["prs"]["hideWhenEmpty"], False)
         worktrees = pane["sections"]["worktrees"]
         self.assertEqual((worktrees["visible"], worktrees["collapsed"]), (True, True))
         sessions = pane["sections"]["sessions"]
-        self.assertEqual((sessions["visible"], sessions["collapsed"]), (True, False))
+        self.assertEqual((sessions["visible"], sessions["collapsed"]), (True, True))
+        off_default = {"sessions", "skills", "warnings", "keys"}
         self.assertEqual({name: body["off"] for name, body in pane["sections"].items()},
-                         {name: False for name in pane["order"]})
+                         {name: name in off_default for name in pane["order"]})
         # The legend travels too. It is prose the pane draws under a heading, and
         # a section whose legend stayed in the configuration draws its counts
         # with nothing saying what they count.
@@ -117,7 +116,7 @@ class SnapshotCase(unittest.TestCase):
     def test_a_person_s_own_pane_choices_are_the_ones_that_travel(self):
         config = self.config({"pane": {
             "sectionOrder": ["warnings", "sessions"],
-            "sections": {"sessions": {"visible": False, "collapsed": True},
+            "sections": {"sessions": {"visible": False, "collapsed": True, "off": False},
                          "warnings": {"visible": True, "collapsed": True, "off": True}}},
             "limits": {"storedReadingBytes": 65536}})
         pane = snapshot.read_snapshot(config, now=1_700_000_000.0)["pane"]

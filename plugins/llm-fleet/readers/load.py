@@ -166,7 +166,7 @@ def project_of(directory: Path) -> tuple[str, str] | None:
 
 _SYSTEM_BIN_PREFIXES = ("/usr/sbin/", "/usr/bin/", "/bin/")
 _LOCAL_LLM_PROCS = frozenset({"llama-server", "ollama", "mlx_lm.server", "vllm"})
-_LLM_CLI_PROCS = frozenset({"claude", "codex", "agy", "opencode"})
+_LLM_CLI_PROCS = frozenset({"claude", "claude.exe", "codex", "agy", "opencode"})
 _GENERIC_OWNER_PROCS = frozenset({
     "python", "python3", "find", "sh", "bash", "zsh", "node", "bun", "ruby", "perl",
     "lsof", "top", "du", "rclone", "fswatch", "cloudflared", "tmutil",

@@ -57,7 +57,7 @@ test("the packaged default order is the one the release documents", () => {
   // here as well as in the schema on purpose: this is the copy a pane falls
   // back to when the reading is older than the document, so a reorder here
   // alone would show two machines two different panes.
-  assert.deepEqual(SECTIONS, ["session", "load", "pacer", "prs", "worktrees",
+  assert.deepEqual(SECTIONS, ["load", "pacer", "disk", "session", "prs", "worktrees",
                               "sessions", "skills", "warnings", "keys"]);
 });
 
@@ -70,13 +70,10 @@ test("a reading carrying no configuration draws the packaged default", () => {
   for (const name of SECTIONS) {
     assert.equal(options.sections[name]?.visible, true, name);
   }
-  // The four the schema declares folded still start folded with nothing else
-  // to go on, so a machine with no configuration file is not a pane that lost
-  // its defaults.
   for (const name of ["worktrees", "skills", "warnings", "keys"]) {
     assert.equal(options.sections[name]?.collapsed, true, name);
   }
-  for (const name of ["sessions", "session", "pacer", "prs", "load"]) {
+  for (const name of ["load", "pacer", "disk", "session", "prs", "sessions"]) {
     assert.equal(options.sections[name]?.collapsed, false, name);
   }
 });
@@ -309,7 +306,7 @@ test("a switch that is not a boolean refuses the whole document", () => {
   }
 });
 
-test("the packaged default switches every section on", () => {
+test("the packaged default switches every section on when no config document travels", () => {
   const options = paneOptions(80, NOW, null);
   for (const name of SECTIONS) {
     assert.equal(options.sections[name]?.off, false, name);

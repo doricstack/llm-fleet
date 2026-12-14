@@ -32,7 +32,9 @@ function reading(overrides: Record<string, unknown> = {}): ReaderDocuments {
 
 
 test("a section that hides while empty is left out until it has something, or something is wrong", () => {
-  const options = paneOptions(120, AT, null);
+  const base = paneOptions(120, AT, null);
+  const options = { ...base, sections: { ...base.sections,
+    warnings: { ...base.sections.warnings, off: false } } };
   const quiet = paneFrom(snapshotFrom(reading(), AT), options);
   assert.equal(quiet.groups.some((group) => group.title === "Warnings"), false);
   // A source that failed is something to show, so the section comes back.
@@ -43,11 +45,10 @@ test("a section that hides while empty is left out until it has something, or so
   assert.equal(quiet.groups.some((group) => group.title === "Pull requests"), true);
 });
 
-test("this session leads the pane when nothing reorders it", () => {
-  const pane = paneFrom(snapshotFrom(reading(), AT), paneOptions(120, AT, null));
+test("this session leads the visible sections when load, pacer, and disk are empty", () => {
+  const base = paneOptions(120, AT, null);
+  const pane = paneFrom(snapshotFrom(reading(), AT), base);
   assert.equal(pane.groups[0]?.title, "This session");
-  // Load and pacer keep out of sight while empty, so the next heading drawn is
-  // pull requests, and worktrees sit above the background sessions.
   const titles = pane.groups.map((group) => group.title);
   assert.equal(titles[1], "Pull requests");
   assert.ok(titles.indexOf("Worktrees") < titles.indexOf("Background sessions"), titles.join());
@@ -69,7 +70,9 @@ test("a failing source keeps its section where the configuration put it", () => 
   // every digit below it: the hotkey a person learned became another section's
   // on a reading they did not ask for. The heading's tone says what is wrong,
   // in place. Found by review, 2026-11-23.
-  const options = paneOptions(120, AT, null);
+  const base = paneOptions(120, AT, null);
+  const options = { ...base, sections: { ...base.sections,
+    warnings: { ...base.sections.warnings, off: false } } };
   const failing = paneFrom(snapshotFrom(reading({ prs: { state: "failed", prs: [],
     errors: [{ source: "prs:owner/project", reason: "timed out" }] } }), AT), options);
   const titles = failing.groups.map((group) => group.title);

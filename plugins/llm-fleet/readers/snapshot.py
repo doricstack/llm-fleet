@@ -30,6 +30,7 @@ if __package__ in (None, ""):
 
 from config.loader import ConfigError, load_config
 from readers.custom import read_custom
+from readers.disk import read_disk
 from readers.load import read_load
 from readers.pacer import read_pacer
 from readers.prs import read_prs
@@ -47,6 +48,7 @@ READERS: dict[str, Callable[..., dict[str, Any]]] = {
     "load": read_load,
     "session": read_session,
     "custom": read_custom,
+    "disk": read_disk,
     "pacer": read_pacer,
 }
 
@@ -56,7 +58,7 @@ def failed(document: str, reason: str) -> dict[str, Any]:
     state_keys = {"roster": "jobs", "prs": "prs",
                   "skills": "items", "worktrees": "worktrees", "load": "processes",
                   "session": "parameters", "custom": "sections",
-                  "pacer": "slots"}
+                  "disk": "rows", "pacer": "slots"}
     body: dict[str, Any] = {"state": "failed", state_keys[document]: [],
                             "errors": [{"source": document, "reason": reason}]}
     if document == "roster":

@@ -1128,26 +1128,29 @@ class LayoutTests(ConfigTestCase):
     def test_section_order_defaults_to_the_documented_order(self) -> None:
         resolved = self.load()
         self.assertEqual(resolved["pane"]["sectionOrder"],
-                         ["session", "load", "pacer", "prs", "worktrees", "sessions",
+                         ["load", "pacer", "disk", "session", "prs", "worktrees", "sessions",
                           "skills", "warnings", "keys"])
 
     def test_section_collapse_defaults_match_the_pane(self) -> None:
         sections = self.load()["pane"]["sections"]
-        for name, expected in (("worktrees", True), ("skills", True), ("keys", True),
-                               ("warnings", True), ("sessions", False), ("pacer", False)):
+        for name, expected in (("prs", True), ("worktrees", True), ("sessions", True),
+                               ("skills", True), ("keys", True), ("warnings", True),
+                               ("load", False), ("pacer", False), ("disk", False),
+                               ("session", False)):
             self.assertEqual(sections[name]["collapsed"], expected, name)
 
-    def test_no_section_starts_switched_off_unless_the_document_says_so(self) -> None:
+    def test_default_switched_off_sections_match_oc_parity(self) -> None:
         sections = self.load()["pane"]["sections"]
-        self.assertEqual(len(sections), 9)
+        self.assertEqual(len(sections), 10)
+        off_by_default = {"sessions", "skills", "warnings", "keys"}
         for name, body in sections.items():
-            self.assertIs(body["off"], False, name)
-        chosen = self.load({"pane": {"sections": {"keys": {"off": True}}}})["pane"]["sections"]
-        self.assertIs(chosen["keys"]["off"], True)
+            self.assertIs(body["off"], name in off_by_default, name)
+        chosen = self.load({"pane": {"sections": {"keys": {"off": False}}}})["pane"]["sections"]
+        self.assertIs(chosen["keys"]["off"], False)
         # Choosing one switch leaves that section's other choices and every other
         # section's switch as they were.
         self.assertIs(chosen["keys"]["collapsed"], True)
-        self.assertIs(chosen["skills"]["off"], False)
+        self.assertIs(chosen["skills"]["off"], True)
 
     def test_a_switch_that_is_not_a_boolean_is_refused(self) -> None:
         self.assert_errors([("E_CONFIG_TYPE", "pane.sections.keys.off")],

@@ -536,6 +536,8 @@ export type Snapshot = {
   worktrees: Worktrees;
   load: Load;
   custom: Custom;
+  /** Built-in cross-platform Disk usage section; absent from older readings. */
+  disk?: CustomSection;
   /** Pacer's run slots; absent from a reading taken before they were read. */
   pacer?: Pacer;
 };

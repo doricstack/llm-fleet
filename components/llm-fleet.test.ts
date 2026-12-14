@@ -133,16 +133,15 @@ type Stub = {
 const TITLES: Record<string, string> = {
   prs: "Pull requests", sessions: "Background sessions", trials: "Trials", running: "Running",
   session: "This session", worktrees: "Worktrees", skills: "Skills", warnings: "Warnings",
-  keys: "Keys", load: "Load", governance: "Governance", pacer: "Pacer",
+  keys: "Keys", load: "Load", governance: "Governance", pacer: "Pacer", disk: "Disk",
 };
 /**
  * The sections a reading with nothing wrong in it draws, in pane order: the
  * warnings keep out of sight while there are none, which is what the stub's
  * reading holds.
  */
-// Two sections keep out of sight while they hold nothing: warnings, and the
-// machine's load, which is switched off unless a person asked for it.
-const DRAWN = SECTIONS.filter((name) => name !== "warnings" && name !== "load");
+// Three sections keep out of sight while they hold nothing: warnings, load, and disk.
+const DRAWN = SECTIONS.filter((name) => name !== "warnings" && name !== "load" && name !== "disk");
 const SECTION_TITLES = DRAWN.map((name) => TITLES[name] as string);
 
 const OUTPUT = {
