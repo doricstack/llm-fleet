@@ -765,14 +765,26 @@ class StoreTests(WorktreeCase):
 
 class CacheTests(WorktreeCase):
     def test_a_fresh_cache_answers_without_probing_again(self):
+        self.worktree("one", "feat/one", commit=True)
+        first = self.read()
+        self.assertEqual(first["worktrees"][0]["merged"], False)
+        # Same worktree membership inside the TTL reuses the cached probe without re-running git.
+        self.merge("feat/one")
+        second = self.read(now=NOW + 5)
+        self.assertEqual(second["worktrees"][0]["merged"], False)
+        self.assertEqual(second["worktrees"][0]["checked_at"], NOW)
+        # Once TTL expires, the fresh probe sees the merge.
+        third = self.read(now=NOW + 31)
+        self.assertEqual(third["worktrees"][0]["merged"], True)
+
+    def test_a_fresh_cache_invalidates_immediately_when_worktree_membership_changes(self):
         self.worktree("one", "feat/one")
         first = self.read()
+        self.assertEqual([row["name"] for row in first["worktrees"]], ["one"])
+        # Adding a worktree busts the fresh cache immediately so the pane slides it in live.
         self.worktree("two", "feat/two")
-        second = self.read()
-        self.assertEqual([row["name"] for row in second["worktrees"]],
-                         [row["name"] for row in first["worktrees"]])
-        third = self.read(now=NOW + 301)
-        self.assertEqual(sorted(row["name"] for row in third["worktrees"]), ["one", "two"])
+        second = self.read(now=NOW + 2)
+        self.assertEqual(sorted(row["name"] for row in second["worktrees"]), ["one", "two"])
 
     def test_a_refresh_ignores_a_fresh_cache(self):
         self.worktree("one", "feat/one")
@@ -1367,6 +1379,47 @@ class TemplateTests(WorktreeCase):
         relocate_remote(copied, template, url)
         answered = run(["git", "config", "--get", "remote.origin.url"], cwd=copied)
         self.assertEqual(Path(answered.stdout.strip()), copied / "parts" / "shared.git")
+
+    def test_workspace_root_discovers_nested_claude_and_sibling_worktrees_and_invalidates_cache_live(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        repo = workspace / "demo-app"
+        shutil.copytree(self.origin, repo)
+        self.git("branch", "-f", "origin/main", "HEAD", cwd=repo)
+
+        # Nested .claude/worktrees worktree inside a primary repo
+        nested_wt = repo / ".claude" / "worktrees" / "feat-live-1"
+        nested_wt.parent.mkdir(parents=True)
+        self.git("worktree", "add", "-b", "feat/live-1", str(nested_wt), cwd=repo)
+
+        # Sibling *-worktrees container beside the repo
+        sibling_container = workspace / "demo-app-worktrees"
+        sibling_container.mkdir()
+        sibling_wt = sibling_container / "feat-live-2"
+        self.git("worktree", "add", "-b", "feat/live-2", str(sibling_wt), cwd=repo)
+
+        config = self.config(
+            sources={"worktrees": {"enabled": True, "roots": [str(workspace)], "baseRef": "origin/main"}},
+            cache={"worktreeSeconds": 300},
+        )
+        first = worktrees.read_worktrees(config, now=NOW)
+        self.assertEqual(first["state"], "ready")
+        branches = sorted(row["branch"] for row in first["worktrees"])
+        # Primary repo itself is excluded; both nested and sibling worktrees are discovered
+        self.assertEqual(branches, ["feat/live-1", "feat/live-2"])
+
+        # Adding a third worktree immediately invalidates the 300s cache on the next read (NOW + 2s)
+        added_wt = repo / ".claude" / "worktrees" / "feat-live-3"
+        self.git("worktree", "add", "-b", "feat/live-3", str(added_wt), cwd=repo)
+        second = worktrees.read_worktrees(config, now=NOW + 2.0)
+        self.assertEqual(sorted(row["branch"] for row in second["worktrees"]),
+                         ["feat/live-1", "feat/live-2", "feat/live-3"])
+
+        # Removing a worktree immediately slides it out on the next read (NOW + 4s)
+        self.git("worktree", "remove", "--force", str(added_wt), cwd=repo)
+        third = worktrees.read_worktrees(config, now=NOW + 4.0)
+        self.assertEqual(sorted(row["branch"] for row in third["worktrees"]),
+                         ["feat/live-1", "feat/live-2"])
 
 
 if __name__ == "__main__":

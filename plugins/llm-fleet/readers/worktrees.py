@@ -587,6 +587,99 @@ def _read_cache(path: Path) -> dict[str, Any]:
     return document if isinstance(document, dict) else {}
 
 
+def _discover_worktrees(roots: list[str]) -> tuple[list[Path], list[Path], list[dict[str, str]]]:
+    """Discover worktrees under direct worktree roots AND project workspace roots.
+
+    A configured root may be either:
+    - a dedicated worktree container (immediate subdirectories are worktrees), OR
+    - a workspace root containing git repositories whose worktrees live under
+      `<repo>/.claude/worktrees/*`, sibling `*-worktrees/*`, or one-level org
+      folders (`<org>/<repo>/.claude/worktrees/*`).
+
+    Primary repositories (`.git` is a directory) are never listed as worktrees
+    themselves; only nested worktrees inside them are collected.
+    """
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    bases: list[Path] = []
+    seen_bases: set[Path] = set()
+    errors: list[dict[str, str]] = []
+
+    def add_base(folder: Path) -> None:
+        if folder not in seen_bases:
+            seen_bases.add(folder)
+            bases.append(folder)
+
+    def add_children(container: Path, *, require_git: bool = False) -> None:
+        add_base(container)
+        try:
+            children = sorted(entry for entry in container.iterdir() if entry.is_dir())
+        except OSError:
+            errors.append({"source": "worktrees", "reason": "could not list " + str(container)})
+            return
+        for child in children:
+            if require_git and not (child / ".git").exists():
+                continue
+            if child not in seen:
+                seen.add(child)
+                paths.append(child)
+
+    def has_child_git_repos(folder: Path) -> bool:
+        try:
+            for sub in folder.iterdir():
+                if sub.is_dir() and (sub / ".git").is_dir():
+                    return True
+        except OSError:
+            pass
+        return False
+
+    for root in roots:
+        base = Path(root)
+        if not base.is_dir():
+            continue
+        try:
+            entries = sorted(entry for entry in base.iterdir() if entry.is_dir())
+        except OSError:
+            errors.append({"source": "worktrees", "reason": "could not list " + str(base)})
+            continue
+        is_workspace = any(
+            (e / ".git").is_dir() or e.name.endswith("-worktrees") or has_child_git_repos(e)
+            for e in entries
+        )
+        direct_base_needed = False
+        for entry in entries:
+            git_marker = entry / ".git"
+            if git_marker.is_dir():
+                # Primary git checkout: scan its nested .claude/worktrees container only.
+                nested = entry / ".claude" / "worktrees"
+                if nested.is_dir():
+                    add_children(nested, require_git=True)
+                continue
+            if not git_marker.exists() and entry.name.endswith("-worktrees"):
+                add_children(entry, require_git=True)
+                continue
+            if not git_marker.exists() and has_child_git_repos(entry):
+                try:
+                    subs = sorted(sub for sub in entry.iterdir() if sub.is_dir())
+                except OSError:
+                    subs = []
+                for sub in subs:
+                    nested = sub / ".claude" / "worktrees"
+                    if (sub / ".git").is_dir() and nested.is_dir():
+                        add_children(nested, require_git=True)
+                continue
+            if is_workspace and not git_marker.is_file():
+                # Ignore plain non-git folders inside a project workspace root.
+                continue
+            direct_base_needed = True
+            if entry not in seen:
+                seen.add(entry)
+                paths.append(entry)
+        if direct_base_needed:
+            add_base(base)
+    return paths, bases, errors
+
+
 def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | None = None,
                    now: float | None = None, refresh: bool = False) -> dict[str, Any]:
     """Every worktree under the configured roots, with the ones that could not be read."""
@@ -611,9 +704,14 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
     if not isinstance(previous, dict):
         cached = {}
         previous = {}
+    paths, bases, discover_errors = _discover_worktrees(source["roots"])
+    discovered_keys = [str(p) for p in paths]
+    cached_paths = cached.get("discoveredPaths")
+    membership_changed = isinstance(cached_paths, list) and cached_paths != discovered_keys
     ttl = float(config["cache"]["worktreeSeconds"])
     fresh = (isinstance(cached.get("at"), (int, float))
-             and 0 <= clock - float(cached["at"]) < ttl)
+             and 0 <= clock - float(cached["at"]) < ttl
+             and not membership_changed)
     if fresh and not refresh:
         result["worktrees"] = list(previous.values())
         result["state"] = "ready" if result["worktrees"] else "empty"
@@ -638,17 +736,7 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
             result["state"] = "unavailable"
         return result
     try:
-        paths: list[Path] = []
-        bases: list[Path] = []
-        for root in source["roots"]:
-            base = Path(root)
-            if not base.is_dir():
-                continue
-            try:
-                paths.extend(sorted(entry for entry in base.iterdir() if entry.is_dir()))
-                bases.append(base)
-            except OSError:
-                errors.append({"source": "worktrees", "reason": "could not list " + str(base)})
+        errors.extend(discover_errors)
         standing: dict[str, Any] = {}
         # A cache written by another version, or by a run that died, may hold
         # anything under this key. A shape that is not one is read as none, so
@@ -707,6 +795,7 @@ def read_worktrees(config: Mapping[str, Any], *, environ: Mapping[str, str] | No
             try:
                 write_private_json(cache_path, {"at": clock, "rowsByPath": rows,
                                                 "errors": errors, "probes": probes,
+                                                "discoveredPaths": discovered_keys,
                                                 "nameCharacters": name_limit, "identityVersion": 1})
             except OSError:
                 errors.append({"source": "worktrees", "reason": "cache was not written"})

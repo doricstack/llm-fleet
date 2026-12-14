@@ -266,8 +266,8 @@
     {"path": "refresh.keyTipMs", "type": "integer", "default": 30000, "minimum": 1},
     {"path": "refresh.skillStaleSeconds", "type": "integer", "default": 900, "minimum": 1},
     {"path": "cache.snapshotSeconds", "type": "integer", "default": 20, "minimum": 1},
-    {"path": "cache.prSeconds", "type": "integer", "default": 120, "minimum": 1},
-    {"path": "cache.worktreeSeconds", "type": "integer", "default": 300, "minimum": 1},
+    {"path": "cache.prSeconds", "type": "integer", "default": 20, "minimum": 1},
+    {"path": "cache.worktreeSeconds", "type": "integer", "default": 30, "minimum": 1},
     {"path": "cache.rosterSeconds", "type": "integer", "default": 0, "minimum": 0},
 
     {"path": "timeouts.helperMs", "type": "integer", "default": 25000, "minimum": 1},
