@@ -25,6 +25,7 @@ export type ReaderDocuments = {
   worktrees?: unknown;
   load?: unknown;
   custom?: unknown;
+  disk?: unknown;
   pacer?: unknown;
 };
 
@@ -963,6 +964,7 @@ export function snapshotFrom(documents: ReaderDocuments, generatedAt: number): S
     worktrees: worktreesFrom(documents.worktrees),
     load: loadFrom(documents.load),
     custom: customFrom(documents.custom),
+    ...(documents.disk !== undefined ? { disk: customSection("disk", documents.disk) } : {}),
     pacer: pacerFrom(documents.pacer),
   };
 }

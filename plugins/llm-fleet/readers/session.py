@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, suppress
+from datetime import datetime
 import json
 import math
 import os
@@ -571,6 +572,7 @@ CLAUDE_MODELS = ("claude",)
 # The file the status line writes, and the windows it holds: the key in that
 # file, the name the pane draws it under, and the minutes it spans.
 CLAUDE_LIMITS_FILE = "claude-rate-limits.json"
+CLAUDE_CREDITS_FILE = "claude-credits.json"
 CLAUDE_WINDOWS = (("five_hour", "five_hour", 300), ("weekly", "weekly", 10080))
 
 # The payload fields that report each of those windows, by the length it spans:
@@ -614,14 +616,24 @@ def claude_limits_path(source: Mapping[str, Any]) -> Path | None:
     return None
 
 
-def claude_limits(source: Mapping[str, Any], limit: int) -> dict[str, Any] | None:
-    """The Claude windows the status line last wrote, or the state saying why none.
+def _claude_doc_epoch(document: Mapping[str, Any]) -> float | None:
+    epoch = number(document.get("epoch"))
+    if epoch is not None and math.isfinite(epoch) and epoch > 0:
+        return epoch
+    for key in ("ts", "fetched_at"):
+        raw = document.get(key)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+    return None
 
-    A file that is not there is the renderer not having run, a file that cannot
-    be read or parsed is a state that says so, and neither is a window at
-    nought. With no place configured there is nothing to read and nothing to
-    report: the payload's own windows are the reading, and a state here would
-    be noise.
+
+def claude_limits(source: Mapping[str, Any], limit: int) -> dict[str, Any] | None:
+    """The Claude windows the status line or credit probe last wrote, preferring
+    the fresher timestamp per window when both claude-rate-limits.json and
+    sibling claude-credits.json are present.
     """
     def unavailable(reason: str) -> dict[str, Any]:
         return {"state": STATE_UNAVAILABLE,
@@ -630,13 +642,33 @@ def claude_limits(source: Mapping[str, Any], limit: int) -> dict[str, Any] | Non
     path = claude_limits_path(source)
     if path is None:
         return None
-    if not path.is_file():
+    credits_path = path.parent / CLAUDE_CREDITS_FILE
+    has_primary = path.is_file()
+    has_credits = credits_path.is_file()
+    if not has_primary and not has_credits:
         return unavailable("the status line has not written Claude rate limits")
-    document = read_bounded_json(path, limit)
-    if not isinstance(document, dict):
+
+    primary_doc = read_bounded_json(path, limit) if has_primary else None
+    credits_doc = read_bounded_json(credits_path, limit) if has_credits else None
+    if has_primary and not isinstance(primary_doc, dict) and not isinstance(credits_doc, dict):
         return unavailable("the Claude rate limits file could not be read")
-    windows = [window for key, name, minutes in CLAUDE_WINDOWS
-               if (window := claude_window(name, minutes, document.get(key))) is not None]
+
+    docs: list[tuple[float, dict[str, Any]]] = []
+    if isinstance(primary_doc, dict):
+        docs.append((_claude_doc_epoch(primary_doc) or 0.0, primary_doc))
+    if isinstance(credits_doc, dict):
+        credits_ts = _claude_doc_epoch(credits_doc)
+        if credits_ts is not None:
+            docs.append((credits_ts, credits_doc))
+    docs.sort(key=lambda item: item[0], reverse=True)
+
+    windows: list[dict[str, Any]] = []
+    for key, name, minutes in CLAUDE_WINDOWS:
+        for _stamp, doc in docs:
+            window = claude_window(name, minutes, doc.get(key))
+            if window is not None and ("usedPercent" in window or "resetsAt" in window):
+                windows.append(window)
+                break
     if not windows:
         return unavailable("the Claude rate limits file carries no windows")
     return {"state": STATE_READY, "provider": "claude", "source": CLAUDE_FILE_SOURCE,

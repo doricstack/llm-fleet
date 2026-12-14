@@ -3077,6 +3077,9 @@ function builtGroups(snapshot: Snapshot, options: PaneOptions): Record<string, G
   if (paced !== undefined) {
     built.pacer = [paced];
   }
+  if (snapshot.disk !== undefined) {
+    built.disk = [customGroup("disk", snapshot.disk, options)];
+  }
   for (const name of options.sectionOrder) {
     if (name.startsWith(CUSTOM_PREFIX)) {
       built[name] = [customGroup(name, snapshot.custom.sections[name.slice(CUSTOM_PREFIX.length)],
@@ -3462,6 +3465,7 @@ export function allErrors(snapshot: Snapshot): { source: string; reason: string 
     ...snapshot.worktrees.errors,
     ...snapshot.load.errors,
     ...snapshot.custom.errors,
+    ...(snapshot.disk?.errors ?? []),
   ];
   const seen = new Set<string>();
   return errors.filter((error) => {

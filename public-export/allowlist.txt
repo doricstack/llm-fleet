@@ -126,6 +126,7 @@ plugins/llm-fleet/readers/shell_launch.py
 plugins/llm-fleet/readers/agents.py
 plugins/llm-fleet/readers/worktrees.py
 plugins/llm-fleet/readers/load.py
+plugins/llm-fleet/readers/disk.py
 plugins/llm-fleet/readers/session.py
 plugins/llm-fleet/readers/session_usage.py
 plugins/llm-fleet/readers/doctor.py
@@ -185,6 +186,7 @@ tests/test_mutation_check.py
 scripts/mutation-check.py
 mutation/mutants.json
 tests/test_reader_session.py
+tests/test_reader_disk.py
 tests/test_reader_load.py
 tests/test_reader_doctor.py
 tests/test_reader_setup.py

@@ -20,7 +20,7 @@ import { THEME, themeFrom, type Theme } from "./palette.js";
 
 /** The sections the pane carries, in the order a reader meets them. */
 export const SECTIONS = [
-  "session", "load", "pacer", "prs", "worktrees", "sessions", "skills",
+  "load", "pacer", "disk", "session", "prs", "worktrees", "sessions", "skills",
   "warnings", "keys",
 ];
 
@@ -35,7 +35,7 @@ export const SECTIONS = [
  */
 const FOLDED_AT_START = new Set(["worktrees", "skills", "warnings", "keys"]);
 /** The sections left out while they have nothing to show, under the same terms. */
-const HIDDEN_WHEN_EMPTY = new Set(["warnings", "load"]);
+const HIDDEN_WHEN_EMPTY = new Set(["warnings", "load", "disk"]);
 
 export const NARROW_AT = 60;
 
@@ -306,7 +306,8 @@ export function paneOptions(width: number, now: number,
       now,
       sectionOrder: SECTIONS,
       sections: Object.fromEntries(SECTIONS.map((name) => [
-        name, { title: null, visible: true, collapsed: FOLDED_AT_START.has(name), off: false,
+        name, { title: null, visible: true, collapsed: FOLDED_AT_START.has(name),
+                off: false,
                 hideWhenEmpty: HIDDEN_WHEN_EMPTY.has(name) }])),
       keys: DEFAULT_KEYS,
       geometry: GEOMETRY,

@@ -1058,6 +1058,23 @@ class ClaudeLimitTests(SessionCase):
         found = self.read_claude(model="gpt-5-codex", codexSessions=str(empty))["limits"]
         self.assertEqual(found["state"], "unavailable")
         self.assertNotIn("provider", found)
+
+    def test_fresher_claude_credits_file_wins_over_stale_rate_limits(self):
+        self.wrote_limits({
+            "ts": "2026-12-13T22:00:15Z",
+            "five_hour": {"percent": 15, "resets_at": 1797231600},
+            "weekly": {"percent": 13, "resets_at": 1797231600},
+        })
+        (self.folder / "claude-credits.json").write_text(
+            json.dumps({
+                "fetched_at": "2026-12-14T05:16:23Z",
+                "weekly": {"percent": 100.0, "resets_at": 1797231600},
+            }),
+            encoding="utf-8",
+        )
+        windows = {w["name"]: w for w in self.read_claude()["limits"]["windows"]}
+        self.assertEqual(windows["weekly"]["usedPercent"], 100.0)
+        self.assertEqual(windows["five_hour"]["usedPercent"], 15.0)
         self.assertEqual(self.read_claude()["limits"]["provider"], "claude")
 
 
