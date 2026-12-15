@@ -428,6 +428,8 @@ export const WORKTREE_PREFIX = "fleet.worktree.";
 export const SKILL_REPORT = "fleet.skills.report";
 /** The address of the Session Context drift refresh press. */
 export const CONTEXT_REFRESH = "fleet.context.refresh";
+/** The address prefix of an individual drifted context item refresh press. */
+export const CONTEXT_ITEM_REFRESH_PREFIX = "fleet.context.item.";
 /** The address of the Session Context /compact press. */
 export const CONTEXT_COMPACT = "fleet.context.compact";
 /** The address prefix of an actionable warning press. */
@@ -2627,9 +2629,20 @@ function formatContextTokens(tokens: number): string {
   return String(Math.max(0, Math.round(tokens)));
 }
 
-/** Tone for the Session Context rot indicator. */
+/** Tone for the Session Context rot / zone indicator. */
 function rotTone(level: SessionContext["rot_level"]): Slot["color"] {
   return level === "error" ? "error" : level === "warning" ? "warning" : "success";
+}
+
+/** Combined tone for a Session Context reading using canonical rot_zone and rot_level. */
+function contextZoneTone(context: SessionContext): Slot["color"] {
+  if (context.rot_level === "error" || context.rot_zone === "DECAY" || context.rot_zone === "CRIT") {
+    return "error";
+  }
+  if (context.rot_level === "warning" || context.rot_zone === "DRIFT") {
+    return "warning";
+  }
+  return "success";
 }
 
 /** Compact attention-zone badge for a category row (e.g. "P", "P·V·R", "V▲"). */
@@ -2641,14 +2654,19 @@ function zoneBadge(zones: readonly ("P" | "V" | "R")[], drifted: boolean): strin
 }
 
 /** One child item row drawn when a Session Context category is expanded. */
-function contextItemRow(categoryId: string, item: ContextItem): Row {
+function contextItemRow(categoryId: string, item: ContextItem, options: PaneOptions): Row {
   const itemName = shown(item.name).text;
   const meta: Slot[] = item.turn > 0
-    ? [{ text: "turn " + item.turn + (item.drifted ? " \u00b7 drifted" : ""),
+    ? [{ text: "turn " + item.turn + (item.drifted ? " \u00b7 drifted \u00b7 press to refresh" : ""),
          ...(item.drifted ? { color: "warning" as const } : { dim: true }) }]
-    : [{ text: "startup", dim: true }];
+    : [{ text: item.drifted ? "drifted \u00b7 press to refresh" : "startup",
+         ...(item.drifted ? { color: "warning" as const } : { dim: true }) }];
   const zoneColor: Slot["color"] = item.drifted ? "warning"
     : item.zone === "P" || item.zone === "R" ? "success" : "subtle";
+  const target = item.path || item.name;
+  const noun = categoryId === "skills" ? "skill" : categoryId === "hooks" ? "hook" : "rule";
+  const refreshPrompt = "Re-read this drifted context " + noun
+    + " to bring it back into Recency: " + target;
   return {
     key: "ctx:" + categoryId + ":" + item.key,
     title: "  " + itemName,
@@ -2664,6 +2682,13 @@ function contextItemRow(categoryId: string, item: ContextItem): Row {
       { text: " " + item.zone + (item.drifted ? "\u25b2" : ""), width: CTX_ZONE_COLUMN,
         align: "right", color: zoneColor },
     ],
+    ...(item.drifted ? {
+      press: {
+        key: CONTEXT_ITEM_REFRESH_PREFIX + categoryId + "." + item.key,
+        label: "Refresh " + itemName,
+        onPress: () => options.actions?.copy(refreshPrompt, "refresh " + itemName),
+      },
+    } : {}),
     ...(item.path ? { details: [
       { text: "path " + shown(item.path).text },
       { text: "position " + item.pos_pct + "% \u00b7 zone " + item.zone },
@@ -2722,10 +2747,15 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
     summarySlots.push({ text: usage });
     summarySlots.push({ text: "  \u00b7  ", dim: true });
   }
-  const rotGlyph = context.rot_level === "ok" ? "\u25cf" : "\u25b2";
+  const zoneTone = contextZoneTone(context);
+  const rotGlyph = zoneTone === "success" ? "\u25cf" : "\u25b2";
+  const rotLabel = context.rot_zone !== undefined && context.rot_zone !== null
+      && context.recall_pct !== undefined && context.recall_pct !== null
+    ? rotGlyph + " " + context.rot_zone + " ~" + context.recall_pct + "%"
+    : rotGlyph + " ROT " + context.rot_score + "%";
   summarySlots.push({
-    text: rotGlyph + " ROT " + context.rot_score + "%",
-    color: rotTone(context.rot_level),
+    text: rotLabel,
+    color: zoneTone,
   });
 
   const rows: Row[] = [];
@@ -2736,7 +2766,7 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
     if (expanded) {
       const topItems = category.items.slice(0, 8);
       for (const item of topItems) {
-        rows.push(contextItemRow(category.id, item));
+        rows.push(contextItemRow(category.id, item, options));
       }
       const overflow = Math.max(0, category.items.length - topItems.length) + category.more;
       if (overflow > 0) {
@@ -2759,7 +2789,7 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
       + paths.join(", ");
     rows.push({
       key: "ctx:action:drift",
-      title: "[ Refresh drifted ]",
+      title: "[ Refresh drifted (" + context.drifted.length + ") ]",
       state: context.rot_level === "error" ? "failed" : "waiting",
       meta: [{ text: context.drifted.length + " in Valley: " + preview, color: "warning" }],
       slot: [{ text: "press to copy", dim: true }],
@@ -2769,27 +2799,65 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
         onPress: () => options.actions?.copy(prompt, "refresh drifted context prompt"),
       },
     });
+  } else {
+    const guidanceCats = context.categories.filter(
+      (cat) => (cat.id === "rules" || cat.id === "skills")
+        && (cat.count > 0 || cat.items.length > 0),
+    );
+    if (guidanceCats.length > 0) {
+      const uniqueTargets = [...new Set(
+        guidanceCats.flatMap((cat) => cat.items).map((item) => item.path || item.name).filter(Boolean),
+      )].slice(0, 6);
+      const rereadPrompt = uniqueTargets.length > 0
+        ? "Re-read active session rules/skills to keep them sharp in Recency: " + uniqueTargets.join(", ")
+        : "Re-read active session rules and skills to keep them sharp in Recency.";
+      const totalGuidance = guidanceCats.reduce((sum, cat) => sum + cat.count, 0);
+      rows.push({
+        key: "ctx:action:reread",
+        title: "[ Re-read rules ]",
+        meta: [{
+          text: totalGuidance + " active rule/skill item"
+            + (totalGuidance === 1 ? "" : "s") + " \u2014 refresh into Recency",
+          dim: true,
+        }],
+        slot: [{ text: "press to copy", dim: true }],
+        press: {
+          key: CONTEXT_REFRESH,
+          label: "Re-read rules",
+          onPress: () => options.actions?.copy(rereadPrompt, "re-read rules prompt"),
+        },
+      });
+    }
   }
 
   const highFill = context.used_percent !== null && context.used_percent >= 80;
-  if (context.rot_score >= 60 || highFill) {
-    const reason = highFill
-      ? "window " + context.used_percent + "% full"
+  const critFill = context.used_percent !== null && context.used_percent >= 90;
+  const compactSevere = critFill || context.rot_zone === "DECAY" || context.rot_zone === "CRIT"
+    || context.rot_score >= 60;
+  const compactWarn = !compactSevere
+    && (highFill || context.rot_zone === "DRIFT" || context.rot_level === "warning");
+  const compactReason = highFill
+    ? "window " + context.used_percent + "% full"
+    : context.rot_zone !== undefined && context.rot_zone !== null
+      ? context.rot_zone + (context.recall_pct !== undefined && context.recall_pct !== null
+        ? " ~" + context.recall_pct + "%" : "")
       : "ROT " + context.rot_score + "%";
-    rows.push({
-      key: "ctx:action:compact",
-      title: "[ /compact ]",
-      state: (context.used_percent !== null && context.used_percent >= 90)
-        || context.rot_score >= 60 ? "failed" : "waiting",
-      meta: [{ text: reason + " \u2014 flush old tool outputs", color: "warning" }],
-      slot: [{ text: "press to copy", dim: true }],
-      press: {
-        key: CONTEXT_COMPACT,
-        label: "/compact",
-        onPress: () => options.actions?.copy("/compact", "/compact command"),
-      },
-    });
-  }
+  rows.push({
+    key: "ctx:action:compact",
+    title: "[ /compact ]",
+    ...(compactSevere ? { state: "failed" } : compactWarn ? { state: "waiting" } : {}),
+    meta: compactSevere
+      ? [{ text: compactReason + " \u2014 flush old tool outputs", color: "error" }]
+      : compactWarn
+        ? [{ text: compactReason + " \u2014 compact to restore sharpness", color: "warning" }]
+        : [{ text: "compact session context when ready", dim: true }],
+    slot: [{ text: "press to copy", dim: true }],
+    press: {
+      key: CONTEXT_COMPACT,
+      label: "/compact",
+      onPress: () => options.actions?.copy("/compact", "/compact command"),
+    },
+  });
 
   // Category rows are bounded (6 top-level + at most 2 actions), and child items
   // open only when clicked, so expanding a category should never truncate its children.
@@ -2803,6 +2871,14 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
   ];
 
   const { primacy, valley, recency } = context.zones;
+  const nextNote = context.next_zone
+    ? (context.turns_to_next !== null && context.turns_to_next !== undefined && context.turns_to_next >= 1
+      ? " \u00b7 next " + context.next_zone + " in ~" + context.turns_to_next
+        + " turn" + (context.turns_to_next === 1 ? "" : "s")
+      : context.next_delta !== null && context.next_delta !== undefined
+        ? " \u00b7 next " + context.next_zone + " in +" + formatContextTokens(context.next_delta)
+        : "")
+    : "";
   const summaryNote: Slot[] = [{
     text: "Overhead ~" + formatContextTokens(context.overhead_tokens) + " ("
       + context.overhead_percent + "% ctx) \u00b7 Chat & Tools ~"
@@ -2810,17 +2886,50 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
       + context.turns
       + (context.compactions > 0
         ? " \u00b7 " + context.compactions + " compact" + (context.compactions === 1 ? "" : "s")
-        : ""),
+        : "")
+      + nextNote,
     dim: true,
   }];
-  const valleyColor: Slot["color"] = context.drifted.length > 0
-    ? rotTone(context.rot_level) : "subtle";
+  const valleyColor: Slot["color"] = context.drifted.length > 0 || zoneTone !== "success"
+    ? (zoneTone === "success" ? rotTone(context.rot_level) : zoneTone) : "subtle";
+  const paneWidth = options.width ?? 76;
+  const barCells = Math.max(12, Math.min(72, paneWidth - 10));
+  const pCells = Math.max(3, Math.round(barCells * 0.2));
+  const rCells = Math.max(3, Math.round(barCells * 0.2));
+  const vCells = Math.max(6, barCells - pCells - rCells);
+  const fillZone = (cells: number, ch: string, tag: string): string => {
+    if (!tag || tag.length >= cells) return ch.repeat(cells);
+    const left = Math.floor((cells - tag.length) / 2);
+    const right = cells - tag.length - left;
+    return ch.repeat(left) + tag + ch.repeat(right);
+  };
+  const vTag = context.rot_zone
+    ? " " + context.rot_zone + " \u00b7 " + formatContextTokens(valley.tokens) + " "
+    : " " + formatContextTokens(valley.tokens) + " ";
+  const compactHdr = paneWidth < 70;
+  const attentionHeader: Slot[] = compactHdr
+    ? [
+      { text: "\u25cf Primacy", color: "success" },
+      { text: " \u00b7 ", dim: true },
+      { text: "Valley (rot)", color: valleyColor },
+      { text: " \u00b7 ", dim: true },
+      { text: "Recency \u25cf", color: "success" },
+    ]
+    : [
+      { text: "\u25cf Primacy 0-20%", color: "success" },
+      { text: "   \u00b7   ", dim: true },
+      { text: "Valley 20-80% (rot)", color: valleyColor },
+      { text: "   \u00b7   ", dim: true },
+      { text: "Recency 80-100% \u25cf", color: "success" },
+    ];
   const attentionBar: Slot[] = [
-    { text: "Primacy 0-20% [\u2588\u2588\u2588\u2588]", color: "success" },
-    { text: " | ", dim: true },
-    { text: "Valley 20-80% (rot) [\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591]", color: valleyColor },
-    { text: " | ", dim: true },
-    { text: "Recency 80-100% [\u2588\u2588\u2588\u2588]", color: "success" },
+    { text: "\u2503", dim: true },
+    { text: fillZone(pCells, "\u2588", " CORE "), color: "success" },
+    { text: "\u2502", dim: true },
+    { text: fillZone(vCells, context.drifted.length > 0 ? "\u2593" : "\u2592", vTag), color: valleyColor },
+    { text: "\u2502", dim: true },
+    { text: fillZone(rCells, "\u2588", " NOW "), color: "success" },
+    { text: "\u2503", dim: true },
   ];
   const driftParts: string[] = [];
   if (valley.drifted_rules > 0) {
@@ -2842,16 +2951,16 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
       + " \u00b7 Recency ~" + formatContextTokens(recency.tokens) + " (" + recency.percent + "%)",
     dim: true,
   }];
-  group.notes = [summaryNote, attentionBar, attentionSummary];
+  group.notes = [summaryNote, attentionHeader, attentionBar, attentionSummary];
   group.wrapNotes = true;
   group.observed = context.categories.length;
-  group.attention = context.rot_level !== "ok" || highFill;
+  group.attention = zoneTone !== "success" || highFill;
   return group;
 }
 
 /**
  * Build unified actionable health alerts for the Warnings section:
- * 1. Context rot / Valley drift and high-fill compact recommendations.
+ * 1. Context rot / Valley drift and high-fill / DECAY / CRIT compact recommendations.
  * 2. Own skill security alerts only (`scope === "own"`, flagged / HIGH / CRITICAL).
  * 3. Collector / source errors.
  */
@@ -2859,7 +2968,10 @@ export function actionableWarnings(snapshot: Snapshot): ActionableWarning[] {
   const alerts: ActionableWarning[] = [];
   const context = snapshot.context;
   if (context.state === "ready") {
-    if (context.drifted.length > 0 && context.rot_score >= 30) {
+    const rotZone = context.rot_zone;
+    const isSevereZone = rotZone === "DECAY" || rotZone === "CRIT";
+    const isDriftZone = rotZone === "DRIFT";
+    if (context.drifted.length > 0 && (context.rot_score >= 30 || isDriftZone || isSevereZone)) {
       const names = context.drifted.slice(0, 4).map((item) => item.name).filter(Boolean);
       const paths = context.drifted.slice(0, 6).map((item) => item.path || item.name).filter(Boolean);
       const valley = context.zones.valley;
@@ -2880,11 +2992,15 @@ export function actionableWarnings(snapshot: Snapshot): ActionableWarning[] {
         parts.push(context.drifted.length + " guidance item"
                    + (context.drifted.length === 1 ? "" : "s"));
       }
+      const badge = rotZone !== undefined && rotZone !== null
+          && context.recall_pct !== undefined && context.recall_pct !== null
+        ? rotZone + " ~" + context.recall_pct + "%"
+        : "ROT " + context.rot_score + "%";
       alerts.push({
         id: "context:drift",
         source: "Context",
-        level: context.rot_score >= 60 ? "error" : "warning",
-        title: parts.join(", ") + " in Valley (ROT " + context.rot_score + "%)",
+        level: (context.rot_score >= 60 || isSevereZone) ? "error" : "warning",
+        title: parts.join(", ") + " in Valley (" + badge + ")",
         detail: names.join(", "),
         action_kind: "refresh_drifted",
         action_label: "Refresh",
@@ -2893,14 +3009,26 @@ export function actionableWarnings(snapshot: Snapshot): ActionableWarning[] {
       });
     }
     const highFill = context.used_percent !== null && context.used_percent >= 80;
-    if (highFill || context.rot_score >= 60) {
-      const fillText = context.used_percent !== null
-        ? context.used_percent + "% full" : "ROT " + context.rot_score + "%";
+    if (highFill || isSevereZone || context.rot_score >= 60) {
+      const zoneLabel = rotZone !== undefined && rotZone !== null
+        ? rotZone + (context.recall_pct !== undefined && context.recall_pct !== null
+          ? " ~" + context.recall_pct + "%" : "")
+        : "ROT " + context.rot_score + "%";
+      const title = highFill && context.used_percent !== null
+        ? "Context window " + context.used_percent + "% full -- compact recommended"
+        : isSevereZone
+          ? "Context " + zoneLabel
+            + (context.used_percent !== null ? " (" + context.used_percent + "% full)" : "")
+            + " -- compact recommended"
+          : context.used_percent !== null
+            ? "Context window " + context.used_percent + "% full -- compact recommended"
+            : "Context window ROT " + context.rot_score + "% -- compact recommended";
       alerts.push({
         id: "context:compact",
         source: "Context",
-        level: (context.used_percent !== null && context.used_percent >= 90) ? "error" : "warning",
-        title: "Context window " + fillText + " -- compact recommended",
+        level: (context.used_percent !== null && context.used_percent >= 90) || isSevereZone
+          ? "error" : "warning",
+        title,
         detail: "Flush old tool outputs to restore Primacy/Recency sharpness",
         action_kind: "compact",
         action_label: "/compact",

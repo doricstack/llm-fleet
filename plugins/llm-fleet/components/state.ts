@@ -586,6 +586,9 @@ export type ContextDriftItem = {
   tokens: number;
 };
 
+/** Canonical ROT / attention zone label aligned with statusline_core math. */
+export type ContextRotZone = "SAFE" | "DRIFT" | "DECAY" | "CRIT";
+
 /** Live Session Context breakdown across Primacy, Valley (rot), and Recency zones. */
 export type SessionContext = {
   state: ReaderState;
@@ -603,6 +606,19 @@ export type SessionContext = {
   chat_percent: number;
   rot_score: number;
   rot_level: "ok" | "warning" | "error";
+  rot_zone?: ContextRotZone | null;
+  recall_pct?: number | null;
+  primacy_tokens?: number;
+  valley_tokens?: number;
+  recency_tokens?: number;
+  next_zone?: "DRIFT" | "DECAY" | "CRIT" | null;
+  next_delta?: number | null;
+  valley_growth?: number;
+  turns_to_next?: number | null;
+  cache_hit_pct?: number | null;
+  warm?: boolean | null;
+  just_compacted?: boolean;
+  pre_compact_tokens?: number;
   zones: ContextZones;
   drifted: ContextDriftItem[];
   categories: ContextCategory[];

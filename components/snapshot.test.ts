@@ -564,6 +564,19 @@ test("a session context document preserves exact flags, zones, drift and never f
     chat_percent: 65,
     rot_score: 42,
     rot_level: "warning",
+    rot_zone: "DRIFT",
+    recall_pct: 78,
+    primacy_tokens: 50000,
+    valley_tokens: 168000,
+    recency_tokens: 50000,
+    next_zone: "DECAY",
+    next_delta: 132000,
+    valley_growth: 4941,
+    turns_to_next: 27,
+    cache_hit_pct: 94,
+    warm: true,
+    just_compacted: false,
+    pre_compact_tokens: 0,
     zones: {
       primacy: { tokens: 48000, percent: 18, items: 4, codes: ["SYS", "R"] },
       valley: { tokens: 161000, percent: 60, items: 10, codes: ["R", "S"],
@@ -589,6 +602,19 @@ test("a session context document preserves exact flags, zones, drift and never f
   assert.equal(ready.context.used_percent, 27);
   assert.equal(ready.context.rot_score, 42);
   assert.equal(ready.context.rot_level, "warning");
+  assert.equal(ready.context.rot_zone, "DRIFT");
+  assert.equal(ready.context.recall_pct, 78);
+  assert.equal(ready.context.primacy_tokens, 50000);
+  assert.equal(ready.context.valley_tokens, 168000);
+  assert.equal(ready.context.recency_tokens, 50000);
+  assert.equal(ready.context.next_zone, "DECAY");
+  assert.equal(ready.context.next_delta, 132000);
+  assert.equal(ready.context.valley_growth, 4941);
+  assert.equal(ready.context.turns_to_next, 27);
+  assert.equal(ready.context.cache_hit_pct, 94);
+  assert.equal(ready.context.warm, true);
+  assert.equal(ready.context.just_compacted, false);
+  assert.equal(ready.context.pre_compact_tokens, 0);
   assert.equal(ready.context.zones.valley.drifted_rules, 1);
   assert.equal(ready.context.zones.valley.drifted_skills, 1);
   assert.equal(ready.context.drifted.length, 1);
@@ -605,6 +631,20 @@ test("a session context document preserves exact flags, zones, drift and never f
   assert.equal(partial.context.used_percent, null);
   assert.equal(partial.context.tokens_exact, false);
   assert.equal(partial.context.rot_level, "ok");
+  assert.equal(partial.context.rot_zone, undefined);
+  assert.equal(partial.context.recall_pct, undefined);
+  assert.equal(partial.context.warm, undefined);
+
+  // Explicit nulls on empty/unavailable/no-timestamp readings are preserved honestly without fabrication.
+  const honestEmpty = snapshotFrom({ context: {
+    state: "empty", harness: "claude", session_id: "",
+    active_tokens: null, window_size: null, used_percent: null,
+    rot_zone: null, recall_pct: null, warm: null, categories: [],
+  } }, NOW);
+  assert.equal(honestEmpty.context.state, "empty");
+  assert.equal(honestEmpty.context.rot_zone, null);
+  assert.equal(honestEmpty.context.recall_pct, null);
+  assert.equal(honestEmpty.context.warm, null);
 
   // Absent document (older reading) reads as empty; malformed document reads as failed.
   assert.equal(snapshotFrom({}, NOW).context.state, "empty");
