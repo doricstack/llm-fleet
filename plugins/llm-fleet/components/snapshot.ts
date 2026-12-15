@@ -10,8 +10,9 @@
  */
 
 import type {
-  AgentFigures, ContextCategory, ContextDriftItem, ContextItem, ContextValleyZone, ContextZone,
-  ContextZones, FanEntry, Job, ModelSpend, RateAccount, JobReply, Load, LoadProcess, LoadSystem,
+  AgentFigures, ContextCategory, ContextDriftItem, ContextItem, ContextRotZone,
+  ContextValleyZone, ContextZone, ContextZones, FanEntry, Job, ModelSpend, RateAccount, JobReply,
+  Load, LoadProcess, LoadSystem,
   PullRequest, PullRequests, ReaderState, Roster, SessionContext, SkillItem, SkillScope, Skills,
   SessionFigures, Snapshot, SourceState, Worktree,
   Worktrees, Custom, CustomRow, CustomSection, CheckRun, SpendSeries,
@@ -1057,6 +1058,21 @@ function contextDriftedFrom(value: unknown): ContextDriftItem[] {
   return drifted;
 }
 
+function rotZoneFrom(value: unknown): ContextRotZone | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  return value === "SAFE" || value === "DRIFT" || value === "DECAY" || value === "CRIT"
+    ? value : undefined;
+}
+
+function nextZoneFrom(value: unknown): "DRIFT" | "DECAY" | "CRIT" | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  return value === "DRIFT" || value === "DECAY" || value === "CRIT" ? value : undefined;
+}
+
 /**
  * Live Session Context breakdown, read as untrusted input like every other document.
  *
@@ -1069,6 +1085,17 @@ function contextFrom(document: unknown): SessionContext {
   const windowSize = wholeCount(source.window_size);
   const rotLevel = source.rot_level === "error" || source.rot_level === "warning"
     ? source.rot_level : "ok";
+  const rotZone = rotZoneFrom(source.rot_zone);
+  const recallPct = sourcePercent(source.recall_pct);
+  const primacyTokens = wholeCount(source.primacy_tokens);
+  const valleyTokens = wholeCount(source.valley_tokens);
+  const recencyTokens = wholeCount(source.recency_tokens);
+  const nextZone = nextZoneFrom(source.next_zone);
+  const nextDelta = wholeCount(source.next_delta);
+  const valleyGrowth = wholeCount(source.valley_growth);
+  const turnsToNext = wholeCount(source.turns_to_next);
+  const cacheHitPct = sourcePercent(source.cache_hit_pct);
+  const preCompactTokens = wholeCount(source.pre_compact_tokens);
   return {
     state: stateOf(document, "empty"),
     harness: text(source.harness, "claude"),
@@ -1085,6 +1112,19 @@ function contextFrom(document: unknown): SessionContext {
     chat_percent: sourcePercent(source.chat_percent) ?? 0,
     rot_score: sourcePercent(source.rot_score) ?? 0,
     rot_level: rotLevel,
+    ...(rotZone !== undefined ? { rot_zone: rotZone } : {}),
+    ...(source.recall_pct !== undefined ? { recall_pct: recallPct } : {}),
+    ...(primacyTokens !== null ? { primacy_tokens: primacyTokens } : {}),
+    ...(valleyTokens !== null ? { valley_tokens: valleyTokens } : {}),
+    ...(recencyTokens !== null ? { recency_tokens: recencyTokens } : {}),
+    ...(nextZone !== undefined ? { next_zone: nextZone } : {}),
+    ...(source.next_delta !== undefined ? { next_delta: nextDelta } : {}),
+    ...(valleyGrowth !== null ? { valley_growth: valleyGrowth } : {}),
+    ...(source.turns_to_next !== undefined ? { turns_to_next: turnsToNext } : {}),
+    ...(source.cache_hit_pct !== undefined ? { cache_hit_pct: cacheHitPct } : {}),
+    ...(source.warm !== undefined ? { warm: flag(source.warm) } : {}),
+    ...(typeof source.just_compacted === "boolean" ? { just_compacted: source.just_compacted } : {}),
+    ...(preCompactTokens !== null ? { pre_compact_tokens: preCompactTokens } : {}),
     zones: contextZonesFrom(source.zones),
     drifted: contextDriftedFrom(source.drifted),
     categories: contextCategoriesFrom(source.categories),

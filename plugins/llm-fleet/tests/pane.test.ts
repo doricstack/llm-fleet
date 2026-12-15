@@ -1143,13 +1143,13 @@ test("Session Context renders folded summary, expands 6 categories + subgroup to
   expect(foldedText).toContain("ROT 42%");
   expect(foldedText).not.toContain("System & Instructions");
 
-  // Open Session Context -> 6 categories, Attention Map, and [ Refresh drifted ] appear.
+  // Open Session Context -> 6 categories, Attention Map, and [ Refresh drifted (1) ] appear.
   await pane.press({ key: "fleet.section.context" });
   const openText = texts(await pane.drawn()).join("\n");
   expect(openText).toContain("System & Instructions");
   expect(openText).toContain("Overhead ~94k (35% ctx)");
   expect(openText).toContain("Primacy 0-20%");
-  expect(openText).toContain("[ Refresh drifted ]");
+  expect(openText).toContain("[ Refresh drifted (1) ]");
 
   // Toggle Rules category subgroup -> child item parallel-worker.md appears.
   await pane.press({ key: "fleet.subgroup.ctx.rules" });

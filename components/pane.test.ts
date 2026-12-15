@@ -4021,37 +4021,154 @@ test("Session Context shows summary while folded, spacious Attention Map and 6 t
                    ["ctx:system", "ctx:rules", "ctx:skills", "ctx:hooks", "ctx:tools", "ctx:chat"]);
   assert.equal(openCtx.rows[1]?.press?.key, "fleet.subgroup.ctx.rules");
   assert.equal(openCtx.rows[6]?.key, "ctx:action:drift");
+  assert.equal(openCtx.rows[6]?.title, "[ Refresh drifted (2) ]");
+  assert.equal(openCtx.rows[7]?.key, "ctx:action:compact");
+  assert.equal(openCtx.rows[7]?.title, "[ /compact ]");
+  assert.equal(openCtx.rows[7]?.state, "waiting");
   const noteLines = (openCtx.notes ?? []).map((slots) => slots.map((s) => s.text).join(""));
-  assert.equal(noteLines.length, 3);
+  assert.equal(noteLines.length, 4);
   assert.match(noteLines[0]!, /Overhead ~94k \(35% ctx\) · Chat & Tools ~174k \(65%\) · Turn 34/);
   assert.match(noteLines[1]!, /Primacy 0-20%.*Valley 20-80% \(rot\).*Recency 80-100%/);
-  assert.match(noteLines[2]!, /1 rule, 1 skill drifted in Valley/);
+  assert.match(noteLines[2]!, /CORE.*NOW/);
+  assert.match(noteLines[3]!, /1 rule, 1 skill drifted in Valley/);
 
-  // Pressing [ Refresh drifted ] copies the exact drifted paths prompt.
+  // Pressing [ Refresh drifted (2) ] copies the exact drifted paths prompt.
   openCtx.rows[6]?.press?.onPress();
   assert.equal(done.copied.length, 1);
   assert.match(done.copied[0]![0], /~\/\.config\/fleet\/rules\/rule-0\.md/);
   assert.match(done.copied[0]![0], /~\/\.config\/fleet\/skills\/review-skill\/SKILL\.md/);
 
-  // Expanding `ctx.rules` shows top 8 child items with stable keys + overflow row (+4 more).
+  // Expanding `ctx.rules` shows top 8 child items with stable keys + overflow row (+4 more),
+  // and drifted child items are directly clickable to copy a targeted refresh prompt.
   const expandedPane = paneFrom(snapshot({ context: ctxData }),
                                 { ...openOpts, expandedGroups: { "ctx.rules": true } });
   const expandedCtx = group(expandedPane, "Session Context");
   const ruleChildren = expandedCtx.rows.filter((r) => r.key?.startsWith("ctx:rules:"));
   assert.equal(ruleChildren.length, 9);
   assert.equal(ruleChildren[0]?.key, "ctx:rules:rules:r0");
+  assert.ok(ruleChildren[0]?.press !== undefined);
+  ruleChildren[0]?.press?.onPress();
+  assert.equal(done.copied.some(([text]) => text.includes("rule-0.md") && text.includes("Re-read this drifted context rule")), true);
+  assert.equal(ruleChildren[1]?.press, undefined);
   assert.equal(ruleChildren[8]?.key, "ctx:rules:more");
   assert.equal(ruleChildren[8]?.title, "  +4 more");
 
-  // High fill (>= 80%) or severe rot (>= 60) offers [ /compact ] and uses error rot color.
+  // High fill (>= 80%) or severe rot (>= 60) offers [ /compact ] with error state and error rot color.
   const hotPane = paneFrom(snapshot({ context: { ...ctxData, rot_score: 65, rot_level: "error", used_percent: 84 } }),
                            openOpts);
   const hotCtx = group(hotPane, "Session Context");
   assert.equal(hotCtx.summary.at(-1)?.color, "error");
   const compactRow = hotCtx.rows.find((r) => r.key === "ctx:action:compact");
   assert.ok(compactRow !== undefined);
+  assert.equal(compactRow.state, "failed");
   compactRow.press?.onPress();
   assert.equal(done.copied.some(([text]) => text.includes("/compact")), true);
+
+  // Canonical rot_zone + recall_pct align 1:1 with statusline, show next-zone projection,
+  // and keep [ Re-read rules ] + subtle [ /compact ] always visible even when SAFE with no drift.
+  const safePane = paneFrom(snapshot({ context: {
+    ...ctxData,
+    active_tokens: 120000, used_percent: 12,
+    rot_score: 8, rot_level: "ok", rot_zone: "SAFE", recall_pct: 92,
+    next_zone: "DRIFT", next_delta: 40000, turns_to_next: 8,
+    drifted: [],
+  } }), openOpts);
+  const safeCtx = group(safePane, "Session Context");
+  assert.equal(safeCtx.summary.map((s) => s.text).join(""), "120k / 1.0M (12%)  \u00b7  \u25cf SAFE ~92%");
+  assert.equal(safeCtx.summary.at(-1)?.color, "success");
+  const safeNote0 = (safeCtx.notes?.[0] ?? []).map((s) => s.text).join("");
+  assert.match(safeNote0, /next DRIFT in ~8 turns/);
+  const rereadRow = safeCtx.rows.find((r) => r.key === "ctx:action:reread");
+  assert.ok(rereadRow !== undefined);
+  assert.equal(rereadRow.title, "[ Re-read rules ]");
+  rereadRow.press?.onPress();
+  assert.equal(done.copied.some(([text]) => text.includes("Re-read active session rules/skills")), true);
+  const safeCompact = safeCtx.rows.find((r) => r.key === "ctx:action:compact");
+  assert.ok(safeCompact !== undefined);
+  assert.equal(safeCompact.state, undefined);
+
+  // When turns_to_next is null, summary note falls back to +<tok> delta; DRIFT/DECAY/CRIT tones match.
+  const decayPane = paneFrom(snapshot({ context: {
+    ...ctxData,
+    active_tokens: 450000, used_percent: 45,
+    rot_score: 39, rot_level: "error", rot_zone: "DECAY", recall_pct: 61,
+    next_zone: "CRIT", next_delta: 150000, turns_to_next: null,
+    drifted: [],
+  } }), openOpts);
+  const decayCtx = group(decayPane, "Session Context");
+  assert.equal(decayCtx.summary.map((s) => s.text).join(""), "450k / 1.0M (45%)  \u00b7  \u25b2 DECAY ~61%");
+  assert.equal(decayCtx.summary.at(-1)?.color, "error");
+  assert.match((decayCtx.notes?.[0] ?? []).map((s) => s.text).join(""), /next CRIT in \+150k/);
+  assert.equal(decayCtx.rows.find((r) => r.key === "ctx:action:compact")?.state, "failed");
+
+  // DECAY and CRIT emit actionable compact warnings even below 80% window fill.
+  const decayWarnings = group(decayPane, "Warnings");
+  assert.equal(decayWarnings.rows.some((r) => r.key === "warn:context:compact" && r.state === "failed"), true);
+
+  // When turns_to_next is 0, summary note falls back to +<tok> delta instead of claiming "~0 turns".
+  const zeroTurnsPane = paneFrom(snapshot({ context: {
+    ...ctxData,
+    active_tokens: 240000, used_percent: 24,
+    rot_score: 25, rot_level: "warning", rot_zone: "DRIFT", recall_pct: 75,
+    next_zone: "DECAY", next_delta: 25000, turns_to_next: 0,
+    drifted: [],
+  } }), openOpts);
+  const zeroTurnsNote = (group(zeroTurnsPane, "Session Context").notes?.[0] ?? []).map((s) => s.text).join("");
+  assert.match(zeroTurnsNote, /next DECAY in \+25k/);
+  assert.doesNotMatch(zeroTurnsNote, /~0 turn/);
+
+  // When next_delta is null (and turns_to_next is 0 or null), omit the next-zone suffix cleanly.
+  const nullDeltaPane = paneFrom(snapshot({ context: {
+    ...ctxData,
+    active_tokens: 240000, used_percent: 24,
+    rot_score: 25, rot_level: "warning", rot_zone: "DRIFT", recall_pct: 75,
+    next_zone: "DECAY", next_delta: null, turns_to_next: 0,
+    drifted: [],
+  } }), openOpts);
+  const nullDeltaNote = (group(nullDeltaPane, "Session Context").notes?.[0] ?? []).map((s) => s.text).join("");
+  assert.doesNotMatch(nullDeltaNote, /next DECAY/);
+  assert.doesNotMatch(nullDeltaNote, /null/);
+
+  // Null rot_zone / recall_pct fall back cleanly to ROT <score>% without rendering "null".
+  const nullZonePane = paneFrom(snapshot({ context: {
+    ...ctxData,
+    active_tokens: 120000, used_percent: 12,
+    rot_score: 14, rot_level: "ok", rot_zone: null, recall_pct: null, warm: null,
+    next_zone: null, next_delta: null, turns_to_next: null,
+    drifted: [],
+  } }), openOpts);
+  const nullZoneSummary = group(nullZonePane, "Session Context").summary.map((s) => s.text).join("");
+  assert.equal(nullZoneSummary, "120k / 1.0M (12%)  \u00b7  \u25cf ROT 14%");
+
+  // Null rot_zone with warning rot_level falls back to rot_level tone/glyph cleanly.
+  const nullWarnPane = paneFrom(snapshot({ context: {
+    ...ctxData,
+    active_tokens: 450000, used_percent: 45,
+    rot_score: 42, rot_level: "warning", rot_zone: null, recall_pct: null, warm: null,
+    next_zone: null, next_delta: null, turns_to_next: null,
+    drifted: [],
+  } }), { ...openOpts, width: 48 });
+  const nullWarnGrp = group(nullWarnPane, "Session Context");
+  const nullWarnSummary = nullWarnGrp.summary.map((s) => s.text).join("");
+  assert.equal(nullWarnSummary, "450k / 1.0M (45%)  \u00b7  \u25b2 ROT 42%");
+  assert.doesNotMatch(nullWarnSummary, /null/);
+  // Compact header used on narrow pane widths (< 70) and valley slot color tracks warning tone
+  const narrowHdrSlots = nullWarnGrp.notes?.[1] ?? [];
+  const narrowHdr = narrowHdrSlots.map((s) => s.text).join("");
+  assert.match(narrowHdr, /\u25cf Primacy/);
+  assert.doesNotMatch(narrowHdr, /0-20%/);
+  assert.equal(narrowHdrSlots.find((s) => s.text.includes("Valley"))?.color, "warning");
+  // Width 70 uses full 65-cell header cleanly
+  const wideHdrPane = paneFrom(snapshot({ context: {
+    ...ctxData,
+    active_tokens: 450000, used_percent: 45,
+    rot_score: 42, rot_level: "ok", rot_zone: "DECAY", recall_pct: 58, warm: true,
+    next_zone: "CRIT", next_delta: 40000, turns_to_next: 2,
+    drifted: [],
+  } }), { ...openOpts, width: 70 });
+  const wideHdrSlots = group(wideHdrPane, "Session Context").notes?.[1] ?? [];
+  assert.match(wideHdrSlots.map((s) => s.text).join(""), /0-20%/);
+  assert.equal(wideHdrSlots.find((s) => s.text.includes("Valley"))?.color, "error");
 });
 
 test("Actionable Warnings combines context rot, own skill alerts only, and source errors with clickable actions", () => {

@@ -24,6 +24,7 @@ Honesty contract:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -54,10 +55,42 @@ STATE_FAILED = "failed"
 PRIMACY_END_PCT = 20
 VALLEY_END_PCT = 80
 
+# Canonical dynamic-percentage ROT / Attention-Zone constants (exact match to statusline_core).
+PRIMACY_FALLBACK_PCT = 5
+PRIMACY_HARD_CAP_PCT = 15
+PRIMACY_SANITY_PCT = 70
+RECENCY_PCT = 5
+SAFE_ABS_PCT = 10
+DRIFT_ABS_PCT = 30
+DECAY_ABS_PCT = 60
+PCT_THRESHOLDS = (40, 60, 80)
+ZONE_LABELS = ("SAFE", "DRIFT", "DECAY", "CRIT")
+ZONE_SAFE, ZONE_DRIFT, ZONE_DECAY, ZONE_CRIT = 0, 1, 2, 3
+ZONE_Q_BANDS = (
+    (99, 85),  # SAFE
+    (84, 70),  # DRIFT
+    (69, 50),  # DECAY
+    (49, 20),  # CRIT
+)
+_PCT_BAND_UPPERS = (40, 60, 80, 100)
+TINY_CTX_GUARD = 1000
+WARM_WINDOW_SEC = 300.0
+
 # Rot thresholds.
 ROT_WARN_THRESHOLD = 30
 ROT_ERROR_THRESHOLD = 60
 HIGH_FILL_WARN_PCT = 80
+
+# Session IDs that represent an unset or placeholder identity and must never match another session.
+_PLACEHOLDER_SESSION_IDS = frozenset({
+    "",
+    "{session}",
+    "placeholder",
+    "unknown",
+    "none",
+    "null",
+    "undefined",
+})
 
 # Maximum bytes read per transcript tail window to keep latency < 5ms.
 MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
@@ -95,6 +128,176 @@ _CACHE_MAX_ENTRIES = 16
 
 def _home_path(home: Path | None) -> Path:
     return home if home is not None else Path.home()
+
+
+def _is_placeholder_session_id(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    return sid.lower() in _PLACEHOLDER_SESSION_IDS
+
+
+def _is_valid_session_id(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    if not sid or sid.lower() in _PLACEHOLDER_SESSION_IDS:
+        return False
+    return bool(SESSION_ID.fullmatch(sid))
+
+
+def _parse_epoch_seconds(value: Any) -> float | None:
+    """Parse an ISO-8601 string or real Unix epoch (seconds or ms) into epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            num = float(value)
+            if not math.isfinite(num) or num <= 0:
+                return None
+        except (ValueError, OverflowError, TypeError):
+            return None
+        if num >= 1_000_000_000_000.0:
+            num /= 1000.0
+        # Reject small synthetic counter timestamps (e.g., 10, 20 in fixtures).
+        return num if num >= 1_000_000_000.0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.timestamp()
+            return ts if math.isfinite(ts) and ts >= 1_000_000_000.0 else None
+        except (ValueError, OverflowError, OSError):
+            pass
+        try:
+            return _parse_epoch_seconds(float(text))
+        except (ValueError, OverflowError, TypeError):
+            return None
+    return None
+
+
+def recency_buffer(max_ctx: int) -> int:
+    """Recency tail size in tokens (5% of max_ctx)."""
+    if max_ctx <= 0:
+        return 0
+    return max_ctx * RECENCY_PCT // 100
+
+
+def abs_thresholds(max_ctx: int) -> tuple[int, int, int]:
+    """Zone severity thresholds in absolute tokens, keyed to max_ctx."""
+    if max_ctx <= 0:
+        return (0, 0, 0)
+    return (
+        max_ctx * SAFE_ABS_PCT // 100,
+        max_ctx * DRIFT_ABS_PCT // 100,
+        max_ctx * DECAY_ABS_PCT // 100,
+    )
+
+
+def abs_band_uppers(max_ctx: int) -> tuple[int, int, int, int]:
+    """Upper bounds for position interpolation within each zone band."""
+    if max_ctx <= 0:
+        return (0, 0, 0, 0)
+    safe_u, drift_u, decay_u = abs_thresholds(max_ctx)
+    return (safe_u, drift_u, decay_u, max_ctx)
+
+
+def primacy_fallback(max_ctx: int) -> int:
+    """Fallback when no measured primacy baseline exists (5% of max_ctx)."""
+    if max_ctx <= 0:
+        return 0
+    return max_ctx * PRIMACY_FALLBACK_PCT // 100
+
+
+def cap_primacy(primacy: int, total_ctx: int, max_ctx: int) -> int:
+    """Apply sanity (70% of used ctx) and hard (15% of max_ctx) caps to primacy."""
+    if max_ctx <= 0:
+        return 0
+    max_p = total_ctx * PRIMACY_SANITY_PCT // 100
+    hard = max_ctx * PRIMACY_HARD_CAP_PCT // 100
+    if primacy > max_p and max_p > 0:
+        primacy = max_p
+    if primacy > hard:
+        primacy = hard
+    return max(0, primacy)
+
+
+def compute_valley(total_ctx: int, primacy: int, max_ctx: int) -> int:
+    """Valley = middle context between primacy block and recency tail."""
+    return max(0, total_ctx - primacy - recency_buffer(max_ctx))
+
+
+def vp100(valley: int, primacy: int) -> int:
+    """Valley expressed as 100ths relative to primacy (0 if primacy is 0)."""
+    return valley * 100 // primacy if primacy > 0 else 0
+
+
+def _severity_from_thresholds(value: int, thresholds: Sequence[int]) -> int:
+    """Return severity level (0-3) by walking threshold tuple."""
+    for i, t in enumerate(thresholds):
+        if value < t:
+            return i
+    return len(thresholds)
+
+
+def _position_in_band(severity: int, valley_frac: int, valley_abs: int, max_ctx: int) -> float:
+    """Return 0.0-1.0 position within the severity band."""
+    abs_uppers = abs_band_uppers(max_ctx)
+
+    pct_lower = 0 if severity == ZONE_SAFE else _PCT_BAND_UPPERS[severity - 1]
+    pct_upper = _PCT_BAND_UPPERS[severity]
+    abs_lower = 0 if severity == ZONE_SAFE else abs_uppers[severity - 1]
+    abs_upper = abs_uppers[severity]
+
+    pct_width = pct_upper - pct_lower
+    abs_width = abs_upper - abs_lower
+
+    pct_pos = (valley_frac - pct_lower) / pct_width if pct_width > 0 else 0.0
+    abs_pos = (valley_abs - abs_lower) / abs_width if abs_width > 0 else 0.0
+
+    return max(0.0, min(1.0, max(pct_pos, abs_pos)))
+
+
+def compute_zone_and_q(valley: int, total_ctx: int, max_ctx: int) -> tuple[str, int]:
+    """Unified zone + recall quality score derivation (exact statusline_core math)."""
+    if total_ctx <= TINY_CTX_GUARD or max_ctx <= 0:
+        return ZONE_LABELS[ZONE_SAFE], 99
+    valley_frac = valley * 100 // total_ctx
+    pct_sev = _severity_from_thresholds(valley_frac, PCT_THRESHOLDS)
+    abs_sev = _severity_from_thresholds(valley, abs_thresholds(max_ctx))
+    severity = max(pct_sev, abs_sev)
+    q_best, q_worst = ZONE_Q_BANDS[severity]
+    pos = _position_in_band(severity, valley_frac, valley, max_ctx)
+    q = int(q_best - pos * (q_best - q_worst))
+    return ZONE_LABELS[severity], q
+
+
+def classify_zone(valley: int, total_ctx: int, max_ctx: int) -> str:
+    """Zone label only (thin wrapper around compute_zone_and_q)."""
+    zone, _ = compute_zone_and_q(valley, total_ctx, max_ctx)
+    return zone
+
+
+def distance_to_next_zone(valley: int, total_ctx: int, max_ctx: int) -> tuple[str | None, int | None]:
+    """Tokens of valley growth until the next zone flip (None, None when CRIT or invalid)."""
+    if total_ctx <= 0 or max_ctx <= 0:
+        return (None, None)
+
+    zone, _ = compute_zone_and_q(valley, total_ctx, max_ctx)
+    severity = ZONE_LABELS.index(zone)
+    if severity >= ZONE_CRIT:
+        return (None, None)
+
+    abs_upper = abs_band_uppers(max_ctx)[severity]
+    pct_upper = _PCT_BAND_UPPERS[severity]
+
+    abs_delta = abs_upper - valley
+    pct_target = pct_upper * total_ctx // 100
+    pct_delta = pct_target - valley
+
+    delta = max(0, min(abs_delta, pct_delta))
+    return (ZONE_LABELS[severity + 1], delta)
 
 
 def _safe_int(value: Any) -> int | None:
@@ -212,6 +415,19 @@ def _empty_result(
         "chat_percent": 0,
         "rot_score": 0,
         "rot_level": "ok",
+        "rot_zone": None,
+        "recall_pct": None,
+        "primacy_tokens": 0,
+        "valley_tokens": 0,
+        "recency_tokens": 0,
+        "next_zone": None,
+        "next_delta": None,
+        "valley_growth": 0,
+        "turns_to_next": None,
+        "cache_hit_pct": None,
+        "warm": None,
+        "just_compacted": False,
+        "pre_compact_tokens": 0,
         "zones": {
             "primacy": {"tokens": 0, "percent": 0, "items": 0, "codes": []},
             "valley": {
@@ -254,6 +470,11 @@ def summarize_context(
     compactions: int = 0,
     skill_index_count: int = 0,
     home: Path | None = None,
+    primacy_tokens: int | None = None,
+    cache_hit_pct: int | None = None,
+    warm: bool | None = None,
+    just_compacted: bool = False,
+    pre_compact_tokens: int = 0,
 ) -> dict[str, Any]:
     """Compute attention zones, per-category breakdown, Valley drift, and rot score.
 
@@ -357,7 +578,33 @@ def summarize_context(
     drifted_skills = sum(1 for d in drifted if d["category"] == "skills")
     drifted_hooks = sum(1 for d in drifted if d["category"] == "hooks")
 
-    # Compute Rot Score (0-100): Valley guidance drift (65%) + window fill pressure >50% (35%).
+    # Canonical dynamic-percentage ROT / Attention-Zone engine (statusline_core math).
+    max_ctx = window_size if (window_size is not None and window_size > 0) else 0
+    if max_ctx > 0:
+        raw_primacy = (
+            int(primacy_tokens)
+            if (primacy_tokens is not None and primacy_tokens > 0)
+            else primacy_fallback(max_ctx)
+        )
+        eff_primacy = cap_primacy(raw_primacy, resolved_active, max_ctx)
+        eff_recency = recency_buffer(max_ctx)
+        eff_valley = compute_valley(resolved_active, eff_primacy, max_ctx)
+        rot_zone, recall_pct = compute_zone_and_q(eff_valley, resolved_active, max_ctx)
+        next_zone, next_delta = distance_to_next_zone(eff_valley, resolved_active, max_ctx)
+    else:
+        eff_primacy = max(0, int(primacy_tokens)) if (primacy_tokens is not None and primacy_tokens > 0) else 0
+        eff_recency = 0
+        eff_valley = 0
+        rot_zone, recall_pct = ZONE_LABELS[ZONE_SAFE], 99
+        next_zone, next_delta = None, None
+
+    valley_growth = eff_valley // turns if turns > 1 else 0
+    if valley_growth > 0 and next_delta is not None and (next_delta / valley_growth) >= 1:
+        turns_to_next: int | None = round(next_delta / valley_growth)
+    else:
+        turns_to_next = None
+
+    # Compute Drift Rot Score (0-100): Valley guidance drift (65%) + window fill pressure >50% (35%).
     valley_guidance_ratio = (
         guidance_valley_bytes / guidance_total_bytes if guidance_total_bytes > 0 else 0.0
     )
@@ -365,15 +612,31 @@ def summarize_context(
         max(0.0, (used_percent - 50.0) / 50.0) if used_percent is not None else 0.0
     )
     if turns < 2 and not drifted and fill_pressure <= 0.0:
-        rot_score = 0
+        drift_rot_score = 0
     else:
-        rot_score = min(100, max(0, round(100.0 * (0.65 * valley_guidance_ratio + 0.35 * fill_pressure))))
-    if rot_score >= ROT_ERROR_THRESHOLD:
+        drift_rot_score = min(100, max(0, round(100.0 * (0.65 * valley_guidance_ratio + 0.35 * fill_pressure))))
+
+    if resolved_active > TINY_CTX_GUARD and max_ctx > 0:
+        rot_score = max(100 - recall_pct, drift_rot_score)
+    else:
+        rot_score = drift_rot_score
+
+    zone_sev = 0 if rot_zone == "SAFE" else (1 if rot_zone == "DRIFT" else 2)
+    drift_sev = 2 if drift_rot_score >= ROT_ERROR_THRESHOLD else (1 if drift_rot_score >= ROT_WARN_THRESHOLD else 0)
+    combined_sev = max(zone_sev, drift_sev)
+    if combined_sev >= 2:
         rot_level = "error"
-    elif rot_score >= ROT_WARN_THRESHOLD:
+    elif combined_sev == 1:
         rot_level = "warning"
     else:
         rot_level = "ok"
+
+    resolved_cache_hit = (
+        min(100, max(0, int(cache_hit_pct)))
+        if (cache_hit_pct is not None and not isinstance(cache_hit_pct, bool))
+        else None
+    )
+    resolved_pre_compact = max(0, int(pre_compact_tokens)) if pre_compact_tokens else 0
 
     # Aggregate categories & child items.
     cat_entries: dict[str, list[dict[str, Any]]] = {cid: [] for cid, _ in CATEGORY_ORDER}
@@ -528,6 +791,19 @@ def summarize_context(
         "chat_percent": chat_pct,
         "rot_score": rot_score,
         "rot_level": rot_level,
+        "rot_zone": rot_zone,
+        "recall_pct": recall_pct,
+        "primacy_tokens": eff_primacy,
+        "valley_tokens": eff_valley,
+        "recency_tokens": eff_recency,
+        "next_zone": next_zone,
+        "next_delta": next_delta,
+        "valley_growth": valley_growth,
+        "turns_to_next": turns_to_next,
+        "cache_hit_pct": resolved_cache_hit,
+        "warm": warm if isinstance(warm, bool) else None,
+        "just_compacted": bool(just_compacted),
+        "pre_compact_tokens": resolved_pre_compact,
         "zones": {
             "primacy": _zone_summary("P"),
             "valley": _zone_summary("V"),
@@ -544,11 +820,13 @@ def _find_claude_transcript(
     *,
     session_id: str = "",
     home: Path | None = None,
+    allow_latest_fallback: bool = False,
 ) -> tuple[Path | None, dict[str, Any], str | None]:
     """Locate active Claude Code transcript path, statusline metadata, and any discovery error."""
     home_dir = _home_path(home)
-    if session_id and not SESSION_ID.fullmatch(session_id):
-        # Never strip or rewrite invalid session IDs into another session's filename.
+    sid = (session_id or "").strip()
+    if sid and not _is_valid_session_id(sid):
+        # Never strip or rewrite invalid/placeholder session IDs into another session's filename.
         return None, {}, None
 
     sources = config.get("sources") if isinstance(config, Mapping) else {}
@@ -558,7 +836,7 @@ def _find_claude_transcript(
     if isinstance(payload_path_raw, str) and payload_path_raw:
         declared = str(Path(payload_path_raw).expanduser())
         if SESSION_PLACEHOLDER in declared:
-            resolved_payload, _ = payload_path(declared, session_id)
+            resolved_payload, _ = payload_path(declared, sid)
         else:
             resolved_payload = Path(declared)
     else:
@@ -571,14 +849,19 @@ def _find_claude_transcript(
         else None
     )
     if isinstance(payload, dict):
-        payload_sid = str(payload.get("session_id") or "")
-        # Never inherit another session's statusline payload when a specific session_id is requested.
-        if not session_id or (payload_sid and payload_sid == session_id):
+        payload_sid = str(payload.get("session_id") or "").strip()
+        # Strict session isolation:
+        # - When a specific session_id is requested, only accept a payload belonging to that exact session.
+        # - When session_id is empty, only adopt a shared statusline payload if allow_latest_fallback=True
+        #   and the payload itself declares a valid non-placeholder session_id.
+        if (sid and payload_sid and payload_sid == sid) or (
+            not sid and allow_latest_fallback and payload_sid and _is_valid_session_id(payload_sid)
+        ):
             meta = payload
             tp = payload.get("transcript_path")
             if isinstance(tp, str) and tp:
-                expected_sid = session_id or payload_sid
-                if expected_sid and SESSION_ID.fullmatch(expected_sid):
+                expected_sid = sid or payload_sid
+                if expected_sid and _is_valid_session_id(expected_sid):
                     try:
                         cand = Path(tp).expanduser()
                         if cand.suffix == ".jsonl" and cand.stem == expected_sid and cand.is_file():
@@ -599,14 +882,14 @@ def _find_claude_transcript(
         claude_homes.append(home_dir / ".claude")
 
     discovery_error: str | None = None
-    if session_id:
+    if sid:
         for ch in claude_homes:
             projects_dir = ch / "projects"
             try:
                 if not projects_dir.is_dir():
                     continue
                 for proj in projects_dir.iterdir():
-                    cand = proj / f"{session_id}.jsonl"
+                    cand = proj / f"{sid}.jsonl"
                     if cand.is_file():
                         return cand, meta, None
             except OSError as exc:
@@ -616,7 +899,11 @@ def _find_claude_transcript(
         # Explicit session_id requested and no matching transcript exists: never substitute another session.
         return None, meta, discovery_error
 
-    # Last fallback: most recently modified JSONL transcript under projects/.
+    if not allow_latest_fallback:
+        # Strict session isolation: never steal another project's or active session's JSONL.
+        return None, meta, discovery_error
+
+    # Optional opt-in fallback: most recently modified JSONL transcript under projects/.
     newest: tuple[float, Path] | None = None
     for ch in claude_homes:
         projects_dir = ch / "projects"
@@ -684,18 +971,38 @@ def _parse_claude_jsonl(
     # Locate the last compaction boundary so only active post-compact context is scored.
     last_compact_idx = -1
     compactions = 0
+    running_usage = 0
+    pre_compact_usage = 0
     for idx, rec in enumerate(records):
         rtype = str(rec.get("type") or "")
         sub = str(rec.get("subtype") or "")
         if rtype == "system" and sub in ("compact_boundary", "microcompact_boundary"):
             last_compact_idx = idx
             compactions += 1
+            meta_compact = rec.get("compactMetadata")
+            meta_pre = (
+                _safe_int(meta_compact.get("preTokens"))
+                if isinstance(meta_compact, Mapping)
+                else None
+            )
+            pre_compact_usage = meta_pre if (meta_pre and meta_pre > 0) else running_usage
+        elif rtype == "assistant":
+            msg = rec.get("message")
+            usage = msg.get("usage") if isinstance(msg, dict) else None
+            if isinstance(usage, dict):
+                inp = _safe_int(usage.get("input_tokens")) or 0
+                cr = _safe_int(usage.get("cache_read_input_tokens")) or 0
+                cc = _safe_int(usage.get("cache_creation_input_tokens")) or 0
+                if inp + cr + cc > 0:
+                    running_usage = inp + cr + cc
 
     active_records = records[last_compact_idx + 1:] if last_compact_idx >= 0 else records
     events: list[dict[str, Any]] = []
     tool_id_info: dict[str, tuple[str, str]] = {}  # tool_use_id -> (tool_name, target_path_or_skill)
     turns = 0
     latest_tokens: int | None = None
+    latest_cache_hit_pct: int | None = None
+    latest_usage_ts: float | None = None
     skill_index_count = 0
 
     for rec in active_records:
@@ -913,6 +1220,10 @@ def _parse_claude_jsonl(
                 total_u = inp + cr + cc
                 if total_u > 0:
                     latest_tokens = total_u
+                    latest_cache_hit_pct = round(cr * 100 / total_u)
+                    ts = _parse_epoch_seconds(rec.get("timestamp") or rec.get("created_at"))
+                    if ts is not None:
+                        latest_usage_ts = ts
             content = msg.get("content")
             if isinstance(content, list):
                 asst_bytes = 0
@@ -929,6 +1240,10 @@ def _parse_claude_jsonl(
                             or inp_obj.get("path")
                             or inp_obj.get("Path")
                             or inp_obj.get("skill")
+                            or (inp_obj.get("name") if tname.lower() == "skill" else None)
+                            or (inp_obj.get("id") if tname.lower() == "skill" else None)
+                            or (inp_obj.get("skill_name") if tname.lower() == "skill" else None)
+                            or (inp_obj.get("skillName") if tname.lower() == "skill" else None)
                             or inp_obj.get("query")
                             or ""
                         )
@@ -946,11 +1261,16 @@ def _parse_claude_jsonl(
                         "item_key": "chat:assistant",
                     })
 
+    just_compacted = compactions > 0 and latest_tokens is None
     parsed = {
         "events": events,
         "turns": turns,
         "compactions": compactions,
         "active_tokens": latest_tokens,
+        "cache_hit_pct": latest_cache_hit_pct,
+        "latest_usage_ts": latest_usage_ts,
+        "just_compacted": just_compacted,
+        "pre_compact_tokens": pre_compact_usage if just_compacted else 0,
         "skill_index_count": skill_index_count,
     }
     if len(_PARSE_CACHE) >= _CACHE_MAX_ENTRIES:
@@ -966,32 +1286,42 @@ def read_context(
     home: Path | None = None,
     session_id: str = "",
     transcript_path: Path | None = None,
+    allow_latest_fallback: bool = False,
+    primacy_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Read live Claude Code session context breakdown and attention-zone map."""
-    del now
+    clock = float(now) if now is not None else time.time()
     home_dir = _home_path(home)
+    raw_sid = (session_id or "").strip()
     sources = config.get("sources") if isinstance(config, Mapping) else {}
     ctx_cfg = sources.get("context") if isinstance(sources, Mapping) else None
     if isinstance(ctx_cfg, Mapping) and ctx_cfg.get("enabled") is False:
-        return _empty_result(state=STATE_DISABLED, harness="claude", session_id=session_id)
+        return _empty_result(state=STATE_DISABLED, harness="claude", session_id=raw_sid)
 
     tpath = transcript_path
     meta: dict[str, Any] = {}
     discovery_error: str | None = None
     if tpath is None:
-        tpath, meta, discovery_error = _find_claude_transcript(config, session_id=session_id, home=home_dir)
+        if raw_sid and _is_placeholder_session_id(raw_sid):
+            return _empty_result(state=STATE_EMPTY, harness="claude", session_id="")
+        tpath, meta, discovery_error = _find_claude_transcript(
+            config,
+            session_id=raw_sid,
+            home=home_dir,
+            allow_latest_fallback=allow_latest_fallback,
+        )
     if tpath is None or not tpath.is_file():
         if discovery_error:
             return _empty_result(
                 state=STATE_FAILED,
                 harness="claude",
                 reason=discovery_error,
-                session_id=session_id,
+                session_id=raw_sid,
             )
         return _empty_result(
-            state=STATE_UNAVAILABLE if session_id else STATE_EMPTY,
+            state=STATE_UNAVAILABLE if raw_sid else STATE_EMPTY,
             harness="claude",
-            session_id=session_id,
+            session_id=raw_sid,
         )
 
     parsed = _parse_claude_jsonl(tpath, home=home_dir)
@@ -1000,20 +1330,34 @@ def read_context(
             state=STATE_FAILED,
             harness="claude",
             reason=str(parsed["error"]),
-            session_id=session_id or tpath.stem,
+            session_id=raw_sid or tpath.stem,
         )
     cw = meta.get("context_window") if isinstance(meta.get("context_window"), dict) else {}
     cur = cw.get("current_usage") if isinstance(cw.get("current_usage"), dict) else {}
     payload_active: int | None = None
+    payload_cache_hit: int | None = None
     if cur:
         inp = _safe_int(cur.get("input_tokens")) or 0
         cr = _safe_int(cur.get("cache_read_input_tokens")) or 0
         cc = _safe_int(cur.get("cache_creation_input_tokens")) or 0
         if inp + cr + cc > 0:
             payload_active = inp + cr + cc
+            payload_cache_hit = round(cr * 100 / payload_active)
     active_tokens = parsed["active_tokens"] or payload_active
+    cache_hit_pct = parsed.get("cache_hit_pct")
+    if cache_hit_pct is None and payload_cache_hit is not None:
+        cache_hit_pct = payload_cache_hit
+    latest_usage_ts = parsed.get("latest_usage_ts")
+    prompt_cache = meta.get("prompt_cache") if isinstance(meta.get("prompt_cache"), dict) else {}
+    warm: bool | None
+    if isinstance(latest_usage_ts, (int, float)):
+        warm = (clock - float(latest_usage_ts)) < WARM_WINDOW_SEC
+    elif isinstance(prompt_cache.get("warm"), bool):
+        warm = bool(prompt_cache["warm"])
+    else:
+        warm = None
     window_size = _safe_int(cw.get("context_window_size"))
-    resolved_sid = session_id or str(meta.get("session_id") or tpath.stem)
+    resolved_sid = raw_sid or str(meta.get("session_id") or tpath.stem)
 
     return summarize_context(
         parsed["events"],
@@ -1025,6 +1369,11 @@ def read_context(
         compactions=parsed["compactions"],
         skill_index_count=parsed["skill_index_count"],
         home=home_dir,
+        primacy_tokens=primacy_tokens,
+        cache_hit_pct=cache_hit_pct,
+        warm=warm,
+        just_compacted=bool(parsed.get("just_compacted", False)),
+        pre_compact_tokens=int(parsed.get("pre_compact_tokens") or 0),
     )
 
 
@@ -1166,12 +1515,46 @@ def _collect_opencode_startup_events(
     return events, skill_count
 
 
+def _extract_agy_planner_usage(obj: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    """Extract (total_tokens, cache_hit_pct) from an Antigravity PLANNER_RESPONSE record."""
+    usage_obj = obj.get("usage") if isinstance(obj.get("usage"), Mapping) else {}
+    inp = _safe_int(obj.get("input_tokens"))
+    if inp is None:
+        inp = _safe_int(usage_obj.get("input_tokens"))
+    cr = _safe_int(obj.get("cache_read_tokens"))
+    if cr is None:
+        cr = _safe_int(usage_obj.get("cache_read_tokens"))
+    if cr is None:
+        cr = _safe_int(usage_obj.get("cache_read_input_tokens"))
+    cw = _safe_int(obj.get("cache_creation_tokens"))
+    if cw is None:
+        cw = _safe_int(obj.get("cache_write_tokens"))
+    if cw is None:
+        cw = _safe_int(usage_obj.get("cache_creation_input_tokens"))
+    if cw is None:
+        cw = _safe_int(usage_obj.get("cache_write_tokens"))
+    total_u = (inp or 0) + (cr or 0) + (cw or 0)
+    if total_u <= 0:
+        return None, None
+    return total_u, round((cr or 0) * 100 / total_u)
+
+
 def _parse_agy_transcript_events(
     transcript_path: Path,
     *,
     home_dir: Path,
-) -> tuple[list[dict[str, Any]], int, int, int | None]:
+) -> dict[str, Any]:
     """Parse Antigravity native transcript.jsonl after the latest compaction."""
+    empty_parsed: dict[str, Any] = {
+        "events": [],
+        "turns": 0,
+        "compactions": 0,
+        "active_tokens": None,
+        "cache_hit_pct": None,
+        "latest_usage_ts": None,
+        "just_compacted": False,
+        "pre_compact_tokens": 0,
+    }
     try:
         st = transcript_path.stat()
         with transcript_path.open("rb") as fh:
@@ -1182,11 +1565,13 @@ def _parse_agy_transcript_events(
             if truncated and b"\n" in raw:
                 raw = raw.split(b"\n", 1)[1]
     except OSError:
-        return [], 0, 0, None
+        return empty_parsed
 
     lines = raw.splitlines()
     last_compact = -1
     compactions = 0
+    running_usage = 0
+    pre_compact_usage = 0
     decoded: list[dict[str, Any]] = []
     for line in lines:
         if not line.strip():
@@ -1203,11 +1588,18 @@ def _parse_agy_transcript_events(
         if kind_u in ("USER_INPUT", "COMPACT", "CHECKPOINT") and _COMPACT_MARKER_RE.search(json.dumps(obj, ensure_ascii=False)):
             last_compact = idx
             compactions += 1
+            pre_compact_usage = running_usage
+        elif kind_u == "PLANNER_RESPONSE":
+            tot, _ = _extract_agy_planner_usage(obj)
+            if tot and tot > 0:
+                running_usage = tot
 
     active = decoded[last_compact + 1:] if last_compact >= 0 else decoded
     events: list[dict[str, Any]] = []
     turns = 0
     latest_tokens: int | None = None
+    latest_cache_hit_pct: int | None = None
+    latest_usage_ts: float | None = None
     path_re = re.compile(r'"(?:Path|path|file_path|AbsolutePath)"\s*:\s*"([^"]+)"')
     for obj in active:
         kind = str(obj.get("type") or obj.get("stepType") or "").upper()
@@ -1262,10 +1654,13 @@ def _parse_agy_transcript_events(
                     "item_key": "hooks:system-notice",
                 })
         elif kind == "PLANNER_RESPONSE":
-            inp = _safe_int(obj.get("input_tokens")) or 0
-            cr = _safe_int(obj.get("cache_read_tokens")) or 0
-            if inp + cr > 0:
-                latest_tokens = inp + cr
+            tot, hit_pct = _extract_agy_planner_usage(obj)
+            if tot and tot > 0:
+                latest_tokens = tot
+                latest_cache_hit_pct = hit_pct
+                ts = _parse_epoch_seconds(obj.get("created_at") or obj.get("timestamp"))
+                if ts is not None:
+                    latest_usage_ts = ts
             blob = json.dumps(obj, ensure_ascii=False)
             for pm in path_re.finditer(blob):
                 fpath = pm.group(1)
@@ -1319,7 +1714,235 @@ def _parse_agy_transcript_events(
                 "guidance": False,
                 "item_key": "chat:tool_outputs",
             })
-    return events, turns, compactions, latest_tokens
+    just_compacted = compactions > 0 and latest_tokens is None
+    return {
+        "events": events,
+        "turns": turns,
+        "compactions": compactions,
+        "active_tokens": latest_tokens,
+        "cache_hit_pct": latest_cache_hit_pct,
+        "latest_usage_ts": latest_usage_ts,
+        "just_compacted": just_compacted,
+        "pre_compact_tokens": pre_compact_usage if just_compacted else 0,
+    }
+
+
+def _read_opencode_db_session(
+    opencode_db: Path,
+    session_id: str,
+    *,
+    home_dir: Path,
+    include_parts: bool = True,
+) -> dict[str, Any]:
+    """Read strictly session-scoped post-compaction turns, usage, and parts from opencode.db."""
+    events: list[dict[str, Any]] = []
+    turns = 0
+    compactions = 0
+    db_tokens: int | None = None
+    db_cache_hit_pct: int | None = None
+    db_usage_ts: float | None = None
+    pre_compact_usage = 0
+    running_usage = 0
+
+    con = sqlite3.connect(_sqlite_ro_uri(opencode_db), uri=True, timeout=0.5)
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(session_message)").fetchall()}
+        has_type = "type" in cols
+        has_updated = "time_updated" in cols
+        select_cols = [
+            "type" if has_type else "''",
+            "data",
+            "time_created",
+            "time_updated" if has_updated else "time_created",
+        ]
+        msgs = con.execute(
+            f"SELECT {', '.join(select_cols)} FROM session_message WHERE session_id = ? ORDER BY time_created ASC",
+            (session_id,),
+        ).fetchall()
+        parsed_msgs: list[tuple[str, dict[str, Any], int, int]] = []
+        last_compact_ts = 0
+        for row_type, raw_data, ts_c, ts_u in msgs:
+            try:
+                mobj = json.loads(raw_data)
+            except ValueError:
+                continue
+            if not isinstance(mobj, dict):
+                continue
+            ts_created = int(ts_c or 0)
+            ts_updated = int(ts_u or ts_created)
+            rt_str = str(row_type or "")
+            parsed_msgs.append((rt_str, mobj, ts_created, ts_updated))
+            if _is_completed_oc_compaction(rt_str, mobj):
+                compactions += 1
+                if ts_created >= last_compact_ts:
+                    last_compact_ts = ts_created
+                    pre_compact_usage = running_usage
+            else:
+                tok = mobj.get("tokens")
+                if isinstance(tok, dict):
+                    inp = _safe_int(tok.get("input")) or 0
+                    cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+                    cr = _safe_int(cache.get("read")) or 0
+                    cw_tok = _safe_int(cache.get("write")) or 0
+                    if inp + cr + cw_tok > 0:
+                        running_usage = inp + cr + cw_tok
+
+        for rt_str, mobj, ts_created, ts_updated in parsed_msgs:
+            if ts_created < last_compact_ts or _is_completed_oc_compaction(rt_str, mobj):
+                continue
+            tok = mobj.get("tokens")
+            if isinstance(tok, dict):
+                inp = _safe_int(tok.get("input")) or 0
+                cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+                cr = _safe_int(cache.get("read")) or 0
+                cw_tok = _safe_int(cache.get("write")) or 0
+                total_u = inp + cr + cw_tok
+                if total_u > 0:
+                    db_tokens = total_u
+                    db_cache_hit_pct = round(cr * 100 / total_u)
+                    ts = _parse_epoch_seconds(ts_updated or ts_created)
+                    if ts is not None:
+                        db_usage_ts = ts
+            role = str(mobj.get("role") or rt_str or "").lower()
+            if role == "user":
+                turns += 1
+
+        if include_parts:
+            tables = {
+                str(r[0])
+                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            parts = (
+                con.execute(
+                    "SELECT data, time_created FROM session_part WHERE session_id = ? AND time_created >= ? ORDER BY time_created ASC",
+                    (session_id, last_compact_ts),
+                ).fetchall()
+                if "session_part" in tables
+                else []
+            )
+            part_turn = 0
+            for raw_part, _pts in parts:
+                try:
+                    pobj = json.loads(raw_part)
+                except ValueError:
+                    continue
+                if not isinstance(pobj, dict):
+                    continue
+                ptype = str(pobj.get("type") or "")
+                psize = max(_json_byte_len(pobj), 64)
+                if ptype == "tool":
+                    tname = str(pobj.get("tool") or pobj.get("name") or "")
+                    state = pobj.get("state") if isinstance(pobj.get("state"), dict) else {}
+                    inp_obj = state.get("input") if isinstance(state.get("input"), dict) else {}
+                    meta_obj = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+                    target = str(
+                        inp_obj.get("Path")
+                        or inp_obj.get("path")
+                        or inp_obj.get("file_path")
+                        or inp_obj.get("filePath")
+                        or ""
+                    )
+                    cat = _classify_path(target) if target else None
+                    if tname.lower() == "skill" or cat == "skills":
+                        skill_name = str(
+                            meta_obj.get("name")
+                            or inp_obj.get("skill")
+                            or inp_obj.get("name")
+                            or inp_obj.get("id")
+                            or inp_obj.get("skill_name")
+                            or inp_obj.get("skillName")
+                            or ""
+                        ).strip()
+                        skill_dir = str(meta_obj.get("directory") or meta_obj.get("path") or "").strip()
+                        resolved_md = None
+                        if skill_dir:
+                            cand_md = Path(skill_dir).expanduser() / "SKILL.md"
+                            if cand_md.is_file():
+                                resolved_md = str(cand_md)
+                        skill_path = target or resolved_md or skill_dir or None
+                        label = skill_name or _short_label(target or skill_dir or tname, home_dir)
+                        canonical_key = resolved_md or (target if cat == "skills" else "") or label
+                        events.append({
+                            "category": "skills",
+                            "name": label,
+                            "path": skill_path,
+                            "bytes": psize,
+                            "turn": max(1, part_turn),
+                            "startup": False,
+                            "guidance": True,
+                            "item_key": f"skills:{canonical_key}",
+                        })
+                    elif cat == "rules":
+                        events.append({
+                            "category": "rules",
+                            "name": _short_label(target, home_dir),
+                            "path": target,
+                            "bytes": psize,
+                            "turn": max(1, part_turn),
+                            "startup": False,
+                            "guidance": True,
+                            "item_key": f"rules:{target}",
+                        })
+                    elif "broker_search_tools" in tname or "toolsearch" in tname.lower():
+                        events.append({
+                            "category": "tools",
+                            "name": tname,
+                            "bytes": psize,
+                            "turn": max(1, part_turn),
+                            "startup": False,
+                            "guidance": False,
+                            "item_key": f"tools:{tname}",
+                        })
+                    else:
+                        events.append({
+                            "category": "chat",
+                            "name": "Tool outputs & file reads",
+                            "bytes": psize,
+                            "turn": max(1, part_turn),
+                            "startup": False,
+                            "guidance": False,
+                            "item_key": "chat:tool_outputs",
+                        })
+                elif ptype in ("text", "reasoning"):
+                    txt = str(pobj.get("text") or "")
+                    if ptype == "text":
+                        part_turn += 1
+                    m = _HOOK_TAG_RE.search(txt)
+                    if m:
+                        tag = m.group(1)
+                        events.append({
+                            "category": "hooks",
+                            "name": f"<{tag}>",
+                            "bytes": psize,
+                            "turn": max(1, part_turn),
+                            "startup": False,
+                            "guidance": True,
+                            "item_key": f"hooks:<{tag}>:{part_turn}",
+                        })
+                    else:
+                        events.append({
+                            "category": "chat",
+                            "name": "Assistant replies & reasoning" if ptype == "reasoning" else "Chat messages",
+                            "bytes": psize,
+                            "turn": max(1, part_turn),
+                            "startup": False,
+                            "guidance": False,
+                            "item_key": f"chat:{ptype}",
+                        })
+    finally:
+        con.close()
+
+    just_compacted = compactions > 0 and db_tokens is None
+    return {
+        "events": events,
+        "turns": turns,
+        "compactions": compactions,
+        "db_tokens": db_tokens,
+        "cache_hit_pct": db_cache_hit_pct,
+        "latest_usage_ts": db_usage_ts,
+        "just_compacted": just_compacted,
+        "pre_compact_tokens": pre_compact_usage if just_compacted else 0,
+    }
 
 
 def read_opencode_context(
@@ -1332,174 +1955,69 @@ def read_opencode_context(
     active_tokens: int | None = None,
     window_size: int | None = None,
     home: Path | None = None,
+    now: float | None = None,
+    primacy_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Read live OpenCode (and native Antigravity) session context breakdown."""
+    harness = "antigravity" if (agy_transcript and agy_transcript.is_file()) else "opencode"
+    resolved_sid = (session_id or "").strip()
+    if not _is_valid_session_id(resolved_sid):
+        # Strict session isolation: never guess another session from cwd or session_v2.
+        return _empty_result(state=STATE_EMPTY, harness=harness, session_id="")
+
+    clock = float(now) if now is not None else time.time()
     home_dir = _home_path(home)
     events, skill_count = _collect_opencode_startup_events(opencode_config, cwd, home_dir)
 
-    harness = "antigravity" if (agy_transcript and agy_transcript.is_file()) else "opencode"
     turns = 0
     compactions = 0
-    db_tokens: int | None = None
-    resolved_sid = session_id
+    resolved_tokens: int | None = None
+    cache_hit_pct: int | None = None
+    latest_usage_ts: float | None = None
+    just_compacted = False
+    pre_compact_tokens = 0
 
-    if agy_transcript and agy_transcript.is_file():
-        agy_events, turns, compactions, agy_tok = _parse_agy_transcript_events(agy_transcript, home_dir=home_dir)
-        events.extend(agy_events)
-        if agy_tok and agy_tok > 0:
-            db_tokens = agy_tok
+    if harness == "antigravity" and agy_transcript and agy_transcript.is_file():
+        agy_parsed = _parse_agy_transcript_events(agy_transcript, home_dir=home_dir)
+        events.extend(agy_parsed["events"])
+        turns = agy_parsed["turns"]
+        compactions = agy_parsed["compactions"]
+        just_compacted = bool(agy_parsed["just_compacted"])
+        pre_compact_tokens = int(agy_parsed["pre_compact_tokens"] or 0)
+        agy_tok = agy_parsed["active_tokens"]
+        if agy_tok is not None and agy_tok > 0:
+            # Prefer live AGY transcript.jsonl tokens (and cache hit + timestamp) over stale end-of-turn db_tokens.
+            resolved_tokens = agy_tok
+            cache_hit_pct = agy_parsed["cache_hit_pct"]
+            latest_usage_ts = agy_parsed["latest_usage_ts"]
+        elif active_tokens is not None and active_tokens > 0:
+            # Caller supplied active_tokens without AGY usage telemetry: never mix DB cache/timestamp from another reading.
+            resolved_tokens = active_tokens
+        elif opencode_db and opencode_db.is_file():
+            try:
+                db_fallback = _read_opencode_db_session(
+                    opencode_db,
+                    resolved_sid,
+                    home_dir=home_dir,
+                    include_parts=False,
+                )
+                resolved_tokens = db_fallback["db_tokens"]
+                if resolved_tokens is not None and resolved_tokens > 0:
+                    cache_hit_pct = db_fallback["cache_hit_pct"]
+                    latest_usage_ts = db_fallback["latest_usage_ts"]
+            except sqlite3.Error:
+                # AGY transcript already loaded; degrade optional DB token fallback cleanly.
+                resolved_tokens = None
+        else:
+            resolved_tokens = None
     elif opencode_db and opencode_db.is_file():
         try:
-            con = sqlite3.connect(_sqlite_ro_uri(opencode_db), uri=True, timeout=0.5)
-            try:
-                if not resolved_sid:
-                    row = con.execute(
-                        "SELECT id, directory FROM session_v2 WHERE parent_id IS NULL ORDER BY time_updated DESC LIMIT 1"
-                    ).fetchone()
-                    if row:
-                        resolved_sid = str(row[0])
-                        if cwd is None and row[1]:
-                            cwd = Path(str(row[1]))
-                if resolved_sid:
-                    cols = {str(r[1]) for r in con.execute("PRAGMA table_info(session_message)").fetchall()}
-                    if "type" in cols:
-                        msgs = con.execute(
-                            "SELECT type, data, time_created FROM session_message WHERE session_id = ? ORDER BY time_created ASC",
-                            (resolved_sid,),
-                        ).fetchall()
-                    else:
-                        msgs = [
-                            ("", raw_data, ts)
-                            for raw_data, ts in con.execute(
-                                "SELECT data, time_created FROM session_message WHERE session_id = ? ORDER BY time_created ASC",
-                                (resolved_sid,),
-                            ).fetchall()
-                        ]
-                    parsed_msgs: list[tuple[str, dict[str, Any], int]] = []
-                    last_compact_ts = 0
-                    for row_type, raw_data, ts in msgs:
-                        try:
-                            mobj = json.loads(raw_data)
-                        except ValueError:
-                            continue
-                        if not isinstance(mobj, dict):
-                            continue
-                        ts_i = int(ts or 0)
-                        parsed_msgs.append((str(row_type or ""), mobj, ts_i))
-                        if _is_completed_oc_compaction(str(row_type or ""), mobj):
-                            last_compact_ts = max(last_compact_ts, ts_i)
-                            compactions += 1
-                    for row_type, mobj, ts_i in parsed_msgs:
-                        if ts_i < last_compact_ts or _is_completed_oc_compaction(row_type, mobj):
-                            continue
-                        tok = mobj.get("tokens")
-                        if isinstance(tok, dict):
-                            inp = _safe_int(tok.get("input")) or 0
-                            cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
-                            cr = _safe_int(cache.get("read")) or 0
-                            cw_tok = _safe_int(cache.get("write")) or 0
-                            if inp + cr + cw_tok > 0:
-                                db_tokens = inp + cr + cw_tok
-                        role = str(mobj.get("role") or row_type or "").lower()
-                        if role == "user":
-                            turns += 1
-                    parts = con.execute(
-                        "SELECT data, time_created FROM session_part WHERE session_id = ? AND time_created >= ? ORDER BY time_created ASC",
-                        (resolved_sid, last_compact_ts),
-                    ).fetchall()
-                    part_turn = 0
-                    for raw_part, _pts in parts:
-                        try:
-                            pobj = json.loads(raw_part)
-                        except ValueError:
-                            continue
-                        if not isinstance(pobj, dict):
-                            continue
-                        ptype = str(pobj.get("type") or "")
-                        psize = max(_json_byte_len(pobj), 64)
-                        if ptype == "tool":
-                            tname = str(pobj.get("tool") or pobj.get("name") or "")
-                            state = pobj.get("state") if isinstance(pobj.get("state"), dict) else {}
-                            inp_obj = state.get("input") if isinstance(state.get("input"), dict) else {}
-                            target = str(
-                                inp_obj.get("Path")
-                                or inp_obj.get("path")
-                                or inp_obj.get("file_path")
-                                or inp_obj.get("filePath")
-                                or inp_obj.get("skill")
-                                or ""
-                            )
-                            cat = _classify_path(target) if target else None
-                            if tname.lower() == "skill" or cat == "skills":
-                                events.append({
-                                    "category": "skills",
-                                    "name": _short_label(target or tname, home_dir),
-                                    "path": target or None,
-                                    "bytes": psize,
-                                    "turn": max(1, part_turn),
-                                    "startup": False,
-                                    "guidance": True,
-                                    "item_key": f"skills:{target or tname}",
-                                })
-                            elif cat == "rules":
-                                events.append({
-                                    "category": "rules",
-                                    "name": _short_label(target, home_dir),
-                                    "path": target,
-                                    "bytes": psize,
-                                    "turn": max(1, part_turn),
-                                    "startup": False,
-                                    "guidance": True,
-                                    "item_key": f"rules:{target}",
-                                })
-                            elif "broker_search_tools" in tname or "toolsearch" in tname.lower():
-                                events.append({
-                                    "category": "tools",
-                                    "name": tname,
-                                    "bytes": psize,
-                                    "turn": max(1, part_turn),
-                                    "startup": False,
-                                    "guidance": False,
-                                    "item_key": f"tools:{tname}",
-                                })
-                            else:
-                                events.append({
-                                    "category": "chat",
-                                    "name": "Tool outputs & file reads",
-                                    "bytes": psize,
-                                    "turn": max(1, part_turn),
-                                    "startup": False,
-                                    "guidance": False,
-                                    "item_key": "chat:tool_outputs",
-                                })
-                        elif ptype in ("text", "reasoning"):
-                            txt = str(pobj.get("text") or "")
-                            if ptype == "text":
-                                part_turn += 1
-                            m = _HOOK_TAG_RE.search(txt)
-                            if m:
-                                tag = m.group(1)
-                                events.append({
-                                    "category": "hooks",
-                                    "name": f"<{tag}>",
-                                    "bytes": psize,
-                                    "turn": max(1, part_turn),
-                                    "startup": False,
-                                    "guidance": True,
-                                    "item_key": f"hooks:<{tag}>:{part_turn}",
-                                })
-                            else:
-                                events.append({
-                                    "category": "chat",
-                                    "name": "Assistant replies & reasoning" if ptype == "reasoning" else "Chat messages",
-                                    "bytes": psize,
-                                    "turn": max(1, part_turn),
-                                    "startup": False,
-                                    "guidance": False,
-                                    "item_key": f"chat:{ptype}",
-                                })
-            finally:
-                con.close()
+            db_parsed = _read_opencode_db_session(
+                opencode_db,
+                resolved_sid,
+                home_dir=home_dir,
+                include_parts=True,
+            )
         except sqlite3.Error as exc:
             return _empty_result(
                 state=STATE_FAILED,
@@ -1507,10 +2025,24 @@ def read_opencode_context(
                 reason=f"opencode.db read failed: {exc}",
                 session_id=resolved_sid,
             )
+        events.extend(db_parsed["events"])
+        turns = db_parsed["turns"]
+        compactions = db_parsed["compactions"]
+        just_compacted = bool(db_parsed["just_compacted"])
+        pre_compact_tokens = int(db_parsed["pre_compact_tokens"] or 0)
+        cache_hit_pct = db_parsed["cache_hit_pct"]
+        latest_usage_ts = db_parsed["latest_usage_ts"]
+        db_tok = db_parsed["db_tokens"]
+        resolved_tokens = (
+            active_tokens
+            if (active_tokens is not None and active_tokens > 0)
+            else db_tok
+        )
+    else:
+        resolved_tokens = active_tokens if (active_tokens is not None and active_tokens > 0) else None
 
-    resolved_tokens = db_tokens if (db_tokens and db_tokens > 0 and harness == "antigravity") else (
-        active_tokens if (active_tokens is not None and active_tokens > 0) else db_tokens
-    )
+    warm: bool | None = (clock - latest_usage_ts) < WARM_WINDOW_SEC if latest_usage_ts is not None else None
+
     return summarize_context(
         events,
         harness=harness,
@@ -1521,6 +2053,11 @@ def read_opencode_context(
         compactions=compactions,
         skill_index_count=skill_count,
         home=home_dir,
+        primacy_tokens=primacy_tokens,
+        cache_hit_pct=cache_hit_pct,
+        warm=warm,
+        just_compacted=just_compacted,
+        pre_compact_tokens=pre_compact_tokens,
     )
 
 
@@ -1533,7 +2070,7 @@ def build_actionable_warnings(
     """Build unified actionable health alerts for the Warnings section (CC & OC parity).
 
     Includes:
-    1. Context rot / Valley-drifted rules & skills (-> Refresh drifted) and high fill (-> /compact).
+    1. Context rot / Valley-drifted rules & skills (-> Refresh drifted) and high fill / DECAY / CRIT (-> /compact).
     2. Collector / source faults (-> Retry / Ask).
     3. Own skill security alerts only (scope == 'own', flagged/HIGH/CRITICAL; ignores built-in noise).
     """
@@ -1543,7 +2080,11 @@ def build_actionable_warnings(
         drifted = context.get("drifted")
         rot_score = int(context.get("rot_score") or 0)
         used_pct = context.get("used_percent")
-        if isinstance(drifted, list) and drifted and rot_score >= ROT_WARN_THRESHOLD:
+        rot_zone = str(context.get("rot_zone") or "").upper()
+        recall_pct = _safe_int(context.get("recall_pct"))
+        is_severe_zone = rot_zone in ("DECAY", "CRIT")
+        is_drift_zone = rot_zone == "DRIFT"
+        if isinstance(drifted, list) and drifted and (rot_score >= ROT_WARN_THRESHOLD or is_drift_zone or is_severe_zone):
             names = list(dict.fromkeys(str(d.get("name") or "") for d in drifted if isinstance(d, Mapping) and d.get("name")))[:4]
             paths = list(dict.fromkeys(str(d.get("path") or d.get("name") or "") for d in drifted if isinstance(d, Mapping) and (d.get("path") or d.get("name"))))[:6]
             rules_n = sum(1 for d in drifted if isinstance(d, Mapping) and d.get("category") == "rules")
@@ -1555,11 +2096,12 @@ def build_actionable_warnings(
                 parts.append(f"{skills_n} skill" + ("s" if skills_n != 1 else ""))
             if not parts:
                 parts.append(f"{len(drifted)} guidance item" + ("s" if len(drifted) != 1 else ""))
+            badge = f"{rot_zone} ~{recall_pct}%" if (rot_zone in ZONE_LABELS and recall_pct is not None) else f"ROT {rot_score}%"
             alerts.append({
                 "id": "context:drift",
                 "source": "Context",
-                "level": "error" if rot_score >= ROT_ERROR_THRESHOLD else "warning",
-                "title": f"{', '.join(parts)} in Valley (ROT {rot_score}%)",
+                "level": "error" if (rot_score >= ROT_ERROR_THRESHOLD or is_severe_zone) else "warning",
+                "title": f"{', '.join(parts)} in Valley ({badge})",
                 "detail": ", ".join(n for n in names if n),
                 "action_kind": "refresh_drifted",
                 "action_label": "Refresh",
@@ -1568,9 +2110,16 @@ def build_actionable_warnings(
                     + ", ".join(p for p in paths if p)
                 ),
             })
-        if (isinstance(used_pct, (int, float)) and used_pct >= HIGH_FILL_WARN_PCT) or rot_score >= ROT_ERROR_THRESHOLD:
-            if isinstance(used_pct, (int, float)) and used_pct >= HIGH_FILL_WARN_PCT:
+        high_fill = isinstance(used_pct, (int, float)) and used_pct >= HIGH_FILL_WARN_PCT
+        if high_fill or is_severe_zone or rot_score >= ROT_ERROR_THRESHOLD:
+            if high_fill:
                 title = f"Context window {int(used_pct)}% full -- compact recommended"
+            elif is_severe_zone:
+                zone_label = f"{rot_zone} ~{recall_pct}%" if recall_pct is not None else rot_zone
+                if isinstance(used_pct, (int, float)):
+                    title = f"Context {zone_label} ({int(used_pct)}% full) -- compact recommended"
+                else:
+                    title = f"Context {zone_label} -- compact recommended"
             elif isinstance(used_pct, (int, float)):
                 title = f"Context rot {rot_score}% ({int(used_pct)}% full) -- compact recommended"
             else:
@@ -1578,7 +2127,7 @@ def build_actionable_warnings(
             alerts.append({
                 "id": "context:compact",
                 "source": "Context",
-                "level": "error" if (isinstance(used_pct, (int, float)) and used_pct >= 90) else "warning",
+                "level": "error" if ((isinstance(used_pct, (int, float)) and used_pct >= 90) or is_severe_zone) else "warning",
                 "title": title,
                 "detail": "Flush old tool outputs to restore Primacy/Recency sharpness",
                 "action_kind": "compact",
