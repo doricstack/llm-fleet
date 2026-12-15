@@ -34,7 +34,7 @@ function reading(overrides: Record<string, unknown> = {}): ReaderDocuments {
 test("a section that hides while empty is left out until it has something, or something is wrong", () => {
   const base = paneOptions(120, AT, null);
   const options = { ...base, sections: { ...base.sections,
-    warnings: { ...base.sections.warnings, off: false } } };
+    warnings: { ...base.sections.warnings, off: false, hideWhenEmpty: true } } };
   const quiet = paneFrom(snapshotFrom(reading(), AT), options);
   assert.equal(quiet.groups.some((group) => group.title === "Warnings"), false);
   // A source that failed is something to show, so the section comes back.

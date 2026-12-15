@@ -1129,20 +1129,20 @@ class LayoutTests(ConfigTestCase):
         resolved = self.load()
         self.assertEqual(resolved["pane"]["sectionOrder"],
                          ["load", "pacer", "disk", "session", "prs", "worktrees", "sessions",
-                          "skills", "warnings", "keys"])
+                          "context", "warnings", "keys"])
 
     def test_section_collapse_defaults_match_the_pane(self) -> None:
         sections = self.load()["pane"]["sections"]
         for name, expected in (("prs", True), ("worktrees", True), ("sessions", True),
-                               ("skills", True), ("keys", True), ("warnings", True),
-                               ("load", False), ("pacer", False), ("disk", False),
-                               ("session", False)):
+                               ("context", True), ("skills", True), ("keys", True),
+                               ("warnings", True), ("load", False), ("pacer", False),
+                               ("disk", False), ("session", False)):
             self.assertEqual(sections[name]["collapsed"], expected, name)
 
     def test_default_switched_off_sections_match_oc_parity(self) -> None:
         sections = self.load()["pane"]["sections"]
-        self.assertEqual(len(sections), 10)
-        off_by_default = {"sessions", "skills", "warnings", "keys"}
+        self.assertEqual(len(sections), 11)
+        off_by_default = {"sessions", "skills", "keys"}
         for name, body in sections.items():
             self.assertIs(body["off"], name in off_by_default, name)
         chosen = self.load({"pane": {"sections": {"keys": {"off": False}}}})["pane"]["sections"]

@@ -29,6 +29,7 @@ if __package__ in (None, ""):
     import plugin_root  # noqa: F401  (puts the plugin root on the import path)
 
 from config.loader import ConfigError, load_config
+from readers.context import read_context
 from readers.custom import read_custom
 from readers.disk import read_disk
 from readers.load import read_load
@@ -43,6 +44,7 @@ from readers.worktrees import read_worktrees
 READERS: dict[str, Callable[..., dict[str, Any]]] = {
     "roster": read_providers,
     "prs": read_prs,
+    "context": read_context,
     "skills": read_skills,
     "worktrees": read_worktrees,
     "load": read_load,
@@ -56,7 +58,7 @@ READERS: dict[str, Callable[..., dict[str, Any]]] = {
 def failed(document: str, reason: str) -> dict[str, Any]:
     """The document a reader would have produced had it been able to report this."""
     state_keys = {"roster": "jobs", "prs": "prs",
-                  "skills": "items", "worktrees": "worktrees", "load": "processes",
+                  "context": "categories", "skills": "items", "worktrees": "worktrees", "load": "processes",
                   "session": "parameters", "custom": "sections",
                   "disk": "rows", "pacer": "slots"}
     body: dict[str, Any] = {"state": "failed", state_keys[document]: [],

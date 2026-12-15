@@ -99,7 +99,7 @@ export function isRefusal(documents: ReaderDocuments | null): boolean {
  * somewhere else, and drawing it as a fleet would report zero of everything the
  * machine never said.
  */
-const READER_DOCUMENTS = ["roster", "session", "pacer", "prs", "skills", "worktrees",
+const READER_DOCUMENTS = ["roster", "session", "pacer", "prs", "context", "skills", "worktrees",
                           "load", "custom", "events"] as const;
 
 /**

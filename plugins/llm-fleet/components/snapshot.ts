@@ -10,7 +10,9 @@
  */
 
 import type {
-  AgentFigures, FanEntry, Job, ModelSpend, RateAccount, JobReply, Load, LoadProcess, LoadSystem, PullRequest, PullRequests, ReaderState, Roster, SkillItem, SkillScope, Skills,
+  AgentFigures, ContextCategory, ContextDriftItem, ContextItem, ContextValleyZone, ContextZone,
+  ContextZones, FanEntry, Job, ModelSpend, RateAccount, JobReply, Load, LoadProcess, LoadSystem,
+  PullRequest, PullRequests, ReaderState, Roster, SessionContext, SkillItem, SkillScope, Skills,
   SessionFigures, Snapshot, SourceState, Worktree,
   Worktrees, Custom, CustomRow, CustomSection, CheckRun, SpendSeries,
   ProviderLimits, ProviderWindow,
@@ -21,6 +23,7 @@ export type ReaderDocuments = {
   roster?: unknown;
   session?: unknown;
   prs?: unknown;
+  context?: unknown;
   skills?: unknown;
   worktrees?: unknown;
   load?: unknown;
@@ -954,12 +957,148 @@ function customFrom(document: unknown): Custom {
   return { state: stateOf(document, "disabled"), sections, errors: errorsOf(document) };
 }
 
+function zoneCode(value: unknown): "P" | "V" | "R" | null {
+  return value === "P" || value === "V" || value === "R" ? value : null;
+}
+
+function contextZoneFrom(value: unknown): ContextZone {
+  const source = isObject(value) ? value : {};
+  return {
+    tokens: wholeCount(source.tokens) ?? 0,
+    percent: sourcePercent(source.percent) ?? 0,
+    items: wholeCount(source.items) ?? 0,
+    codes: list(source.codes).filter((entry): entry is string => typeof entry === "string"),
+  };
+}
+
+function contextValleyFrom(value: unknown): ContextValleyZone {
+  const base = contextZoneFrom(value);
+  const source = isObject(value) ? value : {};
+  return {
+    ...base,
+    drifted_rules: wholeCount(source.drifted_rules) ?? 0,
+    drifted_skills: wholeCount(source.drifted_skills) ?? 0,
+    drifted_hooks: wholeCount(source.drifted_hooks) ?? 0,
+  };
+}
+
+function contextZonesFrom(value: unknown): ContextZones {
+  const source = isObject(value) ? value : {};
+  return {
+    primacy: contextZoneFrom(source.primacy),
+    valley: contextValleyFrom(source.valley),
+    recency: contextZoneFrom(source.recency),
+  };
+}
+
+function contextItemsFrom(value: unknown): ContextItem[] {
+  const items: ContextItem[] = [];
+  for (const entry of list(value)) {
+    if (!isObject(entry) || typeof entry.name !== "string" || !entry.name) {
+      continue;
+    }
+    const zone = zoneCode(entry.zone) ?? "R";
+    items.push({
+      key: text(entry.key, entry.name),
+      name: entry.name,
+      path: maybeText(entry.path),
+      tokens: wholeCount(entry.tokens) ?? 0,
+      percent: sourcePercent(entry.percent) ?? 0,
+      zone,
+      pos_pct: sourcePercent(entry.pos_pct) ?? 0,
+      turn: wholeCount(entry.turn) ?? 0,
+      drifted: entry.drifted === true,
+      hits: wholeCount(entry.hits) ?? 1,
+    });
+  }
+  return items;
+}
+
+function contextCategoriesFrom(value: unknown): ContextCategory[] {
+  const categories: ContextCategory[] = [];
+  for (const entry of list(value)) {
+    if (!isObject(entry) || typeof entry.id !== "string" || !entry.id
+        || typeof entry.label !== "string" || !entry.label) {
+      continue;
+    }
+    const items = contextItemsFrom(entry.items);
+    const totalCount = wholeCount(entry.count) ?? items.length;
+    categories.push({
+      id: entry.id,
+      label: entry.label,
+      count: totalCount,
+      count_label: text(entry.count_label, String(totalCount)),
+      tokens: wholeCount(entry.tokens) ?? 0,
+      percent: sourcePercent(entry.percent) ?? 0,
+      zones: list(entry.zones).map(zoneCode).filter((z): z is "P" | "V" | "R" => z !== null),
+      drifted_count: wholeCount(entry.drifted_count) ?? 0,
+      items,
+      more: wholeCount(entry.more) ?? 0,
+    });
+  }
+  return categories;
+}
+
+function contextDriftedFrom(value: unknown): ContextDriftItem[] {
+  const drifted: ContextDriftItem[] = [];
+  for (const entry of list(value)) {
+    if (!isObject(entry) || typeof entry.name !== "string" || !entry.name) {
+      continue;
+    }
+    drifted.push({
+      category: text(entry.category, "rules"),
+      name: entry.name,
+      path: maybeText(entry.path),
+      pos_pct: sourcePercent(entry.pos_pct) ?? 0,
+      turn: wholeCount(entry.turn) ?? 0,
+      tokens: wholeCount(entry.tokens) ?? 0,
+    });
+  }
+  return drifted;
+}
+
+/**
+ * Live Session Context breakdown, read as untrusted input like every other document.
+ *
+ * Missing token figures remain null rather than zero so a reading with no
+ * provider usage or no context window never claims 0% usage. Older readings
+ * that predate this document fall back to `empty` rather than failing the pane.
+ */
+function contextFrom(document: unknown): SessionContext {
+  const source = isObject(document) ? document : {};
+  const windowSize = wholeCount(source.window_size);
+  const rotLevel = source.rot_level === "error" || source.rot_level === "warning"
+    ? source.rot_level : "ok";
+  return {
+    state: stateOf(document, "empty"),
+    harness: text(source.harness, "claude"),
+    session_id: text(source.session_id),
+    active_tokens: wholeCount(source.active_tokens),
+    window_size: windowSize !== null && windowSize > 0 ? windowSize : null,
+    used_percent: sourcePercent(source.used_percent),
+    tokens_exact: source.tokens_exact === true,
+    turns: wholeCount(source.turns) ?? 0,
+    compactions: wholeCount(source.compactions) ?? 0,
+    overhead_tokens: wholeCount(source.overhead_tokens) ?? 0,
+    overhead_percent: sourcePercent(source.overhead_percent) ?? 0,
+    chat_tokens: wholeCount(source.chat_tokens) ?? 0,
+    chat_percent: sourcePercent(source.chat_percent) ?? 0,
+    rot_score: sourcePercent(source.rot_score) ?? 0,
+    rot_level: rotLevel,
+    zones: contextZonesFrom(source.zones),
+    drifted: contextDriftedFrom(source.drifted),
+    categories: contextCategoriesFrom(source.categories),
+    errors: errorsOf(document),
+  };
+}
+
 export function snapshotFrom(documents: ReaderDocuments, generatedAt: number): Snapshot {
   return {
     generated_at: readingClock(documents, generatedAt),
     roster: rosterFrom(documents.roster),
     session: sessionFrom(documents.session),
     prs: pullRequestsFrom(documents.prs),
+    context: contextFrom(documents.context),
     skills: skillsFrom(documents.skills),
     worktrees: worktreesFrom(documents.worktrees),
     load: loadFrom(documents.load),

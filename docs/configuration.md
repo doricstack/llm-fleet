@@ -134,6 +134,7 @@
 | `sources.worktrees.enabled` | boolean | Cached rows, fresh probe on section opening | `false` |
 | `sources.worktrees.roots` | path array | One personal worktree root; `FLEET_WORKTREES_DIR` override | `[]`; required when enabled |
 | `sources.worktrees.baseRef` | non-empty string | A personal branch name, hardcoded in the preserved-branch helper | `origin/main`; the reference a worktree branch is compared with |
+| `sources.context.enabled` | boolean | Live session context breakdown | `true`; reads the active session transcript and statusline payload read-only to compute attention zones, Valley drift, and rot score |
 | `sources.skills.enabled` | boolean | Reads scan files if present | `false` |
 | `sources.skills.directory` | path or null | Local scan state; `FLEET_SKILL_SCAN_DIR` override | `null`; required when skills enabled |
 | `sources.load.enabled` | boolean | None | `false`; reads the process table and the working directory of each drawn process |
@@ -187,7 +188,7 @@
 
 | Proposed key | Type | Existing value | Proposed default / absence |
 | --- | --- | --- | --- |
-| `pane.sectionOrder` | section ID array | `sessions,session,pacer,prs,warnings,worktrees,skills,load,keys` | `session,load,pacer,prs,worktrees,sessions,skills,warnings,keys`: this session first, then the machine's load, then pacer's run slots, pull requests and worktrees, with the backgrounds, skills, warnings and keys below; reject duplicates and unknown IDs |
+| `pane.sectionOrder` | section ID array | `load,pacer,disk,session,prs,worktrees,sessions,context,warnings,keys` | `load,pacer,disk,session,prs,worktrees,sessions,context,warnings,keys`: machine load, pacer slots, disk, this session, pull requests, worktrees, background sessions, session context, actionable warnings, and keys (`skills` remains accepted for backward compatibility); reject duplicates and unknown IDs |
 | `pane.sections.<id>.title` | non-empty string | Section names as the pane draws them | Packaged names; a section the document renames carries the new name on its heading |
 | `pane.sections.<id>.visible` | boolean | All nine rendered | `true`; hidden source failures still reach header |
 | `pane.sections.<id>.collapsed` | boolean | Worktrees, skills, warnings and keys collapsed | Same per-section defaults; the fold every new session opens on |

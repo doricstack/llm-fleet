@@ -59,9 +59,8 @@ test("a folded section still names what it holds, and opens when it is told to",
 
 test("the page carries every heading and both controls, which are drawn as buttons", () => {
   const text = renderText(DOCUMENTS, 100, NOW, NOW - 4);
-  // The warnings are left out while nothing is wrong, which is this reading.
   for (const heading of ["Background sessions", "Pull requests",
-                         "Worktrees", "Skills", "Keys"]) {
+                         "Worktrees", "Session Context", "Warnings", "Keys"]) {
     assert.equal(text.includes(heading), true, heading);
   }
   // A heading is a control now, and a control's text is its label: a renderer

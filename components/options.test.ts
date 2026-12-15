@@ -58,7 +58,7 @@ test("the packaged default order is the one the release documents", () => {
   // back to when the reading is older than the document, so a reorder here
   // alone would show two machines two different panes.
   assert.deepEqual(SECTIONS, ["load", "pacer", "disk", "session", "prs", "worktrees",
-                              "sessions", "skills", "warnings", "keys"]);
+                              "sessions", "context", "warnings", "keys"]);
 });
 
 test("a reading carrying no configuration draws the packaged default", () => {
@@ -70,12 +70,28 @@ test("a reading carrying no configuration draws the packaged default", () => {
   for (const name of SECTIONS) {
     assert.equal(options.sections[name]?.visible, true, name);
   }
-  for (const name of ["worktrees", "skills", "warnings", "keys"]) {
+  for (const name of ["worktrees", "context", "warnings", "keys"]) {
     assert.equal(options.sections[name]?.collapsed, true, name);
+    assert.equal(options.sections[name]?.off, false, name);
+    assert.equal(options.sections[name]?.hideWhenEmpty, false, name);
   }
   for (const name of ["load", "pacer", "disk", "session", "prs", "sessions"]) {
     assert.equal(options.sections[name]?.collapsed, false, name);
   }
+});
+
+test("skills remains accepted as a backward-compatible section key in sectionOrder", () => {
+  const config = paneConfigFrom(reading({
+    state: "ready",
+    order: ["context", "skills", "warnings"],
+    sections: {
+      context: { visible: true, collapsed: true, off: false },
+      skills: { visible: true, collapsed: true, off: false },
+      warnings: { visible: true, collapsed: true, off: false },
+    },
+  }));
+  assert.notEqual(config, null);
+  assert.deepEqual(config?.order, ["context", "skills", "warnings"]);
 });
 
 test("a section whose choice is not two booleans refuses the whole document", () => {

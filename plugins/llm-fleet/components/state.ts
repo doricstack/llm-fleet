@@ -526,12 +526,108 @@ export type Custom = {
   errors: ReaderError[];
 };
 
+/** One attention zone (Primacy or Recency) of the active post-compaction context. */
+export type ContextZone = {
+  tokens: number;
+  percent: number;
+  items: number;
+  codes: string[];
+};
+
+/** The Valley attention zone (20-80%), with counts of guidance items that drifted into it. */
+export type ContextValleyZone = ContextZone & {
+  drifted_rules: number;
+  drifted_skills: number;
+  drifted_hooks: number;
+};
+
+/** The three LLM attention zones (Primacy 0-20%, Valley 20-80%, Recency 80-100%). */
+export type ContextZones = {
+  primacy: ContextZone;
+  valley: ContextValleyZone;
+  recency: ContextZone;
+};
+
+/** One context component item inside a category (file, rule, skill, hook, tool, or chat group). */
+export type ContextItem = {
+  key: string;
+  name: string;
+  path: string | null;
+  tokens: number;
+  percent: number;
+  zone: "P" | "V" | "R";
+  pos_pct: number;
+  turn: number;
+  drifted: boolean;
+  hits: number;
+};
+
+/** One of the six top-level Session Context categories. */
+export type ContextCategory = {
+  id: string;
+  label: string;
+  count: number;
+  count_label: string;
+  tokens: number;
+  percent: number;
+  zones: ("P" | "V" | "R")[];
+  drifted_count: number;
+  items: ContextItem[];
+  more: number;
+};
+
+/** One dynamically loaded rule, skill, or hook whose latest position sits in the Valley. */
+export type ContextDriftItem = {
+  category: string;
+  name: string;
+  path: string | null;
+  pos_pct: number;
+  turn: number;
+  tokens: number;
+};
+
+/** Live Session Context breakdown across Primacy, Valley (rot), and Recency zones. */
+export type SessionContext = {
+  state: ReaderState;
+  harness: string;
+  session_id: string;
+  active_tokens: number | null;
+  window_size: number | null;
+  used_percent: number | null;
+  tokens_exact: boolean;
+  turns: number;
+  compactions: number;
+  overhead_tokens: number;
+  overhead_percent: number;
+  chat_tokens: number;
+  chat_percent: number;
+  rot_score: number;
+  rot_level: "ok" | "warning" | "error";
+  zones: ContextZones;
+  drifted: ContextDriftItem[];
+  categories: ContextCategory[];
+  errors: ReaderError[];
+};
+
+/** One actionable health alert shown in the Warnings section. */
+export type ActionableWarning = {
+  id: string;
+  source: string;
+  level: "warning" | "error";
+  title: string;
+  detail: string;
+  action_kind: "refresh_drifted" | "compact" | "retry" | "ask";
+  action_label: string;
+  action_prompt: string;
+};
+
 /** Everything the pane reads, as one snapshot. */
 export type Snapshot = {
   generated_at: number;
   roster: Roster;
   session: SessionFigures;
   prs: PullRequests;
+  context: SessionContext;
   skills: Skills;
   worktrees: Worktrees;
   load: Load;

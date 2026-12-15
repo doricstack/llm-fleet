@@ -132,16 +132,15 @@ type Stub = {
 /** The heading each section draws under, by the section's name. */
 const TITLES: Record<string, string> = {
   prs: "Pull requests", sessions: "Background sessions", trials: "Trials", running: "Running",
-  session: "This session", worktrees: "Worktrees", skills: "Skills", warnings: "Warnings",
-  keys: "Keys", load: "Load", governance: "Governance", pacer: "Pacer", disk: "Disk",
+  session: "This session", worktrees: "Worktrees", context: "Session Context", skills: "Skills",
+  warnings: "Warnings", keys: "Keys", load: "Load", governance: "Governance", pacer: "Pacer",
+  disk: "Disk",
 };
 /**
- * The sections a reading with nothing wrong in it draws, in pane order: the
- * warnings keep out of sight while there are none, which is what the stub's
- * reading holds.
+ * The sections a reading with nothing wrong in it draws, in pane order.
  */
-// Three sections keep out of sight while they hold nothing: warnings, load, and disk.
-const DRAWN = SECTIONS.filter((name) => name !== "warnings" && name !== "load" && name !== "disk");
+// Two sections keep out of sight while they hold nothing: load and disk.
+const DRAWN = SECTIONS.filter((name) => name !== "load" && name !== "disk");
 const SECTION_TITLES = DRAWN.map((name) => TITLES[name] as string);
 
 const OUTPUT = {
@@ -6401,10 +6400,10 @@ test("ending a view draws what was drawn before it, and reads nothing", async ()
   await driven.quiesce();
   // A layout of the person's own: one section folded and one opened.
   await driven.press("fleet.section.pacer");
-  await driven.press("fleet.section.skills");
+  await driven.press("fleet.section.context");
   const before = await drawnText(driven);
   assert.equal(headingFold(before, "Pacer"), true);
-  assert.equal(headingFold(before, "Skills"), false);
+  assert.equal(headingFold(before, "Session Context"), false);
   assert.equal(headingFold(before, "Worktrees"), true);
   const reads = stateReads(driven);
   const gets = driven.calls.gets.length;
@@ -6414,7 +6413,7 @@ test("ending a view draws what was drawn before it, and reads nothing", async ()
   await driven.command("worktrees");
   const viewed = await drawnText(driven);
   assert.equal(headingFold(viewed, "Worktrees"), false);
-  assert.equal(headingFold(viewed, "Skills"), true);
+  assert.equal(headingFold(viewed, "Session Context"), true);
   assert.equal(headingFold(viewed, "Background sessions"), true);
   const closed = await driven.command("worktrees") as { text: string };
   assert.equal(closed.text, `llm-fleet pane closed (${MARK}).`);
@@ -6891,3 +6890,92 @@ test("the band's close ends a one-section view, as Escape does", async () => {
   assert.equal(reopened.includes("▾\nPacer"), true, reopened);
   assert.equal(reopened.includes("▸\nWorktrees"), true, reopened);
 });
+
+test("an open pane isolates shared context and fast-polls --only context in realtime", async () => {
+  const ctxDoc = (turns: number, rot: number, sessionId = "ses-live") => ({
+    state: "ready", harness: "claude", session_id: sessionId,
+    active_tokens: 120000 + turns * 1000, window_size: 1000000, used_percent: 12,
+    tokens_exact: true, turns, compactions: 0, overhead_tokens: 40000, overhead_percent: 33,
+    chat_tokens: 80000 + turns * 1000, chat_percent: 67, rot_score: rot,
+    rot_level: rot >= 30 ? "warning" : "ok",
+    zones: {
+      primacy: { tokens: 40000, percent: 33, items: 2, codes: ["SYS"] },
+      valley: { tokens: 40000, percent: 33, items: 2, codes: ["R"],
+                drifted_rules: rot >= 30 ? 1 : 0, drifted_skills: 0, drifted_hooks: 0 },
+      recency: { tokens: 40000, percent: 34, items: 2, codes: ["NOW"] },
+    },
+    drifted: rot >= 30 ? [{ category: "rules", name: "live.md", path: "~/.config/fleet/rules/live.md",
+                            pos_pct: 40, turn: 2, tokens: 3000 }] : [],
+    categories: [
+      { id: "rules", label: "Rules", count: 1, count_label: "1", tokens: 3000, percent: 3,
+        zones: ["V"], drifted_count: rot >= 30 ? 1 : 0, items: [], more: 0 },
+    ],
+    errors: [],
+  });
+  const initial = { ...OUTPUT, context: ctxDoc(10, 77, "ses-other") };
+  let liveReads = 0;
+  const driven = stub({
+    held: false,
+    sessionId: "ses-live",
+    stored: { at: 1790000000 - 1, documents: initial },
+    answer: (argv) => {
+      if (argv.includes("--only") && argv.includes("context")) {
+        liveReads += 1;
+        const doc = liveReads === 1 ? ctxDoc(10, 0, "ses-live") : ctxDoc(11, 38, "ses-live");
+        return { exitCode: 0, stdout: JSON.stringify({ generated_at: 1790000000 + liveReads, context: doc }), stderr: "" };
+      }
+      return undefined;
+    },
+  });
+  await driven.start();
+  await driven.run();
+  await drain();
+  const firstText = renderedText(await driven.render() as never).join("\n");
+  assert.doesNotMatch(firstText, /ROT 77%/);
+  assert.match(firstText, /ROT 0%/);
+  assert.equal(liveReads, 1);
+  driven.advance(LIVE_MS / 1000);
+  driven.tick(LOOK_MS);
+  await drain();
+  assert.ok(liveReads >= 2);
+  assert.ok(driven.calls.argv.some((argv) => argv.includes("--only") && argv.includes("context") && argv.includes("ses-live")));
+  assert.match(renderedText(await driven.render() as never).join("\n"), /ROT 38%/);
+});
+
+test("shared store strips failed context errors and live reads reject missing session_id", async () => {
+  const failedCtx = {
+    state: "failed", harness: "claude", session_id: "ses-secret",
+    errors: [{ source: "context", reason: "cannot read /private/secret.jsonl" }],
+  };
+  let liveCalled = 0;
+  const driven = stub({
+    held: false,
+    sessionId: "ses-mine",
+    stored: { at: 1790000000 - 1, documents: { ...OUTPUT, context: failedCtx } },
+    answer: (argv) => {
+      if (argv.includes("--only") && argv.includes("context")) {
+        liveCalled += 1;
+        // Missing session_id must be rejected instead of overwriting this session's context.
+        return { exitCode: 0, stdout: JSON.stringify({ generated_at: 1790000001, context: {
+          state: "ready", harness: "claude", session_id: "",
+          active_tokens: 999000, window_size: 1000000, used_percent: 99,
+          tokens_exact: true, turns: 1, compactions: 0, overhead_tokens: 0, overhead_percent: 0,
+          chat_tokens: 999000, chat_percent: 100, rot_score: 95, rot_level: "error",
+          zones: { primacy: { tokens: 0, percent: 0, items: 0, codes: [] },
+                   valley: { tokens: 0, percent: 0, items: 0, codes: [], drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+                   recency: { tokens: 0, percent: 0, items: 0, codes: [] } },
+          drifted: [], categories: [], errors: [],
+        } }), stderr: "" };
+      }
+      return undefined;
+    },
+  });
+  await driven.start();
+  await driven.run();
+  await drain();
+  const text = renderedText(await driven.render() as never).join("\n");
+  assert.ok(liveCalled >= 1);
+  assert.doesNotMatch(text, /secret\.jsonl/);
+  assert.doesNotMatch(text, /ROT 95%/);
+});
+

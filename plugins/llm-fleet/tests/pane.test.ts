@@ -1059,3 +1059,109 @@ test("long session, project, checkout and branch names remain visible at rest", 
     }
   }
 });
+
+test("Session Context renders folded summary, expands 6 categories + subgroup toggle + drift action, and Warnings filters builtin skill noise", HOST_CASE, async ($, on) => {
+  const ctxReading = {
+    ...READING,
+    context: {
+      state: "ready",
+      harness: "claude",
+      session_id: "host-ses",
+      active_tokens: 268000,
+      window_size: 1000000,
+      used_percent: 27,
+      tokens_exact: true,
+      turns: 34,
+      compactions: 0,
+      overhead_tokens: 94000,
+      overhead_percent: 35,
+      chat_tokens: 174000,
+      chat_percent: 65,
+      rot_score: 42,
+      rot_level: "warning",
+      zones: {
+        primacy: { tokens: 48000, percent: 18, items: 3, codes: ["SYS", "R"] },
+        valley: { tokens: 161000, percent: 60, items: 8, codes: ["R"],
+                  drifted_rules: 1, drifted_skills: 0, drifted_hooks: 0 },
+        recency: { tokens: 59000, percent: 22, items: 4, codes: ["NOW"] },
+      },
+      drifted: [
+        { category: "rules", name: "parallel-worker.md", path: "~/.config/fleet/rules/parallel-worker.md",
+          pos_pct: 36, turn: 4, tokens: 4000 },
+      ],
+      categories: [
+        { id: "system", label: "System & Instructions", count: 1, count_label: "1", tokens: 20000,
+          percent: 7, zones: ["P"], drifted_count: 0, items: [], more: 0 },
+        { id: "rules", label: "Rules", count: 1, count_label: "1", tokens: 14000, percent: 5,
+          zones: ["V"], drifted_count: 1, more: 0,
+          items: [{ key: "rules:pw", name: "parallel-worker.md",
+                    path: "~/.config/fleet/rules/parallel-worker.md",
+                    tokens: 4000, percent: 1, zone: "V", pos_pct: 36, turn: 4, drifted: true, hits: 1 }] },
+        { id: "skills", label: "Skills", count: 1, count_label: "105", tokens: 16000, percent: 6,
+          zones: ["P"], drifted_count: 0, items: [], more: 0 },
+        { id: "hooks", label: "Hooks & Autoload", count: 1, count_label: "1", tokens: 4000, percent: 1,
+          zones: ["R"], drifted_count: 0, items: [], more: 0 },
+        { id: "tools", label: "Tools & MCP", count: 2, count_label: "2", tokens: 40000, percent: 16,
+          zones: ["P"], drifted_count: 0, items: [], more: 0 },
+        { id: "chat", label: "Chat & Tool I/O", count: 2, count_label: "2", tokens: 174000, percent: 65,
+          zones: ["V", "R"], drifted_count: 0, items: [], more: 0 },
+      ],
+      errors: [],
+    },
+    skills: {
+      state: "ready",
+      generated_at: AT - 60,
+      counts: { flagged: 2 },
+      items: [
+        { name: "builtin-skip", target: "~/.claude/skills/.system/skip", verdict: "flagged",
+          score: 80, hash: "b1", scope: "builtin", issue: "CRITICAL: builtin noise" },
+        { name: "own-alert", target: "~/skills/own-alert", verdict: "flagged",
+          score: 90, hash: "o1", scope: "own", issue: "HIGH: unsafe exec" },
+      ],
+      new: [],
+      running: null,
+      errors: [],
+    },
+    prs: { state: "failed", prs: [], errors: [{ source: "prs", reason: "gh auth expired" }] },
+  };
+  mock.clock(on, { now: AT * 1000 });
+  mock.store(on, {});
+  const beneath = on as Beneath;
+  beneath("session.id", () => ({ value: "host-ses" }) as never);
+  beneath("command.register", () => ({ value: undefined }) as never);
+  beneath("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(ctxReading), stderr: "" } }) as never);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
+  const pane = await $.ui.mount({
+    plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
+    props: PANE_PROPS as never,
+  });
+
+  // Folded Session Context still displays live fill + ROT score in its header.
+  const foldedText = texts(await pane.drawn()).join("\n");
+  expect(foldedText).toContain("Session Context");
+  expect(foldedText).toContain("268k / 1.0M (27%)");
+  expect(foldedText).toContain("ROT 42%");
+  expect(foldedText).not.toContain("System & Instructions");
+
+  // Open Session Context -> 6 categories, Attention Map, and [ Refresh drifted ] appear.
+  await pane.press({ key: "fleet.section.context" });
+  const openText = texts(await pane.drawn()).join("\n");
+  expect(openText).toContain("System & Instructions");
+  expect(openText).toContain("Overhead ~94k (35% ctx)");
+  expect(openText).toContain("Primacy 0-20%");
+  expect(openText).toContain("[ Refresh drifted ]");
+
+  // Toggle Rules category subgroup -> child item parallel-worker.md appears.
+  await pane.press({ key: "fleet.subgroup.ctx.rules" });
+  const expandedText = texts(await pane.drawn()).join("\n");
+  expect(expandedText).toContain("parallel-worker.md");
+
+  // Open Warnings -> context drift, own skill alert, and prs error shown; builtin skill noise excluded.
+  await pane.press({ key: "fleet.section.warnings" });
+  const warnText = texts(await pane.drawn()).join("\n");
+  expect(warnText).toContain("1 rule in Valley (ROT 42%)");
+  expect(warnText).toContain("own-alert: flagged");
+  expect(warnText).toContain("gh auth expired");
+  expect(warnText).not.toContain("builtin-skip");
+});
+

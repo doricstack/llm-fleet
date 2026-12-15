@@ -920,6 +920,19 @@ function snapshot(overrides: Partial<Snapshot> = {}): Snapshot {
              waiting: [], recent: [], outside: [], outsideCount: 0, outsideCpu: 0,
              outsideRssKb: 0, errors: [] },
     prs: { state: "empty", prs: [], errors: [] },
+    context: {
+      state: "empty", harness: "claude", session_id: "",
+      active_tokens: null, window_size: null, used_percent: null, tokens_exact: false,
+      turns: 0, compactions: 0, overhead_tokens: 0, overhead_percent: 0,
+      chat_tokens: 0, chat_percent: 0, rot_score: 0, rot_level: "ok",
+      zones: {
+        primacy: { tokens: 0, percent: 0, items: 0, codes: [] },
+        valley: { tokens: 0, percent: 0, items: 0, codes: [],
+                  drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+        recency: { tokens: 0, percent: 0, items: 0, codes: [] },
+      },
+      drifted: [], categories: [], errors: [],
+    },
     skills: { state: "empty", generated_at: null, counts: {}, items: [], new: [], running: null,
               errors: [] },
     worktrees: { state: "empty", worktrees: [], errors: [] },
@@ -3923,3 +3936,186 @@ test("the show-all press does not split a project from its own merged fold", () 
   assert.equal(firstProjected > 0, true, titles.join(" | "));
   assert.equal(worktrees.rows[titles.indexOf("1 merged")]?.project !== undefined, true);
 });
+
+test("Session Context shows summary while folded, spacious Attention Map and 6 toggleable categories when open, and drift/compact actions", () => {
+  const manyRules = Array.from({ length: 10 }, (_, idx) => ({
+    key: "rules:r" + idx,
+    name: "rule-" + idx + ".md",
+    path: "~/.config/fleet/rules/rule-" + idx + ".md",
+    tokens: 2000 - idx * 100,
+    percent: 1,
+    zone: (idx === 0 ? "V" : "P") as "P" | "V" | "R",
+    pos_pct: idx === 0 ? 35 : 8,
+    turn: idx === 0 ? 4 : 0,
+    drifted: idx === 0,
+    hits: 1,
+  }));
+  const ctxData: Snapshot["context"] = {
+    state: "ready",
+    harness: "claude",
+    session_id: "ses-ctx",
+    active_tokens: 268000,
+    window_size: 1000000,
+    used_percent: 27,
+    tokens_exact: true,
+    turns: 34,
+    compactions: 1,
+    overhead_tokens: 94000,
+    overhead_percent: 35,
+    chat_tokens: 174000,
+    chat_percent: 65,
+    rot_score: 42,
+    rot_level: "warning",
+    zones: {
+      primacy: { tokens: 48000, percent: 18, items: 4, codes: ["SYS", "R"] },
+      valley: { tokens: 161000, percent: 60, items: 10, codes: ["R", "S"],
+                drifted_rules: 1, drifted_skills: 1, drifted_hooks: 0 },
+      recency: { tokens: 59000, percent: 22, items: 5, codes: ["NOW"] },
+    },
+    drifted: [
+      { category: "rules", name: "rule-0.md", path: "~/.config/fleet/rules/rule-0.md",
+        pos_pct: 35, turn: 4, tokens: 2000 },
+      { category: "skills", name: "review-skill", path: "~/.config/fleet/skills/review-skill/SKILL.md",
+        pos_pct: 48, turn: 6, tokens: 4000 },
+    ],
+    categories: [
+      { id: "system", label: "System & Instructions", count: 2, count_label: "2", tokens: 24000,
+        percent: 9, zones: ["P"], drifted_count: 0, items: [], more: 0 },
+      { id: "rules", label: "Rules", count: 10, count_label: "10", tokens: 20000, percent: 7,
+        zones: ["P", "V"], drifted_count: 1, items: manyRules, more: 2 },
+      { id: "skills", label: "Skills", count: 2, count_label: "105+1", tokens: 18000, percent: 7,
+        zones: ["P", "V"], drifted_count: 1, items: [], more: 0 },
+      { id: "hooks", label: "Hooks & Autoload", count: 1, count_label: "1", tokens: 4000, percent: 1,
+        zones: ["R"], drifted_count: 0, items: [], more: 0 },
+      { id: "tools", label: "Tools & MCP", count: 3, count_label: "3", tokens: 28000, percent: 11,
+        zones: ["P"], drifted_count: 0, items: [], more: 0 },
+      { id: "chat", label: "Chat & Tool I/O", count: 3, count_label: "3", tokens: 174000, percent: 65,
+        zones: ["V", "R"], drifted_count: 0, items: [], more: 0 },
+    ],
+    errors: [],
+  };
+
+  const { done, actions } = recorder();
+  const baseOpts = options({
+    sectionOrder: ["context", "warnings"],
+    sections: {
+      context: { visible: true, collapsed: true },
+      warnings: { visible: true, collapsed: false },
+    },
+    actions,
+  });
+
+  // Folded header summary still carries live token usage and warning-colored ROT score.
+  const foldedPane = paneFrom(snapshot({ context: ctxData }), baseOpts);
+  const foldedCtx = group(foldedPane, "Session Context");
+  assert.equal(foldedCtx.collapsed, true);
+  assert.equal(foldedCtx.summary.map((s) => s.text).join(""), "268k / 1.0M (27%)  \u00b7  \u25b2 ROT 42%");
+  assert.equal(foldedCtx.summary.at(-1)?.color, "warning");
+
+  // Expanded section shows locked columns, 6 collapsed categories + drift action, and 3 note lines.
+  const openOpts = { ...baseOpts, sections: { ...baseOpts.sections, context: { visible: true, collapsed: false } } };
+  const openPane = paneFrom(snapshot({ context: ctxData }), openOpts);
+  const openCtx = group(openPane, "Session Context");
+  assert.deepEqual(openCtx.columns?.map((c) => c.text.trim()), ["ITEMS", "~TOK", "%CTX", "ZONE"]);
+  assert.deepEqual(openCtx.rows.slice(0, 6).map((r) => r.key),
+                   ["ctx:system", "ctx:rules", "ctx:skills", "ctx:hooks", "ctx:tools", "ctx:chat"]);
+  assert.equal(openCtx.rows[1]?.press?.key, "fleet.subgroup.ctx.rules");
+  assert.equal(openCtx.rows[6]?.key, "ctx:action:drift");
+  const noteLines = (openCtx.notes ?? []).map((slots) => slots.map((s) => s.text).join(""));
+  assert.equal(noteLines.length, 3);
+  assert.match(noteLines[0]!, /Overhead ~94k \(35% ctx\) · Chat & Tools ~174k \(65%\) · Turn 34/);
+  assert.match(noteLines[1]!, /Primacy 0-20%.*Valley 20-80% \(rot\).*Recency 80-100%/);
+  assert.match(noteLines[2]!, /1 rule, 1 skill drifted in Valley/);
+
+  // Pressing [ Refresh drifted ] copies the exact drifted paths prompt.
+  openCtx.rows[6]?.press?.onPress();
+  assert.equal(done.copied.length, 1);
+  assert.match(done.copied[0]![0], /~\/\.config\/fleet\/rules\/rule-0\.md/);
+  assert.match(done.copied[0]![0], /~\/\.config\/fleet\/skills\/review-skill\/SKILL\.md/);
+
+  // Expanding `ctx.rules` shows top 8 child items with stable keys + overflow row (+4 more).
+  const expandedPane = paneFrom(snapshot({ context: ctxData }),
+                                { ...openOpts, expandedGroups: { "ctx.rules": true } });
+  const expandedCtx = group(expandedPane, "Session Context");
+  const ruleChildren = expandedCtx.rows.filter((r) => r.key?.startsWith("ctx:rules:"));
+  assert.equal(ruleChildren.length, 9);
+  assert.equal(ruleChildren[0]?.key, "ctx:rules:rules:r0");
+  assert.equal(ruleChildren[8]?.key, "ctx:rules:more");
+  assert.equal(ruleChildren[8]?.title, "  +4 more");
+
+  // High fill (>= 80%) or severe rot (>= 60) offers [ /compact ] and uses error rot color.
+  const hotPane = paneFrom(snapshot({ context: { ...ctxData, rot_score: 65, rot_level: "error", used_percent: 84 } }),
+                           openOpts);
+  const hotCtx = group(hotPane, "Session Context");
+  assert.equal(hotCtx.summary.at(-1)?.color, "error");
+  const compactRow = hotCtx.rows.find((r) => r.key === "ctx:action:compact");
+  assert.ok(compactRow !== undefined);
+  compactRow.press?.onPress();
+  assert.equal(done.copied.some(([text]) => text.includes("/compact")), true);
+});
+
+test("Actionable Warnings combines context rot, own skill alerts only, and source errors with clickable actions", () => {
+  let refreshed = 0;
+  const { done, actions } = recorder();
+  const pane = paneFrom(snapshot({
+    context: {
+      state: "ready", harness: "claude", session_id: "s1",
+      active_tokens: 820000, window_size: 1000000, used_percent: 82, tokens_exact: true,
+      turns: 40, compactions: 0, overhead_tokens: 120000, overhead_percent: 15,
+      chat_tokens: 700000, chat_percent: 85, rot_score: 48, rot_level: "warning",
+      zones: {
+        primacy: { tokens: 100000, percent: 12, items: 3, codes: ["SYS"] },
+        valley: { tokens: 560000, percent: 68, items: 9, codes: ["R"],
+                  drifted_rules: 1, drifted_skills: 0, drifted_hooks: 0 },
+        recency: { tokens: 160000, percent: 20, items: 4, codes: ["NOW"] },
+      },
+      drifted: [{ category: "rules", name: "branch-audit.md", path: "~/.config/fleet/rules/branch-audit.md",
+                  pos_pct: 40, turn: 5, tokens: 3000 }],
+      categories: [], errors: [],
+    },
+    skills: {
+      state: "ready", generated_at: NOW - 60, counts: { flagged: 3 },
+      items: [
+        { name: "builtin-noise", target: "~/.claude/skills/.system/noise", verdict: "flagged",
+          score: 90, hash: "h1", scope: "builtin", issue: "CRITICAL: ignored builtin" },
+        { name: "synced-noise", target: "~/.codex/skills/synced", verdict: "flagged",
+          score: 80, hash: "h2", scope: "synced", issue: "HIGH: ignored synced" },
+        { name: "own-clean", target: "~/skills/clean", verdict: "review",
+          score: 10, hash: "h3", scope: "own", issue: "LOW: minor note" },
+        { name: "my-danger", target: "~/skills/my-danger", verdict: "flagged",
+          score: 95, hash: "h4", scope: "own", issue: "HIGH: shell injection" },
+      ],
+      new: [], running: null, errors: [],
+    },
+    prs: { state: "failed", prs: [], errors: [{ source: "prs", reason: "gh auth expired" }] },
+  }), options({
+    sectionOrder: ["context", "warnings"],
+    sections: {
+      context: { visible: true, collapsed: true },
+      warnings: { visible: true, collapsed: false },
+    },
+    actions: { ...actions, refresh: () => { refreshed += 1; } },
+  }));
+
+  const warnings = group(pane, "Warnings");
+  const keys = warnings.rows.map((r) => r.key);
+  assert.deepEqual(keys, [
+    "warn:context:drift",
+    "warn:context:compact",
+    "warn:skill:my-danger",
+    "warn:source:prs:0",
+  ]);
+  assert.equal(warnings.rows.some((r) => r.title.includes("builtin-noise")), false);
+  assert.equal(warnings.rows.some((r) => r.title.includes("synced-noise")), false);
+  assert.equal(warnings.rows.some((r) => r.title.includes("own-clean")), false);
+  assert.equal(warnings.summary[0]?.text, "4 alerts");
+
+  // Click Retry -> triggers immediate refresh callback; click Refresh/Ask -> copies prompt.
+  warnings.rows[3]?.press?.onPress();
+  assert.equal(refreshed, 1);
+  warnings.rows[0]?.press?.onPress();
+  warnings.rows[2]?.press?.onPress();
+  assert.equal(done.copied.some(([text]) => text.includes("branch-audit.md")), true);
+  assert.equal(done.copied.some(([text]) => text.includes("my-danger")), true);
+});
+
