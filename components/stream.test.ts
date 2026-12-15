@@ -28,8 +28,8 @@ function reading(overrides: Documents = {}): Documents {
 
 test("the sources are streamed in the order the pane draws its sections", () => {
   assert.deepEqual([...STREAM_ORDER],
-                   ["session", "pacer", "prs", "roster", "worktrees", "skills", "load",
-                    "custom"]);
+                   ["session", "pacer", "prs", "roster", "worktrees", "context", "skills",
+                    "load", "custom"]);
 });
 
 test("the first reading lands whole: there is nothing on the pane to stream over", () => {

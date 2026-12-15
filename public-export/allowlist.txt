@@ -108,6 +108,7 @@ plugins/llm-fleet/readers/runtime.py
 plugins/llm-fleet/readers/jobs.py
 plugins/llm-fleet/readers/roster.py
 plugins/llm-fleet/readers/prs.py
+plugins/llm-fleet/readers/context.py
 plugins/llm-fleet/readers/skills.py
 plugins/llm-fleet/readers/host.py
 plugins/llm-fleet/.claude-plugin/plugin.json
@@ -168,6 +169,7 @@ tests/test_session_usage.py
 tests/test_deepseek_usage.py
 tests/test_name_mask.py
 tests/test_reader_prs_skills.py
+tests/test_reader_context.py
 tests/test_reader_worktrees.py
 tests/test_reader_snapshot.py
 tests/test_reader_host.py

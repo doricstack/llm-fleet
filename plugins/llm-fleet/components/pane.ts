@@ -24,9 +24,10 @@ import { FOOTER_TEXT } from "./version.js";
 // before the machine-wide spend tile needed the same rule in that module.
 export { money };
 import type {
-  AgentFigures, Job, Load, LoadProcess, PullRequest, PullRequests, Roster,
-  SessionFigures, SkillItem, Skills, Snapshot, SpendSeries, Worktree,
-  Worktrees, CustomRow, CustomSection, Pacer, PacerLiveness, PacerRun, PacerSlot } from "./state.js";
+  ActionableWarning, AgentFigures, ContextCategory, ContextItem, Job, Load, LoadProcess,
+  PullRequest, PullRequests, Roster, SessionContext, SessionFigures, SkillItem, Skills,
+  Snapshot, SpendSeries, Worktree, Worktrees, CustomRow, CustomSection, Pacer, PacerLiveness,
+  PacerRun, PacerSlot } from "./state.js";
 
 /** The prefix a section a person added is named by in the order. */
 export const CUSTOM_PREFIX = "custom:";
@@ -164,6 +165,8 @@ export type PaneActions = {
    * and no view of the rows that are waiting holds it.
    */
   focus?: (filter: Focus, section?: string) => void;
+  /** Trigger an immediate fresh reread of all sources (used by Warnings Retry). */
+  refresh?: () => void;
 };
 
 /**
@@ -423,6 +426,12 @@ export const REPLY_PENDING_SECONDS = 120;
 export const WORKTREE_PREFIX = "fleet.worktree.";
 /** The address of the skills section's status line, pressed to copy the report command. */
 export const SKILL_REPORT = "fleet.skills.report";
+/** The address of the Session Context drift refresh press. */
+export const CONTEXT_REFRESH = "fleet.context.refresh";
+/** The address of the Session Context /compact press. */
+export const CONTEXT_COMPACT = "fleet.context.compact";
+/** The address prefix of an actionable warning press. */
+export const WARNING_PREFIX = "fleet.warn.";
 
 /**
  * The key a reply is remembered by: this job, the session it runs in, and the
@@ -513,6 +522,7 @@ const DEFAULT_TITLES: Record<string, string> = {
   session: "This session",
   prs: "Pull requests",
   worktrees: "Worktrees",
+  context: "Session Context",
   skills: "Skills",
   load: "Load",
   pacer: "Pacer",
@@ -1423,12 +1433,6 @@ function worktreeRow(tree: Worktree, id: string, options: PaneOptions): Row {
   };
 }
 
-function errorRow(error: { source: string; reason: string }): Row {
-  // A reason can quote what it could not read, so it is masked like anything else.
-  return { title: shown(error.source).text, state: "failed", meta: [],
-           slot: [{ text: shown(error.reason).text, color: "error" }] };
-}
-
 /**
  * A group's summary: what it holds, counted once and named by what was observed.
  *
@@ -1489,6 +1493,8 @@ const SECTION_TEXT: Record<string, { disabled: string; empty: string }> = {
          empty: "No open pull requests in the configured repositories." },
   worktrees: { disabled: "Worktrees are disabled in configuration.",
                empty: "No worktrees under the configured roots." },
+  context: { disabled: "Session Context is disabled in configuration.",
+             empty: "No active session transcript read yet." },
   skills: { disabled: "Skills are disabled in configuration.",
             empty: "No findings in the configured scan folder." },
   load: { disabled: "The machine's load is switched off in configuration.",
@@ -2604,20 +2610,388 @@ function interactiveLine(roster: Roster): Slot[] | null {
           }))];
 }
 
-function warningGroup(errors: { source: string; reason: string }[], roster: Roster,
-                      options: PaneOptions): Group {
-  const rows = errors.map(errorRow);
-  const interactive = interactiveLine(roster);
-  const sessions = Object.values(roster.interactive).reduce((sum, count) => sum + count, 0);
-  // The warning list is the collected reader errors, not a source: an empty one
-  // states a count and claims nothing about what was read.
-  const summary: Slot[] = rows.length
-    ? [{ text: rows.length + " source" + (rows.length === 1 ? "" : "s"), color: "error" }]
-    : [{ text: "none", dim: true }];
+/** Locked right-hand column widths for Session Context rows (including leading space). */
+const CTX_ITEMS_COLUMN = 7;
+const CTX_TOKENS_COLUMN = 7;
+const CTX_PERCENT_COLUMN = 6;
+const CTX_ZONE_COLUMN = 7;
+
+/** Format a token count compactly (e.g. 268k, 1.0M, 420). */
+function formatContextTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    return (tokens / 1_000_000).toFixed(1) + "M";
+  }
+  if (tokens >= 1_000) {
+    return Math.round(tokens / 1_000) + "k";
+  }
+  return String(Math.max(0, Math.round(tokens)));
+}
+
+/** Tone for the Session Context rot indicator. */
+function rotTone(level: SessionContext["rot_level"]): Slot["color"] {
+  return level === "error" ? "error" : level === "warning" ? "warning" : "success";
+}
+
+/** Compact attention-zone badge for a category row (e.g. "P", "P·V·R", "V▲"). */
+function zoneBadge(zones: readonly ("P" | "V" | "R")[], drifted: boolean): string {
+  if (zones.length === 0) {
+    return "-";
+  }
+  return zones.join("\u00b7") + (drifted ? "\u25b2" : "");
+}
+
+/** One child item row drawn when a Session Context category is expanded. */
+function contextItemRow(categoryId: string, item: ContextItem): Row {
+  const itemName = shown(item.name).text;
+  const meta: Slot[] = item.turn > 0
+    ? [{ text: "turn " + item.turn + (item.drifted ? " \u00b7 drifted" : ""),
+         ...(item.drifted ? { color: "warning" as const } : { dim: true }) }]
+    : [{ text: "startup", dim: true }];
+  const zoneColor: Slot["color"] = item.drifted ? "warning"
+    : item.zone === "P" || item.zone === "R" ? "success" : "subtle";
+  return {
+    key: "ctx:" + categoryId + ":" + item.key,
+    title: "  " + itemName,
+    ...(item.drifted ? { state: "waiting" } : {}),
+    meta,
+    slot: [
+      { text: item.hits > 1 ? " \u00d7" + item.hits : " ", width: CTX_ITEMS_COLUMN,
+        align: "right", dim: true },
+      { text: " ~" + formatContextTokens(item.tokens), width: CTX_TOKENS_COLUMN,
+        align: "right", dim: !item.drifted },
+      { text: " " + item.percent + "%", width: CTX_PERCENT_COLUMN,
+        align: "right", dim: !item.drifted },
+      { text: " " + item.zone + (item.drifted ? "\u25b2" : ""), width: CTX_ZONE_COLUMN,
+        align: "right", color: zoneColor },
+    ],
+    ...(item.path ? { details: [
+      { text: "path " + shown(item.path).text },
+      { text: "position " + item.pos_pct + "% \u00b7 zone " + item.zone },
+    ] } : {}),
+  };
+}
+
+/** One top-level Session Context category row, clickable via SUBGROUP_PREFIX to toggle its children. */
+function contextCategoryRow(category: ContextCategory, rotLevel: SessionContext["rot_level"],
+                            expanded: boolean, options: PaneOptions): Row {
+  const address = "ctx." + category.id;
+  const pressKey = SUBGROUP_PREFIX + address;
+  const drifted = category.drifted_count > 0;
+  const label = shown(category.label).text;
+  return {
+    key: "ctx:" + category.id,
+    title: (expanded ? "\u25be " : "\u25b8 ") + label,
+    ...(drifted ? { state: rotLevel === "error" ? "failed" : "waiting" } : {}),
+    dim: category.count === 0 && category.tokens === 0,
+    meta: [],
+    slot: [
+      { text: " " + category.count_label, width: CTX_ITEMS_COLUMN, align: "right",
+        dim: category.count === 0 },
+      { text: " ~" + formatContextTokens(category.tokens), width: CTX_TOKENS_COLUMN, align: "right",
+        dim: category.tokens === 0 },
+      { text: " " + category.percent + "%", width: CTX_PERCENT_COLUMN, align: "right",
+        dim: category.percent === 0 },
+      { text: " " + zoneBadge(category.zones, drifted), width: CTX_ZONE_COLUMN, align: "right",
+        color: drifted ? rotTone(rotLevel) : "subtle" },
+    ],
+    press: { key: pressKey, label, onPress: pressTo(options, pressKey) },
+  };
+}
+
+/**
+ * Section 8: Session Context (Smart 1.5-level live breakdown & Attention Map).
+ *
+ * The heading states live token usage and rot score even while folded. Expanded,
+ * it renders the 6 top-level categories with locked right-aligned columns (each
+ * toggleable to show its top 8 items + overflow), Valley Drift / compact actions,
+ * and spacious summary + 3-zone Attention Map note lines.
+ */
+function contextGroup(context: SessionContext, options: PaneOptions): Group {
+  const state = groupState(context.state);
+  if (state !== "ready") {
+    return sectionGroup("context", [], state, [], options);
+  }
+  const summarySlots: Slot[] = [];
+  const approx = context.tokens_exact ? "" : "~";
+  if (context.active_tokens !== null) {
+    const active = approx + formatContextTokens(context.active_tokens);
+    const usage = context.window_size !== null && context.window_size > 0
+      ? active + " / " + formatContextTokens(context.window_size)
+        + (context.used_percent !== null ? " (" + context.used_percent + "%)" : "")
+      : active + " tok";
+    summarySlots.push({ text: usage });
+    summarySlots.push({ text: "  \u00b7  ", dim: true });
+  }
+  const rotGlyph = context.rot_level === "ok" ? "\u25cf" : "\u25b2";
+  summarySlots.push({
+    text: rotGlyph + " ROT " + context.rot_score + "%",
+    color: rotTone(context.rot_level),
+  });
+
+  const rows: Row[] = [];
+  for (const category of context.categories) {
+    const address = "ctx." + category.id;
+    const expanded = options.expandedGroups?.[address] === true;
+    rows.push(contextCategoryRow(category, context.rot_level, expanded, options));
+    if (expanded) {
+      const topItems = category.items.slice(0, 8);
+      for (const item of topItems) {
+        rows.push(contextItemRow(category.id, item));
+      }
+      const overflow = Math.max(0, category.items.length - topItems.length) + category.more;
+      if (overflow > 0) {
+        rows.push({
+          key: "ctx:" + category.id + ":more",
+          title: "  +" + overflow + " more",
+          dim: true,
+          meta: [],
+          slot: [],
+        });
+      }
+    }
+  }
+
+  if (context.drifted.length > 0) {
+    const paths = context.drifted.map((item) => item.path || item.name).filter(Boolean);
+    const preview = context.drifted.slice(0, 3).map((item) => shown(item.name).text).join(", ")
+      + (context.drifted.length > 3 ? ", +" + (context.drifted.length - 3) + " more" : "");
+    const prompt = "Re-read these drifted context rules/skills to bring them back into Recency: "
+      + paths.join(", ");
+    rows.push({
+      key: "ctx:action:drift",
+      title: "[ Refresh drifted ]",
+      state: context.rot_level === "error" ? "failed" : "waiting",
+      meta: [{ text: context.drifted.length + " in Valley: " + preview, color: "warning" }],
+      slot: [{ text: "press to copy", dim: true }],
+      press: {
+        key: CONTEXT_REFRESH,
+        label: "Refresh drifted",
+        onPress: () => options.actions?.copy(prompt, "refresh drifted context prompt"),
+      },
+    });
+  }
+
+  const highFill = context.used_percent !== null && context.used_percent >= 80;
+  if (context.rot_score >= 60 || highFill) {
+    const reason = highFill
+      ? "window " + context.used_percent + "% full"
+      : "ROT " + context.rot_score + "%";
+    rows.push({
+      key: "ctx:action:compact",
+      title: "[ /compact ]",
+      state: (context.used_percent !== null && context.used_percent >= 90)
+        || context.rot_score >= 60 ? "failed" : "waiting",
+      meta: [{ text: reason + " \u2014 flush old tool outputs", color: "warning" }],
+      slot: [{ text: "press to copy", dim: true }],
+      press: {
+        key: CONTEXT_COMPACT,
+        label: "/compact",
+        onPress: () => options.actions?.copy("/compact", "/compact command"),
+      },
+    });
+  }
+
+  // Category rows are bounded (6 top-level + at most 2 actions), and child items
+  // open only when clicked, so expanding a category should never truncate its children.
+  const group = sectionGroup("context", rows, state, summarySlots,
+                             { ...options, shownAll: { ...options.shownAll, context: true } });
+  group.columns = [
+    { text: " ITEMS", width: CTX_ITEMS_COLUMN, align: "right" },
+    { text: " ~TOK", width: CTX_TOKENS_COLUMN, align: "right" },
+    { text: " %CTX", width: CTX_PERCENT_COLUMN, align: "right" },
+    { text: " ZONE", width: CTX_ZONE_COLUMN, align: "right" },
+  ];
+
+  const { primacy, valley, recency } = context.zones;
+  const summaryNote: Slot[] = [{
+    text: "Overhead ~" + formatContextTokens(context.overhead_tokens) + " ("
+      + context.overhead_percent + "% ctx) \u00b7 Chat & Tools ~"
+      + formatContextTokens(context.chat_tokens) + " (" + context.chat_percent + "%) \u00b7 Turn "
+      + context.turns
+      + (context.compactions > 0
+        ? " \u00b7 " + context.compactions + " compact" + (context.compactions === 1 ? "" : "s")
+        : ""),
+    dim: true,
+  }];
+  const valleyColor: Slot["color"] = context.drifted.length > 0
+    ? rotTone(context.rot_level) : "subtle";
+  const attentionBar: Slot[] = [
+    { text: "Primacy 0-20% [\u2588\u2588\u2588\u2588]", color: "success" },
+    { text: " | ", dim: true },
+    { text: "Valley 20-80% (rot) [\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591]", color: valleyColor },
+    { text: " | ", dim: true },
+    { text: "Recency 80-100% [\u2588\u2588\u2588\u2588]", color: "success" },
+  ];
+  const driftParts: string[] = [];
+  if (valley.drifted_rules > 0) {
+    driftParts.push(valley.drifted_rules + " rule" + (valley.drifted_rules === 1 ? "" : "s"));
+  }
+  if (valley.drifted_skills > 0) {
+    driftParts.push(valley.drifted_skills + " skill" + (valley.drifted_skills === 1 ? "" : "s"));
+  }
+  if (valley.drifted_hooks > 0) {
+    driftParts.push(valley.drifted_hooks + " hook" + (valley.drifted_hooks === 1 ? "" : "s"));
+  }
+  const valleyPlain = driftParts.length > 0
+    ? driftParts.join(", ") + " drifted in Valley"
+    : "no guidance drift in Valley";
+  const attentionSummary: Slot[] = [{
+    text: "Primacy ~" + formatContextTokens(primacy.tokens) + " (" + primacy.percent + "%)"
+      + " \u00b7 Valley ~" + formatContextTokens(valley.tokens) + " (" + valley.percent + "%, "
+      + valleyPlain + ")"
+      + " \u00b7 Recency ~" + formatContextTokens(recency.tokens) + " (" + recency.percent + "%)",
+    dim: true,
+  }];
+  group.notes = [summaryNote, attentionBar, attentionSummary];
+  group.wrapNotes = true;
+  group.observed = context.categories.length;
+  group.attention = context.rot_level !== "ok" || highFill;
+  return group;
+}
+
+/**
+ * Build unified actionable health alerts for the Warnings section:
+ * 1. Context rot / Valley drift and high-fill compact recommendations.
+ * 2. Own skill security alerts only (`scope === "own"`, flagged / HIGH / CRITICAL).
+ * 3. Collector / source errors.
+ */
+export function actionableWarnings(snapshot: Snapshot): ActionableWarning[] {
+  const alerts: ActionableWarning[] = [];
+  const context = snapshot.context;
+  if (context.state === "ready") {
+    if (context.drifted.length > 0 && context.rot_score >= 30) {
+      const names = context.drifted.slice(0, 4).map((item) => item.name).filter(Boolean);
+      const paths = context.drifted.slice(0, 6).map((item) => item.path || item.name).filter(Boolean);
+      const valley = context.zones.valley;
+      const rulesCount = Math.max(valley.drifted_rules, context.drifted.filter((item) => item.category === "rules").length);
+      const skillsCount = Math.max(valley.drifted_skills, context.drifted.filter((item) => item.category === "skills").length);
+      const hooksCount = Math.max(valley.drifted_hooks, context.drifted.filter((item) => item.category === "hooks").length);
+      const parts: string[] = [];
+      if (rulesCount > 0) {
+        parts.push(rulesCount + " rule" + (rulesCount === 1 ? "" : "s"));
+      }
+      if (skillsCount > 0) {
+        parts.push(skillsCount + " skill" + (skillsCount === 1 ? "" : "s"));
+      }
+      if (hooksCount > 0) {
+        parts.push(hooksCount + " hook" + (hooksCount === 1 ? "" : "s"));
+      }
+      if (parts.length === 0) {
+        parts.push(context.drifted.length + " guidance item"
+                   + (context.drifted.length === 1 ? "" : "s"));
+      }
+      alerts.push({
+        id: "context:drift",
+        source: "Context",
+        level: context.rot_score >= 60 ? "error" : "warning",
+        title: parts.join(", ") + " in Valley (ROT " + context.rot_score + "%)",
+        detail: names.join(", "),
+        action_kind: "refresh_drifted",
+        action_label: "Refresh",
+        action_prompt: "Re-read these drifted context rules/skills to bring them back into Recency: "
+          + paths.join(", "),
+      });
+    }
+    const highFill = context.used_percent !== null && context.used_percent >= 80;
+    if (highFill || context.rot_score >= 60) {
+      const fillText = context.used_percent !== null
+        ? context.used_percent + "% full" : "ROT " + context.rot_score + "%";
+      alerts.push({
+        id: "context:compact",
+        source: "Context",
+        level: (context.used_percent !== null && context.used_percent >= 90) ? "error" : "warning",
+        title: "Context window " + fillText + " -- compact recommended",
+        detail: "Flush old tool outputs to restore Primacy/Recency sharpness",
+        action_kind: "compact",
+        action_label: "/compact",
+        action_prompt: "/compact",
+      });
+    }
+  }
+
+  for (const item of snapshot.skills.items) {
+    if (item.scope !== "own") {
+      continue;
+    }
+    const verdict = item.verdict.toLowerCase();
+    const issue = item.issue ?? "";
+    if (verdict !== "flagged" && !/\b(?:HIGH|CRITICAL)\b/i.test(issue)) {
+      continue;
+    }
+    const name = item.name || item.target || "skill";
+    const target = item.target || name;
+    alerts.push({
+      id: "skill:" + name,
+      source: "Skill",
+      level: verdict === "flagged" ? "error" : "warning",
+      title: name + ": " + (item.verdict || "flagged"),
+      detail: issue || target,
+      action_kind: "ask",
+      action_label: "Ask",
+      action_prompt: "Audit security finding in my skill " + target + ": " + (issue || item.verdict),
+    });
+  }
+
+  const errors = allErrors(snapshot);
+  errors.forEach((error, index) => {
+    alerts.push({
+      id: "source:" + error.source + ":" + index,
+      source: error.source,
+      level: "error",
+      title: error.reason,
+      detail: "",
+      action_kind: "retry",
+      action_label: "Retry",
+      action_prompt: "Investigate why fleet source '" + error.source + "' failed: " + error.reason,
+    });
+  });
+
+  return alerts;
+}
+
+/** One actionable warning row with category badge, stable motion key, and clickable action. */
+function warningRow(alert: ActionableWarning, options: PaneOptions): Row {
+  const tone: Slot["color"] = alert.level === "error" ? "error" : "warning";
+  return {
+    key: "warn:" + alert.id,
+    title: shown(alert.title).text,
+    state: alert.level === "error" ? "failed" : "waiting",
+    lead: [{ text: shown(alert.source).text, color: tone, bold: true }],
+    meta: alert.detail ? [{ text: shown(alert.detail).text, dim: true }] : [],
+    slot: [{ text: "[" + alert.action_label + "]", color: tone }],
+    press: {
+      key: WARNING_PREFIX + alert.id,
+      label: alert.action_label,
+      onPress: () => {
+        if (alert.action_kind === "retry" && options.actions?.refresh) {
+          options.actions.refresh();
+        } else {
+          options.actions?.copy(alert.action_prompt, alert.action_label + " (" + alert.source + ")");
+        }
+      },
+    },
+  };
+}
+
+function warningGroup(snapshot: Snapshot, options: PaneOptions): Group {
+  const alerts = actionableWarnings(snapshot);
+  const rows = alerts.map((alert) => warningRow(alert, options));
+  const interactive = interactiveLine(snapshot.roster);
+  const sessions = Object.values(snapshot.roster.interactive).reduce((sum, count) => sum + count, 0);
+  const onlySourceErrors = alerts.length > 0
+    && alerts.every((alert) => alert.action_kind === "retry");
+  const hasError = alerts.some((alert) => alert.level === "error");
+  const summary: Slot[] = rows.length === 0
+    ? [{ text: "none", dim: true }]
+    : onlySourceErrors
+      ? [{ text: rows.length + " source" + (rows.length === 1 ? "" : "s"), color: "error" }]
+      : [{ text: rows.length + " alert" + (rows.length === 1 ? "" : "s"),
+           color: hasError ? "error" : "warning" }];
   if (sessions > 0) {
     summary.push({ text: "  " + sessions + " interactive", dim: true });
   }
   const group = sectionGroup("warnings", rows, "ready", summary, options);
+  group.attention = rows.length > 0;
   const notes: Slot[][] = [];
   if (interactive) {
     notes.push(interactive);
@@ -3067,10 +3441,11 @@ function builtGroups(snapshot: Snapshot, options: PaneOptions): Record<string, G
     sessions: rosterGroups(snapshot.roster, options),
     session: [sessionGroup(snapshot.session, options, snapshot.generated_at)],
     prs: [pullRequestGroup(snapshot.prs, options)],
+    context: [contextGroup(snapshot.context, options)],
     skills: [skillGroup(snapshot.skills, options)],
     worktrees: [worktreeGroup(snapshot.worktrees, options)],
     load: [loadGroup(snapshot.load, options)],
-    warnings: [warningGroup(allErrors(snapshot), snapshot.roster, options)],
+    warnings: [warningGroup(snapshot, options)],
     keys: [keyGroup(options)],
   };
   const paced = pacerGroup(snapshot.pacer, options);
@@ -3461,6 +3836,7 @@ export function allErrors(snapshot: Snapshot): { source: string; reason: string 
     ...snapshot.roster.errors,
     ...snapshot.session.errors,
     ...snapshot.prs.errors,
+    ...snapshot.context.errors,
     ...snapshot.skills.errors,
     ...snapshot.worktrees.errors,
     ...snapshot.load.errors,
@@ -3486,6 +3862,7 @@ export function unreadableSources(snapshot: Snapshot): string[] {
     ["roster", snapshot.roster.state],
     ["session", snapshot.session.state],
     ["prs", snapshot.prs.state],
+    ["context", snapshot.context.state],
     ["skills", snapshot.skills.state],
     ["worktrees", snapshot.worktrees.state],
     ["load", snapshot.load.state],

@@ -504,6 +504,14 @@ type State = {
   readingWhole: boolean;
   /** Whether this session is reading a live run's counts for every session. */
   counting: boolean;
+  /** Whether this session is reading its own live context breakdown. */
+  contextReading: boolean;
+  /** When this session last accepted its own live context breakdown, in epoch seconds. */
+  contextLiveAt: number;
+  /** When this session last attempted a live context read (for retry pacing), in epoch seconds. */
+  contextAttemptAt: number;
+  /** This session's own live context breakdown, kept apart from the shared reading. */
+  sessionContext?: { id: string; at: number; value: Record<string, unknown> };
   hydrated: boolean;
   /**
    * The folds a person pressed in this session, by section name: true folded,
@@ -1221,6 +1229,18 @@ function look($: Engine, state: State, now: number): void {
         arm($, state);
       });
   }
+  const lastContextAt = state.sessionContext?.id === state.sessionId
+    ? Math.max(state.contextAttemptAt, state.contextLiveAt, state.sessionContext.at)
+    : Math.max(state.contextAttemptAt, state.contextLiveAt);
+  if (state.open && held !== null && "documents" in held && contextLive(held.documents)
+      && now - lastContextAt >= every / 2 && !state.contextReading) {
+    state.contextReading = true;
+    void readContextLive($, state, now)
+      .finally(() => {
+        state.contextReading = false;
+        arm($, state);
+      });
+  }
 }
 
 /**
@@ -1334,21 +1354,46 @@ function fold($: Engine, state: State, counts: Live): void {
  * raised again, and the first reading a session holds starts its record.
  */
 function sharedDocuments(documents: unknown): unknown {
-  const session = (documents as ReaderDocuments | null)?.session as Record<string, unknown> | undefined;
-  if (!session || !session.sessionUsage) return documents;
-  const { sessionUsage, ...fields } = session;
-  return { ...(documents as ReaderDocuments), session: { ...fields, readOwnUsage: true } };
+  if (typeof documents !== "object" || documents === null) return documents;
+  const docs = { ...(documents as Record<string, unknown>) };
+  let changed = false;
+  // Never leak one session's private context (ready, failed error paths, or session IDs) into the shared store.
+  const ctx = docs.context as Record<string, unknown> | undefined;
+  if (ctx && typeof ctx === "object") {
+    if (ctx.state === "disabled") {
+      if (Object.keys(ctx).length > 1) {
+        docs.context = { state: "disabled" };
+        changed = true;
+      }
+    } else if (!(ctx.state === "unavailable" && ctx.readOwnContext === true && Object.keys(ctx).length === 2)) {
+      docs.context = { state: "unavailable", readOwnContext: true };
+      changed = true;
+    }
+  }
+  const session = docs.session as Record<string, unknown> | undefined;
+  if (session && session.sessionUsage) {
+    const { sessionUsage, ...fields } = session;
+    docs.session = { ...fields, readOwnUsage: true };
+    changed = true;
+  }
+  return changed ? docs : documents;
 }
 
 function ownDocuments(state: State, documents: unknown): unknown {
-  const kept = state.sessionUsage;
-  if (!kept || kept.id !== state.sessionId) return documents;
   // A document that is no object is not one to attach anything to: it goes to
   // the surface as it came, which draws its own broken-read or failed notice
   // instead of a paint that throws.
   if (typeof documents !== "object" || documents === null) return documents;
-  const reading = documents as ReaderDocuments;
-  return { ...reading, session: { ...(reading.session as object), sessionUsage: kept.value } };
+  let reading = documents as ReaderDocuments;
+  const kept = state.sessionUsage;
+  if (kept && kept.id === state.sessionId) {
+    reading = { ...reading, session: { ...(reading.session as object), sessionUsage: kept.value } };
+  }
+  const liveContext = state.sessionContext;
+  if (liveContext && liveContext.id === state.sessionId) {
+    reading = { ...reading, context: liveContext.value };
+  }
+  return reading;
 }
 
 function readOwnUsage($: Engine, state: State, held: { documents: unknown; at: number }): void {
@@ -1371,6 +1416,23 @@ function readOwnUsage($: Engine, state: State, held: { documents: unknown; at: n
     }).finally(() => { if (state.usageRead === request) state.usageRead = undefined; });
 }
 
+/** Trigger an immediate per-session context read when the pane is open and lacks its own context. */
+function maybeReadOwnContext($: Engine, state: State): void {
+  if (!state.open || state.contextReading || state.ended) return;
+  const held = state.held;
+  if (held === null || !("documents" in held) || !contextLive(held.documents)) return;
+  if (state.sessionContext && state.sessionContext.id === state.sessionId) return;
+  if (state.contextAttemptAt > 0 || state.contextLiveAt > 0) return;
+  state.contextReading = true;
+  void $.clock.now()
+    .then((ms) => readContextLive($, state, ms / 1000))
+    .catch(() => undefined)
+    .finally(() => {
+      state.contextReading = false;
+      arm($, state);
+    });
+}
+
 function adopt($: Engine, state: State, stored: Carried): void {
   const fresh = state.held === null || !("documents" in state.held) || stored.at > state.held.at;
   const kept = withNewerLive(state.held, sharedDocuments(stored.documents),
@@ -1386,6 +1448,7 @@ function adopt($: Engine, state: State, stored: Carried): void {
   if (fresh) {
     remeasure($, state);
   }
+  maybeReadOwnContext($, state);
   $.ui.invalidate("ui.render");
 }
 
@@ -1446,6 +1509,17 @@ async function readWhole($: Engine, state: State, fresh = false): Promise<void> 
         && usage?.sessionId === asked) {
       state.sessionUsage = { id: asked, at: result.at, value: usage };
     }
+    const wholeContext = (result.documents as ReaderDocuments | null)?.context;
+    const wholeCtxSid = typeof (wholeContext as { session_id?: unknown } | null)?.session_id === "string"
+      ? (wholeContext as { session_id: string }).session_id : "";
+    const wholeCtxState = (wholeContext as { state?: unknown } | null)?.state;
+    if (!state.ended && asked && asked === state.sessionId && wholeCtxSid === asked
+        && state.contextLiveAt <= started
+        && typeof wholeContext === "object" && wholeContext !== null
+        && (READ_STATES.has(wholeCtxState) || wholeCtxState === "failed")) {
+      state.sessionContext = { id: asked, at: result.at,
+                               value: wholeContext as Record<string, unknown> };
+    }
     result.documents = sharedDocuments(result.documents);
     const kept = withNewerLive(state.held, result.documents, started);
     state.held = { documents: kept.documents, at: result.at, liveAt: kept.liveAt };
@@ -1498,6 +1572,57 @@ function pacerLive(documents: unknown): boolean {
   const waiting = Array.isArray(pacer.waiting) ? pacer.waiting.length > 0 : false;
   const outside = typeof pacer.outsideCount === "number" && pacer.outsideCount > 0;
   return busy || waiting || outside;
+}
+
+/**
+ * Whether this reading carries a live Session Context document worth fast-polling
+ * while the pane is open so token counts, zones, rot %, and loaded items update in realtime.
+ */
+function contextLive(documents: unknown): boolean {
+  const ctx = (documents as { context?: { state?: unknown; readOwnContext?: unknown } } | null)?.context;
+  return typeof ctx === "object" && ctx !== null
+    && (ctx.state === "ready" || ctx.readOwnContext === true);
+}
+
+/**
+ * Read this session's live context breakdown on its own (`--only context`),
+ * keeping it per-session so two open panes never overwrite each other's context.
+ */
+async function readContextLive($: Engine, state: State, liveAt: number): Promise<void> {
+  const requestedId = state.sessionId;
+  const args = ["--only", "context", ...(requestedId ? ["--session", requestedId] : [])];
+  const run = await runEntry($, "snapshot", args, state.alerts.helperMs).catch(() => null);
+  if (state.ended || state.sessionId !== requestedId) {
+    return;
+  }
+  state.contextAttemptAt = liveAt;
+  if (run === null || run.exitCode !== 0) {
+    return;
+  }
+  let part: unknown;
+  try {
+    part = JSON.parse(run.stdout);
+  } catch {
+    return;
+  }
+  const ctx = (part as { context?: unknown } | null)?.context;
+  const held = state.held;
+  if (typeof ctx !== "object" || ctx === null || held === null || !("documents" in held)
+      || !READ_STATES.has((ctx as { state?: unknown }).state)) {
+    return;
+  }
+  const updated = ctx as Record<string, unknown>;
+  const returnedSid = typeof updated.session_id === "string" ? updated.session_id : "";
+  if (!requestedId || returnedSid !== requestedId) {
+    return;
+  }
+  const prior = state.sessionContext?.value
+    ?? (held.documents as { context?: unknown } | null)?.context;
+  state.contextLiveAt = liveAt;
+  state.sessionContext = { id: requestedId, at: liveAt, value: updated };
+  if (JSON.stringify(updated) !== JSON.stringify(prior)) {
+    $.ui.invalidate("ui.render");
+  }
 }
 
 /**
@@ -1609,6 +1734,7 @@ function hydrate($: Engine, state: State): void {
         state.timesKnown = true;
         limitHidden(state, stored.documents);
         readOwnUsage($, state, state.held);
+        maybeReadOwnContext($, state);
         $.ui.invalidate("ui.render");
       } else if (state.held === null) {
         refresh($, state);
@@ -2246,6 +2372,10 @@ function paneActions($: Engine, state: State, surface: string): PaneActions {
       setView(state, { section: section ?? null, chosen: true });
       $.ui.invalidate("ui.render");
     },
+    refresh: () => {
+      state.freshAsked = true;
+      refresh($, state, "press");
+    },
   };
 }
 
@@ -2637,7 +2767,8 @@ function arm($: Engine, state: State): void {
     return;
   }
   const held = state.held;
-  const live = state.open && held !== null && "documents" in held && pacerLive(held.documents);
+  const live = state.open && held !== null && "documents" in held
+    && (pacerLive(held.documents) || contextLive(held.documents));
   const ms = live ? Math.min(state.alerts.snapshotMs, state.alerts.liveMs)
     : state.alerts.snapshotMs;
   if (state.timer !== null && state.timerMs === ms) {
@@ -3033,6 +3164,7 @@ async function openSection($: Engine, state: State, section: string): Promise<{ 
   if (!landed) {
     return { text: notPlaced(title) };
   }
+  maybeReadOwnContext($, state);
   return { text: `llm-fleet pane opened on ${title} (${MARK}).` };
 }
 
@@ -3114,7 +3246,8 @@ async function selectVoice($: Engine, state: State, args: string, generation: nu
 export const register: Register = (on, options) => {
   launch = launchFrom(options);
   const state: State = { held: null, looking: false, storeWaits: new Set(), storeHung: false,
-                         readingWhole: false, counting: false, hydrated: false, pressed: {},
+                         readingWhole: false, counting: false, contextReading: false,
+                         contextLiveAt: 0, contextAttemptAt: 0, hydrated: false, pressed: {},
                          restored: false, pressWrites: Promise.resolve(),
                          shownAll: {}, shownAllRestored: false,
                          putAway: {}, putAwayRestored: false, switchWrites: Promise.resolve(),
@@ -3389,6 +3522,9 @@ export const register: Register = (on, options) => {
     // while the pane was shut cannot reopen it on nothing.
     const opened = await $.ui.open({ id: PANE, title: `llm-fleet (${MARK})`, closeOnEscape: true });
     state.open = opened.isPlaced;
+    if (opened.isPlaced) {
+      maybeReadOwnContext($, state);
+    }
     $.ui.invalidate("ui.render");
     // Every surface that docks a pane places it by width: a wider window opens it.
     return { text: opened.isPlaced ? `llm-fleet pane opened (${MARK}).`

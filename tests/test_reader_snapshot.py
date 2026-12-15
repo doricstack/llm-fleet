@@ -73,9 +73,9 @@ class SnapshotCase(unittest.TestCase):
 
     def test_every_document_is_present_when_everything_is_off(self):
         result = snapshot.read_snapshot(self.config({}), now=1_700_000_000.0)
-        self.assertEqual(sorted(result), ["alerts", "band", "custom", "disk", "generated_at",
-                                          "load", "pacer", "pane", "prs", "roster",
-                                          "session", "skills", "worktrees"])
+        self.assertEqual(sorted(result), ["alerts", "band", "context", "custom", "disk",
+                                          "generated_at", "load", "pacer", "pane", "prs",
+                                          "roster", "session", "skills", "worktrees"])
         # The job roster is on by default, so with no provider home configured it
         # is unavailable rather than switched off; the rest are off by default.
         self.assertEqual(result["roster"]["state"], "unavailable")
@@ -92,16 +92,21 @@ class SnapshotCase(unittest.TestCase):
         self.assertEqual(pane["state"], "ready")
         self.assertEqual(pane["order"],
                          ["load", "pacer", "disk", "session", "prs", "worktrees", "sessions",
-                          "skills", "warnings", "keys"])
-        self.assertEqual(pane["sections"]["warnings"]["hideWhenEmpty"], True)
+                          "context", "warnings", "keys"])
+        self.assertEqual(pane["sections"]["context"]["hideWhenEmpty"], False)
+        self.assertEqual(pane["sections"]["context"]["collapsed"], True)
+        self.assertEqual(pane["sections"]["context"]["off"], False)
+        self.assertEqual(pane["sections"]["warnings"]["hideWhenEmpty"], False)
+        self.assertEqual(pane["sections"]["warnings"]["collapsed"], True)
+        self.assertEqual(pane["sections"]["warnings"]["off"], False)
         self.assertEqual(pane["sections"]["prs"]["hideWhenEmpty"], False)
         worktrees = pane["sections"]["worktrees"]
         self.assertEqual((worktrees["visible"], worktrees["collapsed"]), (True, True))
         sessions = pane["sections"]["sessions"]
         self.assertEqual((sessions["visible"], sessions["collapsed"]), (True, True))
-        off_default = {"sessions", "skills", "warnings", "keys"}
+        off_default = {"sessions", "skills", "keys"}
         self.assertEqual({name: body["off"] for name, body in pane["sections"].items()},
-                         {name: name in off_default for name in pane["order"]})
+                         {name: name in off_default for name in pane["sections"]})
         # The legend travels too. It is prose the pane draws under a heading, and
         # a section whose legend stayed in the configuration draws its counts
         # with nothing saying what they count.

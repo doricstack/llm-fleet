@@ -547,3 +547,68 @@ test("a pacer document keeps what was sent and names what was not", () => {
   assert.equal(snapshotFrom({}, NOW).pacer?.state, "disabled");
 });
 
+test("a session context document preserves exact flags, zones, drift and never fabricates missing figures", () => {
+  const ready = snapshotFrom({ context: {
+    state: "ready",
+    harness: "claude",
+    session_id: "ses-42",
+    active_tokens: 268000,
+    window_size: 1000000,
+    used_percent: 27,
+    tokens_exact: true,
+    turns: 34,
+    compactions: 1,
+    overhead_tokens: 94000,
+    overhead_percent: 35,
+    chat_tokens: 174000,
+    chat_percent: 65,
+    rot_score: 42,
+    rot_level: "warning",
+    zones: {
+      primacy: { tokens: 48000, percent: 18, items: 4, codes: ["SYS", "R"] },
+      valley: { tokens: 161000, percent: 60, items: 10, codes: ["R", "S"],
+                drifted_rules: 1, drifted_skills: 1, drifted_hooks: 0 },
+      recency: { tokens: 59000, percent: 22, items: 5, codes: ["NOW"] },
+    },
+    drifted: [
+      { category: "rules", name: "parallel-worker.md", path: "~/.config/fleet/rules/parallel-worker.md",
+        pos_pct: 33, turn: 4, tokens: 5000 },
+    ],
+    categories: [
+      { id: "rules", label: "Rules", count: 2, count_label: "2", tokens: 15000, percent: 6,
+        zones: ["P", "V", "bogus"], drifted_count: 1, more: 0,
+        items: [{ key: "rules:pw", name: "parallel-worker.md", path: "~/.config/fleet/rules/parallel-worker.md",
+                  tokens: 5000, percent: 2, zone: "V", pos_pct: 33, turn: 4, drifted: true, hits: 1 }] },
+    ],
+    errors: [],
+  } }, NOW);
+  assert.equal(ready.context.state, "ready");
+  assert.equal(ready.context.tokens_exact, true);
+  assert.equal(ready.context.active_tokens, 268000);
+  assert.equal(ready.context.window_size, 1000000);
+  assert.equal(ready.context.used_percent, 27);
+  assert.equal(ready.context.rot_score, 42);
+  assert.equal(ready.context.rot_level, "warning");
+  assert.equal(ready.context.zones.valley.drifted_rules, 1);
+  assert.equal(ready.context.zones.valley.drifted_skills, 1);
+  assert.equal(ready.context.drifted.length, 1);
+  assert.deepEqual(ready.context.categories[0]?.zones, ["P", "V"]);
+  assert.equal(ready.context.categories[0]?.items[0]?.drifted, true);
+
+  // Missing figures stay null rather than being fabricated as zero.
+  const partial = snapshotFrom({ context: {
+    state: "ready", active_tokens: null, window_size: 0, used_percent: "bad",
+    tokens_exact: false, rot_level: "unknown", categories: [],
+  } }, NOW);
+  assert.equal(partial.context.active_tokens, null);
+  assert.equal(partial.context.window_size, null);
+  assert.equal(partial.context.used_percent, null);
+  assert.equal(partial.context.tokens_exact, false);
+  assert.equal(partial.context.rot_level, "ok");
+
+  // Absent document (older reading) reads as empty; malformed document reads as failed.
+  assert.equal(snapshotFrom({}, NOW).context.state, "empty");
+  assert.equal(snapshotFrom({ context: "broken" }, NOW).context.state, "failed");
+});
+
+

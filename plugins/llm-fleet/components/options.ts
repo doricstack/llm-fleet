@@ -20,9 +20,12 @@ import { THEME, themeFrom, type Theme } from "./palette.js";
 
 /** The sections the pane carries, in the order a reader meets them. */
 export const SECTIONS = [
-  "load", "pacer", "disk", "session", "prs", "worktrees", "sessions", "skills",
+  "load", "pacer", "disk", "session", "prs", "worktrees", "sessions", "context",
   "warnings", "keys",
 ];
+
+/** Built-in section IDs this build can draw, including `skills` for backward-compatible configs. */
+const ACCEPTED_SECTIONS = new Set([...SECTIONS, "skills"]);
 
 /**
  * The sections a pane starts folded when nothing else says otherwise.
@@ -33,9 +36,9 @@ export const SECTIONS = [
  * not be read. The values are the schema's own defaults at the revision this
  * was written, which is why they are here rather than nowhere.
  */
-const FOLDED_AT_START = new Set(["worktrees", "skills", "warnings", "keys"]);
+const FOLDED_AT_START = new Set(["worktrees", "context", "skills", "warnings", "keys"]);
 /** The sections left out while they have nothing to show, under the same terms. */
-const HIDDEN_WHEN_EMPTY = new Set(["warnings", "load", "disk"]);
+const HIDDEN_WHEN_EMPTY = new Set(["load", "disk"]);
 
 export const NARROW_AT = 60;
 
@@ -259,7 +262,7 @@ export function paneConfigFrom(documents: unknown): PaneConfig | null {
                                          hideWhenEmpty: false };
       continue;
     }
-    if (!SECTIONS.includes(name)) {
+    if (!ACCEPTED_SECTIONS.has(name)) {
       continue;
     }
     const choice = choiceFrom(table[name]);
