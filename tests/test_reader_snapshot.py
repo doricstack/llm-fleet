@@ -532,6 +532,47 @@ class SnapshotCase(unittest.TestCase):
         self.assertEqual(result["skills"]["items"][0]["target"],
                          os.path.join("~", "skills", "one"))
 
+    def test_snapshot_context_uses_claude_reader_without_walking_codex_sessions(self):
+        # Claude Code hooks only pass Claude session IDs, so snapshot.py must
+        # delegate "context" directly to read_context without paying a wasted
+        # directory walk over sources.statusline.codexSessions.
+        codex_dir = self.root / "codex-sessions" / "2026" / "12" / "16"
+        codex_dir.mkdir(parents=True)
+        rollout = codex_dir / "rollout-2026-12-16T12-00-00-cx-snap-1.jsonl"
+        rows = [
+            {"type": "session_meta", "payload": {"id": "cx-snap-1", "context_window": {"window_id": "cw-1"}}},
+            {"type": "event_msg", "payload": {"type": "task_started", "model_context_window": 258_400}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "hello codex"}},
+            {"type": "token_usage_record", "payload": {"usage": {"input_tokens": 51_680, "cached_input_tokens": 25_840}}},
+        ]
+        rollout.write_bytes(("\n".join(json.dumps(r) for r in rows) + "\n").encode("utf-8"))
+        config = self.config({
+            "sources": {
+                "statusline": {"enabled": True, "codexSessions": str(self.root / "codex-sessions")},
+            }
+        })
+        from readers import context as context_reader
+        self.assertIs(snapshot.READERS["context"], context_reader.read_context)
+
+        # Snapshot context lookup stays Claude-only even with a gpt model hint and matching rollout file.
+        snap_ctx = snapshot.read_snapshot(
+            config, now=1_700_000_000.0, home=self.root, only=["context"],
+            session_id="cx-snap-1", model="gpt-5-codex",
+        )["context"]
+        self.assertEqual(snap_ctx["harness"], "claude")
+        self.assertEqual(snap_ctx["state"], "unavailable")
+
+        # Shared library entry points remain directly callable for external Codex consumers.
+        found = context_reader.find_codex_rollout(config, session_id="cx-snap-1")
+        self.assertEqual(found, rollout.resolve())
+        codex_ctx = context_reader.read_codex_context(
+            transcript_path=found, session_id="cx-snap-1", home=self.root, now=1_700_000_000.0,
+        )
+        self.assertEqual(codex_ctx["state"], "ready")
+        self.assertEqual(codex_ctx["harness"], "codex")
+        self.assertEqual(codex_ctx["window_size"], 258_400)
+        self.assertIsNone(context_reader.find_codex_rollout(config, session_id="cx-other-99"))
+
 
 ROSTER_STUB = """\
 import os

@@ -2620,6 +2620,9 @@ const CTX_ZONE_COLUMN = 7;
 
 /** Format a token count compactly (e.g. 268k, 1.0M, 420). */
 function formatContextTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return "0";
+  }
   if (tokens >= 1_000_000) {
     return (tokens / 1_000_000).toFixed(1) + "M";
   }
@@ -2629,6 +2632,11 @@ function formatContextTokens(tokens: number): string {
   return String(Math.max(0, Math.round(tokens)));
 }
 
+/** Coerce a numeric metric to a finite non-negative integer (0 when non-finite or negative). */
+function finiteNonNegInt(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
 /** Tone for the Session Context rot / zone indicator. */
 function rotTone(level: SessionContext["rot_level"]): Slot["color"] {
   return level === "error" ? "error" : level === "warning" ? "warning" : "success";
@@ -2636,13 +2644,477 @@ function rotTone(level: SessionContext["rot_level"]): Slot["color"] {
 
 /** Combined tone for a Session Context reading using canonical rot_zone and rot_level. */
 function contextZoneTone(context: SessionContext): Slot["color"] {
-  if (context.rot_level === "error" || context.rot_zone === "DECAY" || context.rot_zone === "CRIT") {
+  const zone = context.rot_zone ? context.rot_zone.toUpperCase() : null;
+  if (context.rot_level === "error" || zone === "DECAY" || zone === "CRIT") {
     return "error";
   }
-  if (context.rot_level === "warning" || context.rot_zone === "DRIFT") {
+  if (context.rot_level === "warning" || zone === "DRIFT") {
     return "warning";
   }
   return "success";
+}
+
+/**
+ * Recency ribbon tone: host cyan/teal token (`planMode`, `#006666`/`#48968c` in
+ * Claude Code light/dark themes) chosen for 1:1 visual parity with OpenCode's
+ * `#29b8db` cyan Recency segment and clear distinction from green Primacy (`success`).
+ */
+const RECENCY_COLOR: Slot["color"] = "planMode";
+
+/**
+ * Accurate realtime Valley tone for the Session Context Attention Map ribbon.
+ * Aligned with `contextZoneTone` so DECAY and CRIT never disagree with the
+ * Session Context header tone (`error`), while SAFE with drift warns (`warning`)
+ * and clean SAFE distinguishes populated (`success`) vs empty (`subtle`) tokens.
+ */
+function attentionValleyColor(context: SessionContext, hasDrift: boolean): Slot["color"] {
+  const tone = contextZoneTone(context);
+  if (tone === "error") {
+    return "error";
+  }
+  if (tone === "warning" || hasDrift) {
+    return "warning";
+  }
+  const valleyTokens = Number.isFinite(context.zones.valley.tokens) ? context.zones.valley.tokens : 0;
+  return valleyTokens > 0 ? "success" : "subtle";
+}
+
+/** Center the first fitting candidate inside `width` cells filled with `fillCh`. */
+function centerFillSegment(width: number, fillCh: string, candidates: readonly string[],
+                           minMargin = 0): string {
+  const cols = Math.max(1, width);
+  for (const cand of candidates) {
+    if (cand.length > 0 && cand.length + minMargin * 2 <= cols) {
+      const left = Math.floor((cols - cand.length) / 2);
+      const right = cols - cand.length - left;
+      return fillCh.repeat(left) + cand + fillCh.repeat(right);
+    }
+  }
+  return fillCh.repeat(cols);
+}
+
+/** Fit the first candidate within `width` cells and pad to exact column alignment. */
+function alignTextSegment(width: number, candidates: readonly string[],
+                          align: "left" | "center" | "right" = "left"): string {
+  const cols = Math.max(1, width);
+  let picked = "";
+  for (const cand of candidates) {
+    if (cand.length > 0 && cand.length <= cols) {
+      picked = cand;
+      break;
+    }
+  }
+  if (!picked) {
+    const fallback = candidates[candidates.length - 1] ?? "";
+    picked = cols > 1 && fallback.length > cols
+      ? fallback.slice(0, cols - 1) + "\u2026"
+      : fallback.slice(0, cols);
+  }
+  const pad = Math.max(0, cols - picked.length);
+  if (align === "right") {
+    return " ".repeat(pad) + picked;
+  }
+  if (align === "center") {
+    const left = Math.floor(pad / 2);
+    return " ".repeat(left) + picked + " ".repeat(pad - left);
+  }
+  return picked + " ".repeat(pad);
+}
+
+/** Column-aligned 3-row Session Context Attention Map ribbon (1:1 parity with OpenCode fleet). */
+export type AttentionRibbon = {
+  innerCols: number;
+  primacyWidth: number;
+  valleyWidth: number;
+  recencyWidth: number;
+  totalRenderedWidth: number;
+  headerPrimacy: string;
+  headerValley: string;
+  headerRecency: string;
+  primacyBar: string;
+  valleyBar: string;
+  recencyBar: string;
+  footerPrimacy: string;
+  footerValley: string;
+  footerRecency: string;
+  primacyColor: Slot["color"];
+  valleyColor: Slot["color"];
+  recencyColor: Slot["color"];
+  hasDrift: boolean;
+  headerRow: Slot[];
+  barRow: Slot[];
+  footerRow: Slot[];
+};
+
+/**
+ * Build the responsive, real-percentage, 3-row boxed Attention Map ribbon.
+ *
+ * Scales edge-to-edge with `paneWidth` (`innerCols = max(8, width - 6)` so the
+ * 4 box-drawing vertical borders plus `innerCols` equal `width - 2` terminal
+ * inner columns without overflowing even on narrow `<28`-col panes), sizes
+ * Primacy / Valley / Recency proportionally to their live percentages with
+ * readable minimum widths, and degrades labels smoothly.
+ */
+export function buildAttentionRibbon(context: SessionContext, paneWidth = 76): AttentionRibbon {
+  const resolvedWidth = typeof paneWidth === "number" && Number.isFinite(paneWidth)
+    ? Math.floor(paneWidth)
+    : 76;
+  const innerCols = Math.max(8, resolvedWidth - 6);
+
+  const { primacy, valley, recency } = context.zones;
+  const pPct = finiteNonNegInt(primacy.percent);
+  const vPct = finiteNonNegInt(valley.percent);
+  const rPct = finiteNonNegInt(recency.percent);
+  const totalPct = pPct + vPct + rPct;
+  const pShare = Number.isFinite(totalPct) && totalPct > 0 ? pPct / totalPct : 0.2;
+  const rShare = Number.isFinite(totalPct) && totalPct > 0 ? rPct / totalPct : 0.2;
+
+  // Enforce readable minimums proportionally so `2 * minEdge + minValley <= innerCols`
+  // holds at every width down to `innerCols = 8`, preventing narrow-pane overflow.
+  const minEdge = innerCols >= 40 ? 8 : innerCols >= 28 ? 7 : Math.max(2, Math.floor(innerCols / 5));
+  const minValley = innerCols >= 40 ? 12 : innerCols >= 28 ? 10 : Math.max(3, Math.floor(innerCols / 3));
+  const pRaw = Math.round(innerCols * pShare);
+  const rRaw = Math.round(innerCols * rShare);
+  const vRaw = innerCols - pRaw - rRaw;
+
+  let pCells = Math.max(minEdge, pRaw);
+  let rCells = Math.max(minEdge, rRaw);
+  let vCells = Math.max(minValley, vRaw);
+  let overflow = pCells + vCells + rCells - innerCols;
+  if (overflow > 0) {
+    const pSurplus = pCells - minEdge;
+    const vSurplus = vCells - minValley;
+    const rSurplus = rCells - minEdge;
+    const totalSurplus = pSurplus + vSurplus + rSurplus;
+    if (totalSurplus > 0) {
+      const pCut = Math.min(pSurplus, Math.floor((overflow * pSurplus) / totalSurplus));
+      const vCut = Math.min(vSurplus, Math.floor((overflow * vSurplus) / totalSurplus));
+      const rCut = Math.min(rSurplus, Math.floor((overflow * rSurplus) / totalSurplus));
+      pCells -= pCut;
+      vCells -= vCut;
+      rCells -= rCut;
+      overflow -= pCut + vCut + rCut;
+    }
+    if (overflow > 0 && vCells > minValley) {
+      const cut = Math.min(overflow, vCells - minValley);
+      vCells -= cut;
+      overflow -= cut;
+    }
+    if (overflow > 0 && pCells > minEdge) {
+      const cut = Math.min(overflow, pCells - minEdge);
+      pCells -= cut;
+      overflow -= cut;
+    }
+    if (overflow > 0 && rCells > minEdge) {
+      const cut = Math.min(overflow, rCells - minEdge);
+      rCells -= cut;
+      overflow -= cut;
+    }
+  }
+
+  const pTokStr = formatContextTokens(primacy.tokens);
+  const vTokStr = formatContextTokens(valley.tokens);
+  const rTokStr = formatContextTokens(recency.tokens);
+  const pItems = finiteNonNegInt(primacy.items);
+  const vItems = finiteNonNegInt(valley.items);
+  const rItems = finiteNonNegInt(recency.items);
+  const zoneTag = context.rot_zone ? context.rot_zone.toUpperCase() : "";
+
+  const driftedRules = finiteNonNegInt(valley.drifted_rules);
+  const driftedSkills = finiteNonNegInt(valley.drifted_skills);
+  const driftedHooks = finiteNonNegInt(valley.drifted_hooks);
+  const driftedTokens: string[] = [];
+  const driftedParts: string[] = [];
+  if (driftedRules > 0) {
+    driftedTokens.push(driftedRules + "R");
+    driftedParts.push(driftedRules + " rule" + (driftedRules === 1 ? "" : "s"));
+  }
+  if (driftedSkills > 0) {
+    driftedTokens.push(driftedSkills + "S");
+    driftedParts.push(driftedSkills + " skill" + (driftedSkills === 1 ? "" : "s"));
+  }
+  if (driftedHooks > 0) {
+    driftedTokens.push(driftedHooks + "H");
+    driftedParts.push(driftedHooks + " hook" + (driftedHooks === 1 ? "" : "s"));
+  }
+  if (driftedParts.length === 0 && context.drifted.length > 0) {
+    driftedTokens.push(context.drifted.length + "D");
+    driftedParts.push(context.drifted.length + " item" + (context.drifted.length === 1 ? "" : "s"));
+  }
+  const hasDrift = driftedTokens.length > 0;
+
+  const primacyColor: Slot["color"] = "success";
+  const valleyColor = attentionValleyColor(context, hasDrift);
+  const recencyColor: Slot["color"] = RECENCY_COLOR;
+  const valleyBold = hasDrift || valleyColor === "warning" || valleyColor === "error";
+
+  const headerPrimacy = centerFillSegment(
+    pCells,
+    "\u2500",
+    [
+      " Primacy " + pPct + "% (<=15%) ",
+      " P " + pPct + "% (<=15%) ",
+      "P " + pPct + "% (<=15%)",
+      " Primacy " + pPct + "% ",
+      " P " + pPct + "% ",
+      "P " + pPct + "%",
+      "P" + pPct + "%",
+      " P ",
+    ],
+    0,
+  );
+  const headerValley = centerFillSegment(
+    vCells,
+    "\u2500",
+    zoneTag
+      ? [
+        " Valley " + vPct + "% \u00b7 " + zoneTag + " ",
+        " Valley \u00b7 " + zoneTag + " ",
+        " V " + vPct + "% \u00b7 " + zoneTag + " ",
+        " V \u00b7 " + zoneTag + " ",
+        " " + vPct + "% \u00b7 " + zoneTag + " ",
+        " " + zoneTag + " ",
+        " Valley ",
+        " Val ",
+      ]
+      : [
+        " Valley " + vPct + "% ",
+        " V " + vPct + "% ",
+        "V " + vPct + "%",
+        " Valley ",
+        " Val ",
+      ],
+    0,
+  );
+  const headerRecency = centerFillSegment(
+    rCells,
+    "\u2500",
+    [
+      " Recency " + rPct + "% (~5%) ",
+      " R " + rPct + "% (~5%) ",
+      "R " + rPct + "% (~5%)",
+      " Recency " + rPct + "% ",
+      " R " + rPct + "% ",
+      "R " + rPct + "%",
+      "R" + rPct + "%",
+      " R ",
+    ],
+    0,
+  );
+
+  const vBarCandidates = hasDrift
+    ? [
+      " " + driftedTokens.join(" \u00b7 ") + " \u00b7 " + vTokStr + " ",
+      " " + driftedTokens.join(" ") + " \u00b7 " + vTokStr + " ",
+      " " + vTokStr + " ",
+    ]
+    : zoneTag
+      ? [" " + zoneTag + " \u00b7 " + vTokStr + " ", " " + vTokStr + " "]
+      : [" " + vTokStr + " "];
+  const primacyBar = centerFillSegment(pCells, "\u2588", [" CORE ", " P "], 2);
+  const valleyBar = centerFillSegment(vCells, hasDrift ? "\u2593" : "\u2592", vBarCandidates, 1);
+  const recencyBar = centerFillSegment(rCells, "\u2588", [" NOW ", " R "], 2);
+
+  const valleySummary = hasDrift
+    ? driftedParts.join(", ") + " buried"
+    : "clear (" + vTokStr + ")";
+  const footerPrimacy = alignTextSegment(
+    pCells,
+    [
+      pItems > 0 ? " P " + pTokStr + " \u00b7 " + pItems + "i" : " P " + pTokStr,
+      " P " + pTokStr,
+      "P " + pTokStr,
+      "P:" + pTokStr,
+      pTokStr,
+    ],
+    "left",
+  );
+  const footerValley = alignTextSegment(
+    vCells,
+    [
+      vItems > 0 && !hasDrift ? valleySummary + " \u00b7 " + vItems + "i" : valleySummary,
+      valleySummary,
+      "V " + vTokStr,
+      vTokStr,
+    ],
+    "center",
+  );
+  const footerRecency = alignTextSegment(
+    rCells,
+    [
+      rItems > 0 ? rItems + "i \u00b7 " + rTokStr + " R " : rTokStr + " R ",
+      rTokStr + " R ",
+      rTokStr + " R",
+      "R:" + rTokStr,
+      rTokStr,
+    ],
+    "right",
+  );
+
+  const headerRow: Slot[] = [
+    { text: "\u256d", dim: true },
+    { text: headerPrimacy, color: primacyColor, bold: true, tight: true },
+    { text: "\u252c", dim: true, tight: true },
+    { text: headerValley, color: valleyColor, ...(valleyBold ? { bold: true } : {}), tight: true },
+    { text: "\u252c", dim: true, tight: true },
+    { text: headerRecency, color: recencyColor, bold: true, tight: true },
+    { text: "\u256e", dim: true, tight: true },
+  ];
+  const barRow: Slot[] = [
+    { text: "\u2502", dim: true },
+    { text: primacyBar, color: primacyColor, tight: true },
+    { text: "\u2502", dim: true, tight: true },
+    { text: valleyBar, color: valleyColor, tight: true },
+    { text: "\u2502", dim: true, tight: true },
+    { text: recencyBar, color: recencyColor, tight: true },
+    { text: "\u2502", dim: true, tight: true },
+  ];
+  const footerRow: Slot[] = [
+    { text: "\u2570", dim: true },
+    { text: footerPrimacy, dim: true, tight: true },
+    { text: "\u2534", dim: true, tight: true },
+    { text: footerValley, color: valleyColor, tight: true },
+    { text: "\u2534", dim: true, tight: true },
+    { text: footerRecency, dim: true, tight: true },
+    { text: "\u256f", dim: true, tight: true },
+  ];
+
+  return {
+    innerCols,
+    primacyWidth: pCells,
+    valleyWidth: vCells,
+    recencyWidth: rCells,
+    totalRenderedWidth: innerCols + 4,
+    headerPrimacy,
+    headerValley,
+    headerRecency,
+    primacyBar,
+    valleyBar,
+    recencyBar,
+    footerPrimacy,
+    footerValley,
+    footerRecency,
+    primacyColor,
+    valleyColor,
+    recencyColor,
+    hasDrift,
+    headerRow,
+    barRow,
+    footerRow,
+  };
+}
+
+/** Format Turn display: `Turn <post>/<total> (c<N>)` after compaction, or `Turn <turns>` before. */
+export function formatContextTurns(
+  context: Pick<SessionContext, "turns" | "total_turns" | "compactions">,
+): string {
+  const post = finiteNonNegInt(context.turns);
+  const compactions = finiteNonNegInt(context.compactions);
+  if (compactions > 0) {
+    const total = context.total_turns !== undefined ? finiteNonNegInt(context.total_turns) : post;
+    return total > post
+      ? "Turn " + post + "/" + total + " (c" + compactions + ")"
+      : "Turn " + post + " (c" + compactions + ")";
+  }
+  return "Turn " + post;
+}
+
+function formatTranscriptBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return mb >= 10 ? Math.round(mb) + " MB" : mb.toFixed(1) + " MB";
+  }
+  if (bytes >= 1024) {
+    return Math.round(bytes / 1024) + " KB";
+  }
+  return bytes + " B";
+}
+
+const SESSION_AGE_WARN_COMPACTIONS = 8;
+const SESSION_AGE_CRIT_COMPACTIONS = 12;
+const SESSION_AGE_WARN_TURNS = 100;
+const SESSION_AGE_CRIT_TURNS = 150;
+const SESSION_AGE_WARN_BYTES = 25 * 1024 * 1024;
+const SESSION_AGE_CRIT_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Build a compact, non-squished session-age advisory line when `session_age_severity`
+ * is `"warn"` (amber) or `"critical"` (red), adapting cleanly to narrow and wide panes
+ * while prioritizing whichever metric(s) actually crossed the warn/critical threshold.
+ */
+export function buildSessionAgeNote(context: SessionContext, paneWidth = 76): Slot[] | null {
+  const severity = context.session_age_severity;
+  if (severity !== "warn" && severity !== "critical") {
+    return null;
+  }
+  const resolvedWidth = typeof paneWidth === "number" && Number.isFinite(paneWidth)
+    ? Math.floor(paneWidth)
+    : 76;
+  const maxCols = Math.max(18, resolvedWidth - 2);
+  const sizeBytes = context.transcript_bytes !== undefined
+    ? finiteNonNegInt(context.transcript_bytes)
+    : 0;
+  const compactions = finiteNonNegInt(context.compactions);
+  const totalTurns = Math.max(
+    finiteNonNegInt(context.turns),
+    context.total_turns !== undefined ? finiteNonNegInt(context.total_turns) : 0,
+  );
+
+  type RankedAgeMetric = { label: string; rank: number; order: number };
+  const metrics: RankedAgeMetric[] = [];
+  if (sizeBytes > 0) {
+    const rank = sizeBytes >= SESSION_AGE_CRIT_BYTES ? 2
+      : sizeBytes >= SESSION_AGE_WARN_BYTES ? 1 : 0;
+    metrics.push({ label: formatTranscriptBytes(sizeBytes), rank, order: 0 });
+  }
+  if (compactions > 0) {
+    const rank = compactions >= SESSION_AGE_CRIT_COMPACTIONS ? 2
+      : compactions >= SESSION_AGE_WARN_COMPACTIONS ? 1 : 0;
+    metrics.push({ label: "c" + compactions, rank, order: 1 });
+  }
+  if (totalTurns > 0) {
+    const rank = totalTurns >= SESSION_AGE_CRIT_TURNS ? 2
+      : totalTurns >= SESSION_AGE_WARN_TURNS ? 1 : 0;
+    metrics.push({ label: totalTurns + "t", rank, order: 2 });
+  }
+
+  const fullDetail = metrics.map((metric) => metric.label).join(" \u00b7 ");
+  const prioritized = [...metrics].sort((left, right) =>
+    (right.rank - left.rank) || (left.order - right.order));
+  const triggered = prioritized.filter((metric) => metric.rank > 0);
+  const pairDetail = (triggered.length > 0 ? triggered : prioritized)
+    .slice(0, 2)
+    .map((metric) => metric.label)
+    .join(" \u00b7 ");
+  const primaryDetail = prioritized[0]?.label ?? "";
+  const action = severity === "critical" ? "/handoff now" : "/handoff recommended";
+  const reason = context.session_age_reason ? shown(context.session_age_reason).text.trim() : "";
+
+  const candidates: string[] = [];
+  if (fullDetail) {
+    candidates.push("\u25b2 Session aging (" + fullDetail + ") - " + action);
+    if (pairDetail && pairDetail !== fullDetail) {
+      candidates.push("\u25b2 Session aging (" + pairDetail + ") - " + action);
+    }
+    candidates.push("\u25b2 Session aging (" + (pairDetail || fullDetail) + ") - /handoff");
+    if (primaryDetail) {
+      candidates.push("\u25b2 Aging (" + primaryDetail + ") - /handoff");
+    }
+  } else {
+    if (reason) {
+      candidates.push("\u25b2 " + reason);
+    }
+    candidates.push("\u25b2 Session aging - " + action);
+  }
+  candidates.push("\u25b2 Aging - /handoff");
+
+  const text = candidates.find((cand) => cand.length <= maxCols)
+    ?? candidates[candidates.length - 1]!;
+  return [{
+    text,
+    color: severity === "critical" ? "error" : "warning",
+    ...(severity === "critical" ? { bold: true } : {}),
+  }];
 }
 
 /** Compact attention-zone badge for a category row (e.g. "P", "P·V·R", "V▲"). */
@@ -2729,22 +3201,51 @@ function contextCategoryRow(category: ContextCategory, rotLevel: SessionContext[
  * The heading states live token usage and rot score even while folded. Expanded,
  * it renders the 6 top-level categories with locked right-aligned columns (each
  * toggleable to show its top 8 items + overflow), Valley Drift / compact actions,
- * and spacious summary + 3-zone Attention Map note lines.
+ * and spacious summary (`Turn <post>/<total> (c<N>)` after compaction), 3-zone
+ * Attention Map, and adaptive amber/red session-age advisory note lines.
  */
 function contextGroup(context: SessionContext, options: PaneOptions): Group {
   const state = groupState(context.state);
+  const ageSeverity = context.session_age_severity;
+  const ageBadge: Slot | null = ageSeverity === "warn" || ageSeverity === "critical"
+    ? {
+        text: ageSeverity === "critical" ? "\u25b2 age!" : "\u25b2 aging",
+        color: ageSeverity === "critical" ? "error" : "warning",
+        ...(ageSeverity === "critical" ? { bold: true } : {}),
+      }
+    : null;
   if (state !== "ready") {
+    if (state === "empty" && ageBadge !== null) {
+      const group = sectionGroup("context", [], state, [ageBadge], options);
+      const ageNote = buildSessionAgeNote(context, options.width);
+      if (ageNote) {
+        group.notes = [ageNote];
+        group.wrapNotes = true;
+      }
+      group.attention = true;
+      return group;
+    }
     return sectionGroup("context", [], state, [], options);
   }
   const summarySlots: Slot[] = [];
+  if (ageBadge !== null) {
+    // Most-important-first: fitSlots cuts from the end, so placing the age badge
+    // first keeps it visible even on narrow folded panes (<75 cols).
+    summarySlots.push(ageBadge);
+  }
   const approx = context.tokens_exact ? "" : "~";
   if (context.active_tokens !== null) {
+    if (summarySlots.length > 0) {
+      summarySlots.push({ text: "  \u00b7  ", dim: true });
+    }
     const active = approx + formatContextTokens(context.active_tokens);
     const usage = context.window_size !== null && context.window_size > 0
       ? active + " / " + formatContextTokens(context.window_size)
         + (context.used_percent !== null ? " (" + context.used_percent + "%)" : "")
       : active + " tok";
     summarySlots.push({ text: usage });
+  }
+  if (summarySlots.length > 0) {
     summarySlots.push({ text: "  \u00b7  ", dim: true });
   }
   const zoneTone = contextZoneTone(context);
@@ -2870,7 +3371,6 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
     { text: " ZONE", width: CTX_ZONE_COLUMN, align: "right" },
   ];
 
-  const { primacy, valley, recency } = context.zones;
   const nextNote = context.next_zone
     ? (context.turns_to_next !== null && context.turns_to_next !== undefined && context.turns_to_next >= 1
       ? " \u00b7 next " + context.next_zone + " in ~" + context.turns_to_next
@@ -2882,79 +3382,19 @@ function contextGroup(context: SessionContext, options: PaneOptions): Group {
   const summaryNote: Slot[] = [{
     text: "Overhead ~" + formatContextTokens(context.overhead_tokens) + " ("
       + context.overhead_percent + "% ctx) \u00b7 Chat & Tools ~"
-      + formatContextTokens(context.chat_tokens) + " (" + context.chat_percent + "%) \u00b7 Turn "
-      + context.turns
-      + (context.compactions > 0
-        ? " \u00b7 " + context.compactions + " compact" + (context.compactions === 1 ? "" : "s")
-        : "")
+      + formatContextTokens(context.chat_tokens) + " (" + context.chat_percent + "%) \u00b7 "
+      + formatContextTurns(context)
       + nextNote,
     dim: true,
   }];
-  const valleyColor: Slot["color"] = context.drifted.length > 0 || zoneTone !== "success"
-    ? (zoneTone === "success" ? rotTone(context.rot_level) : zoneTone) : "subtle";
-  const paneWidth = options.width ?? 76;
-  const barCells = Math.max(12, Math.min(72, paneWidth - 10));
-  const pCells = Math.max(3, Math.round(barCells * 0.2));
-  const rCells = Math.max(3, Math.round(barCells * 0.2));
-  const vCells = Math.max(6, barCells - pCells - rCells);
-  const fillZone = (cells: number, ch: string, tag: string): string => {
-    if (!tag || tag.length >= cells) return ch.repeat(cells);
-    const left = Math.floor((cells - tag.length) / 2);
-    const right = cells - tag.length - left;
-    return ch.repeat(left) + tag + ch.repeat(right);
-  };
-  const vTag = context.rot_zone
-    ? " " + context.rot_zone + " \u00b7 " + formatContextTokens(valley.tokens) + " "
-    : " " + formatContextTokens(valley.tokens) + " ";
-  const compactHdr = paneWidth < 70;
-  const attentionHeader: Slot[] = compactHdr
-    ? [
-      { text: "\u25cf Primacy", color: "success" },
-      { text: " \u00b7 ", dim: true },
-      { text: "Valley (rot)", color: valleyColor },
-      { text: " \u00b7 ", dim: true },
-      { text: "Recency \u25cf", color: "success" },
-    ]
-    : [
-      { text: "\u25cf Primacy 0-20%", color: "success" },
-      { text: "   \u00b7   ", dim: true },
-      { text: "Valley 20-80% (rot)", color: valleyColor },
-      { text: "   \u00b7   ", dim: true },
-      { text: "Recency 80-100% \u25cf", color: "success" },
-    ];
-  const attentionBar: Slot[] = [
-    { text: "\u2503", dim: true },
-    { text: fillZone(pCells, "\u2588", " CORE "), color: "success" },
-    { text: "\u2502", dim: true },
-    { text: fillZone(vCells, context.drifted.length > 0 ? "\u2593" : "\u2592", vTag), color: valleyColor },
-    { text: "\u2502", dim: true },
-    { text: fillZone(rCells, "\u2588", " NOW "), color: "success" },
-    { text: "\u2503", dim: true },
-  ];
-  const driftParts: string[] = [];
-  if (valley.drifted_rules > 0) {
-    driftParts.push(valley.drifted_rules + " rule" + (valley.drifted_rules === 1 ? "" : "s"));
-  }
-  if (valley.drifted_skills > 0) {
-    driftParts.push(valley.drifted_skills + " skill" + (valley.drifted_skills === 1 ? "" : "s"));
-  }
-  if (valley.drifted_hooks > 0) {
-    driftParts.push(valley.drifted_hooks + " hook" + (valley.drifted_hooks === 1 ? "" : "s"));
-  }
-  const valleyPlain = driftParts.length > 0
-    ? driftParts.join(", ") + " drifted in Valley"
-    : "no guidance drift in Valley";
-  const attentionSummary: Slot[] = [{
-    text: "Primacy ~" + formatContextTokens(primacy.tokens) + " (" + primacy.percent + "%)"
-      + " \u00b7 Valley ~" + formatContextTokens(valley.tokens) + " (" + valley.percent + "%, "
-      + valleyPlain + ")"
-      + " \u00b7 Recency ~" + formatContextTokens(recency.tokens) + " (" + recency.percent + "%)",
-    dim: true,
-  }];
-  group.notes = [summaryNote, attentionHeader, attentionBar, attentionSummary];
+  const ribbon = buildAttentionRibbon(context, options.width);
+  const ageNote = buildSessionAgeNote(context, options.width);
+  group.notes = ageNote
+    ? [summaryNote, ribbon.headerRow, ribbon.barRow, ribbon.footerRow, ageNote]
+    : [summaryNote, ribbon.headerRow, ribbon.barRow, ribbon.footerRow];
   group.wrapNotes = true;
   group.observed = context.categories.length;
-  group.attention = zoneTone !== "success" || highFill;
+  group.attention = zoneTone !== "success" || highFill || ageNote !== null;
   return group;
 }
 
@@ -3033,6 +3473,24 @@ export function actionableWarnings(snapshot: Snapshot): ActionableWarning[] {
         action_kind: "compact",
         action_label: "/compact",
         action_prompt: "/compact",
+      });
+    }
+  }
+  if (context.state === "ready" || context.state === "empty") {
+    const ageSeverity = context.session_age_severity;
+    if (ageSeverity === "warn" || ageSeverity === "critical") {
+      const reason = context.session_age_reason?.trim() ?? "";
+      alerts.push({
+        id: "context:age",
+        source: "Context",
+        level: ageSeverity === "critical" ? "error" : "warning",
+        title: ageSeverity === "critical"
+          ? "Session aging (critical)"
+          : "Session aging",
+        detail: reason || "Start a fresh session via /handoff to keep responses crisp",
+        action_kind: "handoff",
+        action_label: "/handoff",
+        action_prompt: "/handoff",
       });
     }
   }

@@ -2,9 +2,13 @@
 """Session Context reader: realtime breakdown of what sits in active context.
 
 Reads strictly read-only from the active session's transcript (Claude Code
-JSONL + statusline payload, or OpenCode SQLite + config + optional Antigravity
-transcript), resets at the most recent compaction boundary, and maps every
-component onto the three LLM attention zones (Liu et al., Lost in the Middle):
+JSONL + statusline payload, OpenCode SQLite + config + optional Antigravity
+transcript, or Codex rollout JSONL), resets active attention scoring at the
+most recent compaction boundary while preserving lifetime `total_turns`,
+`compactions`, `transcript_bytes`, and `session_age_severity` /
+`session_age_reason` advisories (via bounded tail reads plus streaming prefix
+scans on large JSONL transcripts), and maps every component onto the three LLM
+attention zones (Liu et al., Lost in the Middle):
 
 - Primacy (0-20%): high-attention prefix (system prompt, startup instructions).
 - Valley  (20-80%): low-attention trough where mid-session rules, skills, and
@@ -33,13 +37,14 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 if __package__ in (None, ""):
     import plugin_root  # noqa: F401
 
+from readers.codex_usage import rollout_files
 from readers.jobs import short_path
-from readers.runtime import cut, printable, read_bounded_json
+from readers.runtime import cut, printable, read_bounded_json, write_private_json
 from readers.session import SESSION_PLACEHOLDER, payload_path
 from readers.session_usage import SESSION_ID
 
@@ -81,6 +86,14 @@ ROT_WARN_THRESHOLD = 30
 ROT_ERROR_THRESHOLD = 60
 HIGH_FILL_WARN_PCT = 80
 
+# Session transcript-age advisory thresholds.
+SESSION_AGE_WARN_COMPACTIONS = 8
+SESSION_AGE_CRIT_COMPACTIONS = 12
+SESSION_AGE_WARN_TURNS = 100
+SESSION_AGE_CRIT_TURNS = 150
+SESSION_AGE_WARN_BYTES = 25 * 1024 * 1024
+SESSION_AGE_CRIT_BYTES = 50 * 1024 * 1024
+
 # Session IDs that represent an unset or placeholder identity and must never match another session.
 _PLACEHOLDER_SESSION_IDS = frozenset({
     "",
@@ -114,16 +127,187 @@ _SKILL_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _HOOK_TAG_RE = re.compile(
-    r"<(context-autoload|system-update|user-btw|session-relay-message|system-reminder)\b",
+    r"<(context-autoload|system-update|user-btw|session-relay-[a-z0-9_-]*|shared-guard-[a-z0-9_-]*|system-reminder)\b",
+    re.IGNORECASE,
+)
+_SYNTHETIC_USER_TAG_RE = re.compile(
+    r"^\s*<(?:task-notification|local-command-caveat|local-command-stdout|command-name)\b",
     re.IGNORECASE,
 )
 _COMPACT_MARKER_RE = re.compile(r"\[COMPACT:DONE\]|<CONTEXT_SUMMARY>", re.IGNORECASE)
 _JSONC_COMMENT_RE = re.compile(r"(?m)^\s*//.*$")
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
-# Incremental parse cache keyed by (path_str, inode, mtime_ns, size).
-_PARSE_CACHE: dict[str, tuple[int, int, int, dict[str, Any]]] = {}
+# L1 in-process incremental parse cache keyed by (harness, path_str, st_ino, st_mtime_ns, st_size, max_bytes).
+_PARSE_CACHE: dict[tuple[str, str, int, int, int, int], dict[str, Any]] = {}
 _CACHE_MAX_ENTRIES = 16
+
+# L2 cross-process disk prefix-scan checkpoint cache for large truncated transcripts.
+_PREFIX_CACHE_VERSION = 2
+_PREFIX_CACHE_MAX_BYTES = 256 * 1024
+_PREFIX_CACHE_MAX_ENTRIES = 64
+_PREFIX_SIG_HEAD_BYTES = 256
+_PREFIX_SIG_TAIL_BYTES = 64
+
+
+def _prefix_cache_path(home: Path | None = None) -> Path:
+    """Resolve the atomic prefix-checkpoint cache file path, honoring test isolation."""
+    env_override = os.environ.get("LLM_FLEET_PREFIX_CACHE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    default_home = Path.home()
+    if home is not None and home != default_home:
+        try:
+            same_home = home.expanduser().resolve() == default_home.resolve()
+        except OSError:
+            same_home = False
+        if not same_home:
+            return home / ".cache" / "llm-fleet" / "prefix-cache.json"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        return Path(xdg_cache).expanduser() / "llm-fleet" / "prefix-cache.json"
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "llm-fleet" / "prefix-cache.json"
+    return default_home / ".cache" / "llm-fleet" / "prefix-cache.json"
+
+
+def _prefix_signatures(path: Path, offset: int) -> tuple[str, str] | None:
+    """Compute compact head + boundary digests for `[0, offset)` to verify append-only continuity."""
+    if offset <= 0:
+        return None
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(min(_PREFIX_SIG_HEAD_BYTES, offset))
+            tail_start = max(0, offset - _PREFIX_SIG_TAIL_BYTES)
+            fh.seek(tail_start)
+            tail = fh.read(offset - tail_start)
+    except OSError:
+        return None
+    if len(head) < min(_PREFIX_SIG_HEAD_BYTES, offset) or len(tail) < (offset - tail_start):
+        return None
+    return (
+        hashlib.sha256(head).hexdigest()[:16],
+        hashlib.sha256(tail).hexdigest()[:16],
+    )
+
+
+def _prefix_cache_key(harness: str, transcript_path: Path) -> str:
+    try:
+        resolved = str(transcript_path.resolve())
+    except OSError:
+        resolved = str(transcript_path)
+    return f"{harness}:{resolved}"
+
+
+def _load_prefix_checkpoint(
+    harness: str,
+    transcript_path: Path,
+    read_st: os.stat_result,
+    prefix_end: int,
+    *,
+    home: Path | None = None,
+) -> dict[str, Any] | None:
+    """Load a verified L2 disk prefix checkpoint for `[0, cached_offset)` when valid."""
+    if prefix_end <= 0:
+        return None
+    cache_path = _prefix_cache_path(home)
+    doc = read_bounded_json(cache_path, _PREFIX_CACHE_MAX_BYTES)
+    if not isinstance(doc, dict) or doc.get("v") != _PREFIX_CACHE_VERSION:
+        return None
+    entries = doc.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    entry = entries.get(_prefix_cache_key(harness, transcript_path))
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("v") != _PREFIX_CACHE_VERSION:
+        return None
+    cached_ino = _safe_int(entry.get("ino"))
+    cached_dev = _safe_int(entry.get("dev"))
+    cached_offset = _safe_int(entry.get("prefix_end"))
+    if cached_ino is None or cached_dev is None or cached_offset is None:
+        return None
+    if cached_ino != int(read_st.st_ino) or cached_dev != int(read_st.st_dev):
+        return None
+    if cached_offset <= 0 or cached_offset > prefix_end:
+        return None
+    sigs = _prefix_signatures(transcript_path, cached_offset)
+    if sigs is None:
+        return None
+    if entry.get("head_sig") != sigs[0] or entry.get("tail_sig") != sigs[1]:
+        return None
+    return entry
+
+
+def _save_prefix_checkpoint(
+    harness: str,
+    transcript_path: Path,
+    read_st: os.stat_result,
+    prefix_end: int,
+    payload: Mapping[str, Any],
+    *,
+    home: Path | None = None,
+) -> None:
+    """Persist an L2 prefix-scan checkpoint atomically; fail silently if cache is unwritable."""
+    if prefix_end <= 0:
+        return
+    sigs = _prefix_signatures(transcript_path, prefix_end)
+    if sigs is None:
+        return
+    cache_path = _prefix_cache_path(home)
+    existing = read_bounded_json(cache_path, _PREFIX_CACHE_MAX_BYTES)
+    entries: dict[str, Any] = {}
+    if isinstance(existing, dict) and existing.get("v") == _PREFIX_CACHE_VERSION:
+        raw_entries = existing.get("entries")
+        if isinstance(raw_entries, dict):
+            entries = dict(raw_entries)
+    key = _prefix_cache_key(harness, transcript_path)
+    entries[key] = {
+        "v": _PREFIX_CACHE_VERSION,
+        "ino": int(read_st.st_ino),
+        "dev": int(read_st.st_dev),
+        "prefix_end": int(prefix_end),
+        "head_sig": sigs[0],
+        "tail_sig": sigs[1],
+        "updated_at": int(time.time()),
+        **dict(payload),
+    }
+    if len(entries) > _PREFIX_CACHE_MAX_ENTRIES:
+        ordered = sorted(
+            entries.items(),
+            key=lambda kv: _safe_int(kv[1].get("updated_at")) or 0 if isinstance(kv[1], dict) else 0,
+            reverse=True,
+        )
+        entries = dict(ordered[:_PREFIX_CACHE_MAX_ENTRIES])
+    try:
+        write_private_json(cache_path, {"v": _PREFIX_CACHE_VERSION, "entries": entries})
+    except OSError:
+        return
+
+
+def _cache_lookup(
+    harness: str,
+    transcript_path: Path,
+    st: os.stat_result,
+    max_bytes: int,
+) -> dict[str, Any] | None:
+    key = (harness, str(transcript_path), st.st_ino, st.st_mtime_ns, st.st_size, max_bytes)
+    return _PARSE_CACHE.get(key)
+
+
+def _cache_store(
+    harness: str,
+    transcript_path: Path,
+    st: os.stat_result,
+    max_bytes: int,
+    parsed: dict[str, Any],
+) -> None:
+    if len(_PARSE_CACHE) >= _CACHE_MAX_ENTRIES:
+        _PARSE_CACHE.clear()
+    key = (harness, str(transcript_path), st.st_ino, st.st_mtime_ns, st.st_size, max_bytes)
+    _PARSE_CACHE[key] = parsed
 
 
 def _home_path(home: Path | None) -> Path:
@@ -391,14 +575,148 @@ def _stat_bytes(path: Path) -> int:
         return 0
 
 
+def _format_transcript_size(num_bytes: int) -> str:
+    """Format a byte count concisely (e.g. '36 MB', '1.5 MB', '512 KB', '400 B')."""
+    if num_bytes >= 1024 * 1024:
+        mb = num_bytes / (1024 * 1024)
+        return f"{round(mb)} MB" if mb >= 10 else f"{mb:.1f} MB"
+    if num_bytes >= 1024:
+        return f"{round(num_bytes / 1024)} KB"
+    return f"{num_bytes} B"
+
+
+def classify_session_age(
+    compactions: int,
+    total_turns: int,
+    transcript_bytes: int,
+) -> tuple[str, str]:
+    """Classify session transcript age into ('ok' | 'warn' | 'critical', reason)."""
+    comps = max(0, int(compactions))
+    turns_total = max(0, int(total_turns))
+    size_bytes = max(0, int(transcript_bytes))
+
+    if (
+        comps >= SESSION_AGE_CRIT_COMPACTIONS
+        or turns_total >= SESSION_AGE_CRIT_TURNS
+        or size_bytes >= SESSION_AGE_CRIT_BYTES
+    ):
+        severity = "critical"
+    elif (
+        comps >= SESSION_AGE_WARN_COMPACTIONS
+        or turns_total >= SESSION_AGE_WARN_TURNS
+        or size_bytes >= SESSION_AGE_WARN_BYTES
+    ):
+        severity = "warn"
+    else:
+        return "ok", ""
+
+    parts: list[str] = []
+    if comps > 0:
+        parts.append(f"{comps} compaction" + ("" if comps == 1 else "s"))
+    if turns_total > 0:
+        parts.append(f"{turns_total} turn" + ("" if turns_total == 1 else "s"))
+    if size_bytes > 0:
+        parts.append(_format_transcript_size(size_bytes))
+    suffix = (
+        "recommend /handoff + new session"
+        if severity == "critical"
+        else "consider /handoff + new session"
+    )
+    sep = " \u00b7 "
+    return severity, f"{sep.join(parts)} - {suffix}"
+
+
+def _read_tail_window(path: Path, max_bytes: int) -> tuple[bytes, int, os.stat_result]:
+    """Read up to the last `max_bytes` of a JSONL file from a single fstat snapshot.
+
+    Returns `(tail_bytes, prefix_end, stat_result)` where `prefix_end` is the exact
+    byte offset at which `tail_bytes` starts (0 when not truncated). Any line
+    straddling `file_size - max_bytes` belongs to `[0, prefix_end)` so a streaming
+    prefix scan counts every record exactly once.
+    """
+    with path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        file_size = max(0, int(st.st_size))
+        if file_size > max_bytes:
+            seek_pos = file_size - max_bytes
+            fh.seek(seek_pos)
+            raw = fh.read(max_bytes)
+            nl_idx = raw.find(b"\n")
+            if nl_idx >= 0:
+                return raw[nl_idx + 1:], seek_pos + nl_idx + 1, st
+            return b"", file_size, st
+        return fh.read(file_size), 0, st
+
+
+def _scan_jsonl_prefix(
+    path: Path,
+    prefix_end: int,
+    *,
+    hint_tokens: tuple[bytes, ...],
+    classify_record: Callable[[dict[str, Any]], tuple[int, int]],
+    case_insensitive: bool = False,
+    start_offset: int = 0,
+    initial_counts: tuple[int, int, int] = (0, 0, 0),
+) -> tuple[int, int, int, int, tuple[int, int, int]]:
+    """Stream lines in `[start_offset, prefix_end)` to count `(total_turns, compactions, post_compact_turns)`.
+
+    Also returns `(checkpoint_offset, checkpoint_counts)` advanced only at
+    complete `\\n`-terminated line boundaries so checkpoints never land mid-record.
+    """
+    turns, compactions, post_compact_turns = initial_counts
+    ckpt_offset = start_offset
+    ckpt_counts = initial_counts
+    if prefix_end <= 0 or start_offset >= prefix_end:
+        return turns, compactions, post_compact_turns, ckpt_offset, ckpt_counts
+    with path.open("rb") as fh:
+        if start_offset > 0:
+            fh.seek(start_offset)
+        while fh.tell() < prefix_end:
+            line = fh.readline(prefix_end - fh.tell())
+            if not line:
+                break
+            complete_line = line.endswith(b"\n")
+            haystack = line.upper() if case_insensitive else line
+            if any(tok in haystack for tok in hint_tokens):
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict):
+                    add_turns, add_compactions = classify_record(obj)
+                    if add_compactions:
+                        compactions += add_compactions
+                        post_compact_turns = 0
+                    if add_turns:
+                        turns += add_turns
+                        post_compact_turns += add_turns
+            if complete_line:
+                ckpt_offset = fh.tell()
+                ckpt_counts = (turns, compactions, post_compact_turns)
+    return turns, compactions, post_compact_turns, ckpt_offset, ckpt_counts
+
+
 def _empty_result(
     *,
     state: str = STATE_EMPTY,
     harness: str = "claude",
     reason: str | None = None,
     session_id: str = "",
+    turns: int = 0,
+    total_turns: int | None = None,
+    compactions: int = 0,
+    transcript_bytes: int = 0,
+    just_compacted: bool = False,
+    pre_compact_tokens: int = 0,
 ) -> dict[str, Any]:
     errors = [{"source": "context", "reason": reason}] if (state == STATE_FAILED and reason) else []
+    safe_turns = max(0, int(turns))
+    safe_total_turns = max(safe_turns, int(total_turns)) if total_turns is not None else safe_turns
+    safe_compactions = max(0, int(compactions))
+    safe_transcript_bytes = max(0, int(transcript_bytes))
+    age_severity, age_reason = classify_session_age(
+        safe_compactions, safe_total_turns, safe_transcript_bytes
+    )
     return {
         "state": state,
         "harness": harness,
@@ -407,8 +725,12 @@ def _empty_result(
         "window_size": None,
         "used_percent": None,
         "tokens_exact": False,
-        "turns": 0,
-        "compactions": 0,
+        "turns": safe_turns,
+        "total_turns": safe_total_turns,
+        "compactions": safe_compactions,
+        "transcript_bytes": safe_transcript_bytes,
+        "session_age_severity": age_severity,
+        "session_age_reason": age_reason,
         "overhead_tokens": 0,
         "overhead_percent": 0,
         "chat_tokens": 0,
@@ -426,8 +748,8 @@ def _empty_result(
         "turns_to_next": None,
         "cache_hit_pct": None,
         "warm": None,
-        "just_compacted": False,
-        "pre_compact_tokens": 0,
+        "just_compacted": bool(just_compacted),
+        "pre_compact_tokens": max(0, int(pre_compact_tokens)) if just_compacted else 0,
         "zones": {
             "primacy": {"tokens": 0, "percent": 0, "items": 0, "codes": []},
             "valley": {
@@ -467,7 +789,9 @@ def summarize_context(
     active_tokens: int | None = None,
     window_size: int | None = None,
     turns: int = 0,
+    total_turns: int | None = None,
     compactions: int = 0,
+    transcript_bytes: int = 0,
     skill_index_count: int = 0,
     home: Path | None = None,
     primacy_tokens: int | None = None,
@@ -490,7 +814,17 @@ def summarize_context(
     """
     valid = [e for e in events if isinstance(e, Mapping) and int(e.get("bytes") or 0) > 0]
     if not valid and not active_tokens:
-        return _empty_result(state=STATE_EMPTY, harness=harness, session_id=session_id)
+        return _empty_result(
+            state=STATE_EMPTY,
+            harness=harness,
+            session_id=session_id,
+            turns=turns,
+            total_turns=total_turns,
+            compactions=compactions,
+            transcript_bytes=transcript_bytes,
+            just_compacted=just_compacted,
+            pre_compact_tokens=pre_compact_tokens,
+        )
 
     total_bytes = sum(int(e["bytes"]) for e in valid)
     tokens_exact = active_tokens is not None and active_tokens > 0
@@ -775,6 +1109,19 @@ def summarize_context(
             out["drifted_hooks"] = drifted_hooks
         return out
 
+    resolved_turns = max(0, int(turns))
+    resolved_total_turns = max(
+        resolved_turns,
+        int(total_turns) if (total_turns is not None and not isinstance(total_turns, bool)) else resolved_turns,
+    )
+    resolved_compactions = max(0, int(compactions))
+    resolved_transcript_bytes = max(0, int(transcript_bytes)) if transcript_bytes else 0
+    session_age_severity, session_age_reason = classify_session_age(
+        resolved_compactions,
+        resolved_total_turns,
+        resolved_transcript_bytes,
+    )
+
     return {
         "state": STATE_READY,
         "harness": harness,
@@ -783,8 +1130,12 @@ def summarize_context(
         "window_size": window_size,
         "used_percent": used_percent,
         "tokens_exact": tokens_exact,
-        "turns": turns,
-        "compactions": compactions,
+        "turns": resolved_turns,
+        "total_turns": resolved_total_turns,
+        "compactions": resolved_compactions,
+        "transcript_bytes": resolved_transcript_bytes,
+        "session_age_severity": session_age_severity,
+        "session_age_reason": session_age_reason,
         "overhead_tokens": overhead_tokens,
         "overhead_percent": overhead_pct,
         "chat_tokens": chat_tokens,
@@ -930,6 +1281,49 @@ def _find_claude_transcript(
     return (newest[1] if newest else None), meta, discovery_error
 
 
+def _is_claude_user_turn(rec: Mapping[str, Any]) -> bool:
+    """Return True when a Claude JSONL record represents a real user prompt turn.
+
+    Excludes compaction summaries (`isCompactSummary`), metadata/system injections
+    (`isMeta`), hook/synthetic XML-tagged messages (`<task-notification>`,
+    `<session-relay-*>`, `<shared-guard-*>`, `<context-autoload>`, etc.), and
+    tool-result-only user records.
+    """
+    if str(rec.get("type") or "") != "user":
+        return False
+    if rec.get("isCompactSummary") is True or rec.get("isMeta") is True:
+        return False
+    msg = rec.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else rec.get("content")
+    if isinstance(content, str):
+        stripped = content.strip()
+        if not stripped:
+            return False
+        if _HOOK_TAG_RE.search(stripped) or _SYNTHETIC_USER_TAG_RE.match(stripped):
+            return False
+        return True
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if str(block.get("type") or "") == "text":
+                txt = str(block.get("text") or "").strip()
+                if txt and not _HOOK_TAG_RE.search(txt) and not _SYNTHETIC_USER_TAG_RE.match(txt):
+                    return True
+    return False
+
+
+def _classify_claude_record(rec: Mapping[str, Any]) -> tuple[int, int]:
+    """Return `(user_turns, compactions)` contributed by one Claude JSONL record."""
+    rtype = str(rec.get("type") or "")
+    sub = str(rec.get("subtype") or "")
+    if rtype == "system" and sub in ("compact_boundary", "microcompact_boundary"):
+        return 0, 1
+    if _is_claude_user_turn(rec):
+        return 1, 0
+    return 0, 0
+
+
 def _parse_claude_jsonl(
     transcript_path: Path,
     *,
@@ -939,23 +1333,50 @@ def _parse_claude_jsonl(
     try:
         st = transcript_path.stat()
     except OSError as exc:
-        return {"events": [], "turns": 0, "compactions": 0, "active_tokens": None, "skill_index_count": 0, "error": f"cannot stat transcript: {exc}"}
+        return {"events": [], "turns": 0, "total_turns": 0, "compactions": 0, "transcript_bytes": 0, "active_tokens": None, "skill_index_count": 0, "error": f"cannot stat transcript: {exc}"}
 
-    cache_key = str(transcript_path)
-    cached = _PARSE_CACHE.get(cache_key)
-    if cached and cached[0] == st.st_ino and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
-        return cached[3]
+    max_bytes = MAX_TRANSCRIPT_BYTES
+    cached = _cache_lookup("claude", transcript_path, st, max_bytes)
+    if cached is not None:
+        return cached
 
     try:
-        with transcript_path.open("rb") as fh:
-            truncated = st.st_size > MAX_TRANSCRIPT_BYTES
-            if truncated:
-                fh.seek(st.st_size - MAX_TRANSCRIPT_BYTES)
-            raw_bytes = fh.read(MAX_TRANSCRIPT_BYTES)
-            if truncated and b"\n" in raw_bytes:
-                raw_bytes = raw_bytes.split(b"\n", 1)[1]
+        raw_bytes, prefix_end, read_st = _read_tail_window(transcript_path, max_bytes)
+        file_size = max(0, int(read_st.st_size))
+        ckpt = _load_prefix_checkpoint("claude", transcript_path, read_st, prefix_end, home=home)
+        if ckpt is not None:
+            start_offset = int(ckpt["prefix_end"])
+            initial_counts = (
+                int(ckpt.get("total_turns") or 0),
+                int(ckpt.get("compactions") or 0),
+                int(ckpt.get("prefix_post_turns") or 0),
+            )
+        else:
+            start_offset = 0
+            initial_counts = (0, 0, 0)
+        prefix_turns, prefix_compactions, prefix_post_turns, ckpt_offset, ckpt_counts = _scan_jsonl_prefix(
+            transcript_path,
+            prefix_end,
+            hint_tokens=(b"compact_boundary", b'"user"'),
+            classify_record=_classify_claude_record,
+            start_offset=start_offset,
+            initial_counts=initial_counts,
+        )
+        if ckpt_offset > 0 and (ckpt is None or start_offset < ckpt_offset):
+            _save_prefix_checkpoint(
+                "claude",
+                transcript_path,
+                read_st,
+                ckpt_offset,
+                {
+                    "total_turns": ckpt_counts[0],
+                    "compactions": ckpt_counts[1],
+                    "prefix_post_turns": ckpt_counts[2],
+                },
+                home=home,
+            )
     except OSError as exc:
-        return {"events": [], "turns": 0, "compactions": 0, "active_tokens": None, "skill_index_count": 0, "error": f"cannot read transcript: {exc}"}
+        return {"events": [], "turns": 0, "total_turns": 0, "compactions": 0, "transcript_bytes": 0, "active_tokens": None, "skill_index_count": 0, "error": f"cannot read transcript: {exc}"}
 
     records: list[dict[str, Any]] = []
     for line in raw_bytes.splitlines():
@@ -970,7 +1391,8 @@ def _parse_claude_jsonl(
 
     # Locate the last compaction boundary so only active post-compact context is scored.
     last_compact_idx = -1
-    compactions = 0
+    tail_compactions = 0
+    tail_total_turns = 0
     running_usage = 0
     pre_compact_usage = 0
     for idx, rec in enumerate(records):
@@ -978,7 +1400,7 @@ def _parse_claude_jsonl(
         sub = str(rec.get("subtype") or "")
         if rtype == "system" and sub in ("compact_boundary", "microcompact_boundary"):
             last_compact_idx = idx
-            compactions += 1
+            tail_compactions += 1
             meta_compact = rec.get("compactMetadata")
             meta_pre = (
                 _safe_int(meta_compact.get("preTokens"))
@@ -995,11 +1417,15 @@ def _parse_claude_jsonl(
                 cc = _safe_int(usage.get("cache_creation_input_tokens")) or 0
                 if inp + cr + cc > 0:
                     running_usage = inp + cr + cc
+        elif _is_claude_user_turn(rec):
+            tail_total_turns += 1
+
+    compactions = prefix_compactions + tail_compactions
 
     active_records = records[last_compact_idx + 1:] if last_compact_idx >= 0 else records
     events: list[dict[str, Any]] = []
     tool_id_info: dict[str, tuple[str, str]] = {}  # tool_use_id -> (tool_name, target_path_or_skill)
-    turns = 0
+    turns = prefix_post_turns if last_compact_idx < 0 else 0
     latest_tokens: int | None = None
     latest_cache_hit_pct: int | None = None
     latest_usage_ts: float | None = None
@@ -1100,34 +1526,59 @@ def _parse_claude_jsonl(
                     "item_key": f"system:{atype}",
                 })
         elif rtype == "user":
+            is_user_turn = _is_claude_user_turn(rec)
             msg = rec.get("message")
             content = msg.get("content") if isinstance(msg, dict) else rec.get("content")
             if isinstance(content, str):
-                turns += 1
-                m = _HOOK_TAG_RE.search(content)
-                if m:
-                    tag = m.group(1)
-                    events.append({
-                        "category": "hooks",
-                        "name": f"<{tag}>",
-                        "bytes": max(len(content.encode("utf-8", errors="ignore")), 64),
-                        "turn": turns,
-                        "startup": False,
-                        "guidance": True,
-                        "item_key": f"hooks:<{tag}>:{turns}",
-                    })
-                else:
-                    events.append({
-                        "category": "chat",
-                        "name": "User messages",
-                        "bytes": max(len(content.encode("utf-8", errors="ignore")), 32),
-                        "turn": turns,
-                        "startup": False,
-                        "guidance": False,
-                        "item_key": "chat:user_turns",
-                    })
+                if is_user_turn:
+                    turns += 1
+                if content.strip():
+                    content_bytes = len(content.encode("utf-8", errors="ignore"))
+                    if rec.get("isCompactSummary") is True:
+                        events.append({
+                            "category": "system",
+                            "name": "Compaction summary",
+                            "bytes": max(content_bytes, 64),
+                            "turn": 0,
+                            "startup": True,
+                            "guidance": False,
+                            "item_key": "system:compact_summary",
+                        })
+                    else:
+                        m = _HOOK_TAG_RE.search(content)
+                        if m:
+                            tag = m.group(1)
+                            events.append({
+                                "category": "hooks",
+                                "name": f"<{tag}>",
+                                "bytes": max(content_bytes, 64),
+                                "turn": turns,
+                                "startup": False,
+                                "guidance": True,
+                                "item_key": f"hooks:<{tag}>:{turns}",
+                            })
+                        elif rec.get("isMeta") is True or _SYNTHETIC_USER_TAG_RE.match(content):
+                            events.append({
+                                "category": "chat",
+                                "name": "Meta & system notes",
+                                "bytes": max(content_bytes, 32),
+                                "turn": turns,
+                                "startup": False,
+                                "guidance": False,
+                                "item_key": "chat:synthetic_user",
+                            })
+                        else:
+                            events.append({
+                                "category": "chat",
+                                "name": "User messages",
+                                "bytes": max(content_bytes, 32),
+                                "turn": turns,
+                                "startup": False,
+                                "guidance": False,
+                                "item_key": "chat:user_turns",
+                            })
             elif isinstance(content, list):
-                has_user_text = False
+                user_turn_num = turns + 1 if is_user_turn else turns
                 for block in content:
                     if not isinstance(block, dict):
                         continue
@@ -1183,30 +1634,52 @@ def _parse_claude_jsonl(
                             })
                     elif btype == "text":
                         txt = str(block.get("text") or "")
-                        m = _HOOK_TAG_RE.search(txt)
-                        if m:
-                            tag = m.group(1)
-                            events.append({
-                                "category": "hooks",
-                                "name": f"<{tag}>",
-                                "bytes": max(len(txt.encode("utf-8", errors="ignore")), 64),
-                                "turn": turns,
-                                "startup": False,
-                                "guidance": True,
-                                "item_key": f"hooks:<{tag}>:{turns}",
-                            })
-                        elif txt.strip():
-                            has_user_text = True
-                            events.append({
-                                "category": "chat",
-                                "name": "User messages",
-                                "bytes": max(len(txt.encode("utf-8", errors="ignore")), 32),
-                                "turn": turns + 1,
-                                "startup": False,
-                                "guidance": False,
-                                "item_key": "chat:user_turns",
-                            })
-                if has_user_text:
+                        if txt.strip():
+                            txt_bytes = len(txt.encode("utf-8", errors="ignore"))
+                            if rec.get("isCompactSummary") is True:
+                                events.append({
+                                    "category": "system",
+                                    "name": "Compaction summary",
+                                    "bytes": max(txt_bytes, 64),
+                                    "turn": 0,
+                                    "startup": True,
+                                    "guidance": False,
+                                    "item_key": "system:compact_summary",
+                                })
+                            else:
+                                m = _HOOK_TAG_RE.search(txt)
+                                if m:
+                                    tag = m.group(1)
+                                    events.append({
+                                        "category": "hooks",
+                                        "name": f"<{tag}>",
+                                        "bytes": max(txt_bytes, 64),
+                                        "turn": turns,
+                                        "startup": False,
+                                        "guidance": True,
+                                        "item_key": f"hooks:<{tag}>:{turns}",
+                                    })
+                                elif rec.get("isMeta") is True or _SYNTHETIC_USER_TAG_RE.match(txt):
+                                    events.append({
+                                        "category": "chat",
+                                        "name": "Meta & system notes",
+                                        "bytes": max(txt_bytes, 32),
+                                        "turn": turns,
+                                        "startup": False,
+                                        "guidance": False,
+                                        "item_key": "chat:synthetic_user",
+                                    })
+                                else:
+                                    events.append({
+                                        "category": "chat",
+                                        "name": "User messages",
+                                        "bytes": max(txt_bytes, 32),
+                                        "turn": user_turn_num,
+                                        "startup": False,
+                                        "guidance": False,
+                                        "item_key": "chat:user_turns",
+                                    })
+                if is_user_turn:
                     turns += 1
         elif rtype == "assistant":
             msg = rec.get("message")
@@ -1262,10 +1735,13 @@ def _parse_claude_jsonl(
                     })
 
     just_compacted = compactions > 0 and latest_tokens is None
+    total_turns = max(turns, prefix_turns + tail_total_turns)
     parsed = {
         "events": events,
         "turns": turns,
+        "total_turns": total_turns,
         "compactions": compactions,
+        "transcript_bytes": file_size,
         "active_tokens": latest_tokens,
         "cache_hit_pct": latest_cache_hit_pct,
         "latest_usage_ts": latest_usage_ts,
@@ -1273,9 +1749,7 @@ def _parse_claude_jsonl(
         "pre_compact_tokens": pre_compact_usage if just_compacted else 0,
         "skill_index_count": skill_index_count,
     }
-    if len(_PARSE_CACHE) >= _CACHE_MAX_ENTRIES:
-        _PARSE_CACHE.clear()
-    _PARSE_CACHE[cache_key] = (st.st_ino, st.st_mtime_ns, st.st_size, parsed)
+    _cache_store("claude", transcript_path, read_st, max_bytes, parsed)
     return parsed
 
 
@@ -1366,7 +1840,9 @@ def read_context(
         active_tokens=active_tokens,
         window_size=window_size,
         turns=parsed["turns"],
+        total_turns=parsed["total_turns"],
         compactions=parsed["compactions"],
+        transcript_bytes=parsed["transcript_bytes"],
         skill_index_count=parsed["skill_index_count"],
         home=home_dir,
         primacy_tokens=primacy_tokens,
@@ -1539,6 +2015,22 @@ def _extract_agy_planner_usage(obj: Mapping[str, Any]) -> tuple[int | None, int 
     return total_u, round((cr or 0) * 100 / total_u)
 
 
+def _is_agy_compaction(rec: Mapping[str, Any]) -> bool:
+    kind_u = str(rec.get("type") or rec.get("stepType") or "").upper()
+    return kind_u in ("USER_INPUT", "COMPACT", "CHECKPOINT") and bool(
+        _COMPACT_MARKER_RE.search(json.dumps(rec, ensure_ascii=False))
+    )
+
+
+def _classify_agy_record(rec: Mapping[str, Any]) -> tuple[int, int]:
+    if _is_agy_compaction(rec):
+        return 0, 1
+    kind_u = str(rec.get("type") or rec.get("stepType") or "").upper()
+    if kind_u == "USER_INPUT":
+        return 1, 0
+    return 0, 0
+
+
 def _parse_agy_transcript_events(
     transcript_path: Path,
     *,
@@ -1548,7 +2040,9 @@ def _parse_agy_transcript_events(
     empty_parsed: dict[str, Any] = {
         "events": [],
         "turns": 0,
+        "total_turns": 0,
         "compactions": 0,
+        "transcript_bytes": 0,
         "active_tokens": None,
         "cache_hit_pct": None,
         "latest_usage_ts": None,
@@ -1557,19 +2051,57 @@ def _parse_agy_transcript_events(
     }
     try:
         st = transcript_path.stat()
-        with transcript_path.open("rb") as fh:
-            truncated = st.st_size > MAX_TRANSCRIPT_BYTES
-            if truncated:
-                fh.seek(st.st_size - MAX_TRANSCRIPT_BYTES)
-            raw = fh.read(MAX_TRANSCRIPT_BYTES)
-            if truncated and b"\n" in raw:
-                raw = raw.split(b"\n", 1)[1]
+    except OSError:
+        return empty_parsed
+
+    max_bytes = MAX_TRANSCRIPT_BYTES
+    cached = _cache_lookup("antigravity", transcript_path, st, max_bytes)
+    if cached is not None:
+        return cached
+
+    try:
+        raw, prefix_end, read_st = _read_tail_window(transcript_path, max_bytes)
+        file_size = max(0, int(read_st.st_size))
+        ckpt = _load_prefix_checkpoint("antigravity", transcript_path, read_st, prefix_end, home=home_dir)
+        if ckpt is not None:
+            start_offset = int(ckpt["prefix_end"])
+            initial_counts = (
+                int(ckpt.get("total_turns") or 0),
+                int(ckpt.get("compactions") or 0),
+                int(ckpt.get("prefix_post_turns") or 0),
+            )
+        else:
+            start_offset = 0
+            initial_counts = (0, 0, 0)
+        prefix_turns, prefix_compactions, prefix_post_turns, ckpt_offset, ckpt_counts = _scan_jsonl_prefix(
+            transcript_path,
+            prefix_end,
+            hint_tokens=(b"USER_INPUT", b"COMPACT", b"CHECKPOINT", b"CONTEXT_SUMMARY"),
+            classify_record=_classify_agy_record,
+            case_insensitive=True,
+            start_offset=start_offset,
+            initial_counts=initial_counts,
+        )
+        if ckpt_offset > 0 and (ckpt is None or start_offset < ckpt_offset):
+            _save_prefix_checkpoint(
+                "antigravity",
+                transcript_path,
+                read_st,
+                ckpt_offset,
+                {
+                    "total_turns": ckpt_counts[0],
+                    "compactions": ckpt_counts[1],
+                    "prefix_post_turns": ckpt_counts[2],
+                },
+                home=home_dir,
+            )
     except OSError:
         return empty_parsed
 
     lines = raw.splitlines()
     last_compact = -1
-    compactions = 0
+    tail_compactions = 0
+    tail_total_turns = 0
     running_usage = 0
     pre_compact_usage = 0
     decoded: list[dict[str, Any]] = []
@@ -1585,18 +2117,22 @@ def _parse_agy_transcript_events(
         idx = len(decoded)
         decoded.append(obj)
         kind_u = str(obj.get("type") or obj.get("stepType") or "").upper()
-        if kind_u in ("USER_INPUT", "COMPACT", "CHECKPOINT") and _COMPACT_MARKER_RE.search(json.dumps(obj, ensure_ascii=False)):
+        if _is_agy_compaction(obj):
             last_compact = idx
-            compactions += 1
+            tail_compactions += 1
             pre_compact_usage = running_usage
+        elif kind_u == "USER_INPUT":
+            tail_total_turns += 1
         elif kind_u == "PLANNER_RESPONSE":
             tot, _ = _extract_agy_planner_usage(obj)
             if tot and tot > 0:
                 running_usage = tot
 
+    compactions = prefix_compactions + tail_compactions
+
     active = decoded[last_compact + 1:] if last_compact >= 0 else decoded
     events: list[dict[str, Any]] = []
-    turns = 0
+    turns = prefix_post_turns if last_compact < 0 else 0
     latest_tokens: int | None = None
     latest_cache_hit_pct: int | None = None
     latest_usage_ts: float | None = None
@@ -1715,16 +2251,21 @@ def _parse_agy_transcript_events(
                 "item_key": "chat:tool_outputs",
             })
     just_compacted = compactions > 0 and latest_tokens is None
-    return {
+    total_turns = max(turns, prefix_turns + tail_total_turns)
+    parsed = {
         "events": events,
         "turns": turns,
+        "total_turns": total_turns,
         "compactions": compactions,
+        "transcript_bytes": file_size,
         "active_tokens": latest_tokens,
         "cache_hit_pct": latest_cache_hit_pct,
         "latest_usage_ts": latest_usage_ts,
         "just_compacted": just_compacted,
         "pre_compact_tokens": pre_compact_usage if just_compacted else 0,
     }
+    _cache_store("antigravity", transcript_path, read_st, max_bytes, parsed)
+    return parsed
 
 
 def _read_opencode_db_session(
@@ -1734,10 +2275,13 @@ def _read_opencode_db_session(
     home_dir: Path,
     include_parts: bool = True,
 ) -> dict[str, Any]:
-    """Read strictly session-scoped post-compaction turns, usage, and parts from opencode.db."""
+    """Read strictly session-scoped turns, lifetime total_turns, compactions, payload bytes, usage, and optional parts from opencode.db."""
     events: list[dict[str, Any]] = []
     turns = 0
+    total_turns = 0
     compactions = 0
+    msg_bytes = 0
+    part_bytes = 0
     db_tokens: int | None = None
     db_cache_hit_pct: int | None = None
     db_usage_ts: float | None = None
@@ -1762,9 +2306,13 @@ def _read_opencode_db_session(
         parsed_msgs: list[tuple[str, dict[str, Any], int, int]] = []
         last_compact_ts = 0
         for row_type, raw_data, ts_c, ts_u in msgs:
+            if isinstance(raw_data, (bytes, bytearray)):
+                msg_bytes += len(raw_data)
+            elif isinstance(raw_data, str):
+                msg_bytes += len(raw_data.encode("utf-8", errors="ignore"))
             try:
                 mobj = json.loads(raw_data)
-            except ValueError:
+            except (ValueError, TypeError):
                 continue
             if not isinstance(mobj, dict):
                 continue
@@ -1778,6 +2326,9 @@ def _read_opencode_db_session(
                     last_compact_ts = ts_created
                     pre_compact_usage = running_usage
             else:
+                role = str(mobj.get("role") or rt_str or "").lower()
+                if role == "user":
+                    total_turns += 1
                 tok = mobj.get("tokens")
                 if isinstance(tok, dict):
                     inp = _safe_int(tok.get("input")) or 0
@@ -1812,19 +2363,23 @@ def _read_opencode_db_session(
                 str(r[0])
                 for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
-            parts = (
-                con.execute(
+            if "session_part" in tables:
+                size_row = con.execute(
+                    "SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM session_part WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                part_bytes = int(size_row[0] or 0) if size_row else 0
+                parts = con.execute(
                     "SELECT data, time_created FROM session_part WHERE session_id = ? AND time_created >= ? ORDER BY time_created ASC",
                     (session_id, last_compact_ts),
                 ).fetchall()
-                if "session_part" in tables
-                else []
-            )
+            else:
+                parts = []
             part_turn = 0
             for raw_part, _pts in parts:
                 try:
                     pobj = json.loads(raw_part)
-                except ValueError:
+                except (ValueError, TypeError):
                     continue
                 if not isinstance(pobj, dict):
                     continue
@@ -1936,7 +2491,9 @@ def _read_opencode_db_session(
     return {
         "events": events,
         "turns": turns,
+        "total_turns": max(turns, total_turns),
         "compactions": compactions,
+        "transcript_bytes": msg_bytes + part_bytes,
         "db_tokens": db_tokens,
         "cache_hit_pct": db_cache_hit_pct,
         "latest_usage_ts": db_usage_ts,
@@ -1970,7 +2527,9 @@ def read_opencode_context(
     events, skill_count = _collect_opencode_startup_events(opencode_config, cwd, home_dir)
 
     turns = 0
+    total_turns = 0
     compactions = 0
+    transcript_bytes = 0
     resolved_tokens: int | None = None
     cache_hit_pct: int | None = None
     latest_usage_ts: float | None = None
@@ -1981,7 +2540,9 @@ def read_opencode_context(
         agy_parsed = _parse_agy_transcript_events(agy_transcript, home_dir=home_dir)
         events.extend(agy_parsed["events"])
         turns = agy_parsed["turns"]
+        total_turns = agy_parsed["total_turns"]
         compactions = agy_parsed["compactions"]
+        transcript_bytes = agy_parsed["transcript_bytes"]
         just_compacted = bool(agy_parsed["just_compacted"])
         pre_compact_tokens = int(agy_parsed["pre_compact_tokens"] or 0)
         agy_tok = agy_parsed["active_tokens"]
@@ -2027,7 +2588,9 @@ def read_opencode_context(
             )
         events.extend(db_parsed["events"])
         turns = db_parsed["turns"]
+        total_turns = db_parsed["total_turns"]
         compactions = db_parsed["compactions"]
+        transcript_bytes = db_parsed["transcript_bytes"]
         just_compacted = bool(db_parsed["just_compacted"])
         pre_compact_tokens = int(db_parsed["pre_compact_tokens"] or 0)
         cache_hit_pct = db_parsed["cache_hit_pct"]
@@ -2050,7 +2613,9 @@ def read_opencode_context(
         active_tokens=resolved_tokens,
         window_size=window_size,
         turns=turns,
+        total_turns=total_turns,
         compactions=compactions,
+        transcript_bytes=transcript_bytes,
         skill_index_count=skill_count,
         home=home_dir,
         primacy_tokens=primacy_tokens,
@@ -2058,6 +2623,599 @@ def read_opencode_context(
         warm=warm,
         just_compacted=just_compacted,
         pre_compact_tokens=pre_compact_tokens,
+    )
+
+
+_CODEX_BOOTSTRAP_PREFIXES = (
+    "<environment_context>",
+    "# agents.md",
+    "<instructions>",
+    "<user_instructions>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+)
+_CODEX_HEADER_MAX_BYTES = 512 * 1024
+
+
+def _codex_compaction_kind(rec: Mapping[str, Any]) -> str | None:
+    rtype = str(rec.get("type") or "").lower()
+    if rtype == "compacted":
+        return "compacted"
+    if rtype == "event_msg":
+        payload = rec.get("payload")
+        if isinstance(payload, Mapping) and str(payload.get("type") or "").lower() == "context_compacted":
+            return "context_compacted"
+    return None
+
+
+def _extract_codex_context_window(value: Any) -> int | None:
+    """Extract a positive context window token count from an int or metadata dict."""
+    direct = _safe_int(value)
+    if direct and direct > 0:
+        return direct
+    if isinstance(value, Mapping):
+        for key in ("model_context_window", "context_window_size", "max_tokens", "size"):
+            cand = _safe_int(value.get(key))
+            if cand and cand > 0:
+                return cand
+    return None
+
+
+def _codex_response_user_text(payload: Mapping[str, Any]) -> str:
+    content = payload.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping):
+                txt = block.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+            elif isinstance(block, str) and block:
+                parts.append(block)
+        return "\n".join(parts)
+    return ""
+
+
+def _is_codex_bootstrap_user_text(text: str) -> bool:
+    stripped = text.lstrip().lower()
+    return bool(stripped) and stripped.startswith(_CODEX_BOOTSTRAP_PREFIXES)
+
+
+def _is_codex_event_user_message(rec: Mapping[str, Any]) -> bool:
+    if str(rec.get("type") or "").lower() != "event_msg":
+        return False
+    payload = rec.get("payload")
+    return isinstance(payload, Mapping) and str(payload.get("type") or "").lower() == "user_message"
+
+
+def _is_codex_response_user_message(rec: Mapping[str, Any]) -> bool:
+    if str(rec.get("type") or "").lower() != "response_item":
+        return False
+    payload = rec.get("payload")
+    if not isinstance(payload, Mapping):
+        return False
+    if str(payload.get("type") or "").lower() != "message":
+        return False
+    if str(payload.get("role") or "").lower() != "user":
+        return False
+    txt = _codex_response_user_text(payload)
+    return bool(txt.strip()) and not _is_codex_bootstrap_user_text(txt)
+
+
+def _scan_codex_prefix(
+    path: Path,
+    prefix_end: int,
+    *,
+    start_offset: int = 0,
+    initial_state: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Stream Codex rollout prefix `[start_offset, prefix_end)` with paired-event dedup and header metadata."""
+    seed = initial_state if isinstance(initial_state, Mapping) else {}
+    event_turns = int(seed.get("event_turns") or 0)
+    event_post_turns = int(seed.get("event_post_turns") or 0)
+    resp_turns = int(seed.get("resp_turns") or 0)
+    resp_post_turns = int(seed.get("resp_post_turns") or 0)
+    compactions = int(seed.get("compactions") or 0)
+    raw_pending = seed.get("pending_compact_kind")
+    pending_compact: str | None = str(raw_pending) if isinstance(raw_pending, str) and raw_pending else None
+    result: dict[str, Any] = {
+        "event_turns": event_turns,
+        "event_post_turns": event_post_turns,
+        "resp_turns": resp_turns,
+        "resp_post_turns": resp_post_turns,
+        "compactions": compactions,
+        "pending_compact_kind": pending_compact,
+        "session_id": str(seed.get("session_id") or ""),
+        "window_size": _safe_int(seed.get("window_size")),
+    }
+    def _snapshot_state() -> dict[str, Any]:
+        return {
+            "event_turns": event_turns,
+            "event_post_turns": event_post_turns,
+            "resp_turns": resp_turns,
+            "resp_post_turns": resp_post_turns,
+            "compactions": compactions,
+            "pending_compact_kind": pending_compact,
+            "session_id": result["session_id"],
+            "window_size": result["window_size"],
+        }
+
+    ckpt_offset = start_offset
+    ckpt_state = _snapshot_state()
+    result["checkpoint_offset"] = ckpt_offset
+    result["checkpoint_state"] = ckpt_state
+    if prefix_end <= 0 or start_offset >= prefix_end:
+        return result
+
+    hint_tokens = (b"COMPACT", b"USER_MESSAGE", b'"USER"', b"SESSION_META", b"TASK_STARTED")
+    checked_header = start_offset > 0
+
+    with path.open("rb") as fh:
+        if start_offset > 0:
+            fh.seek(start_offset)
+        while fh.tell() < prefix_end:
+            remaining = prefix_end - fh.tell()
+            if not checked_header:
+                line = fh.readline(min(remaining, _CODEX_HEADER_MAX_BYTES + 1))
+                if not line:
+                    break
+                if not line.endswith(b"\n") and fh.tell() < prefix_end:
+                    saw_nl = False
+                    while fh.tell() < prefix_end:
+                        chunk = fh.readline(min(prefix_end - fh.tell(), 65536))
+                        if not chunk:
+                            break
+                        if chunk.endswith(b"\n"):
+                            saw_nl = True
+                            break
+                    checked_header = True
+                    if saw_nl:
+                        ckpt_offset = fh.tell()
+                        ckpt_state = _snapshot_state()
+                    continue
+                if not line.strip():
+                    if line.endswith(b"\n"):
+                        ckpt_offset = fh.tell()
+                        ckpt_state = _snapshot_state()
+                    continue
+                checked_header = True
+            else:
+                line = fh.readline(remaining)
+                if not line:
+                    break
+
+            complete_line = line.endswith(b"\n")
+            haystack = line.upper()
+            if any(tok in haystack for tok in hint_tokens):
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, dict):
+                    rtype = str(obj.get("type") or "").lower()
+                    payload = obj.get("payload") if isinstance(obj.get("payload"), Mapping) else None
+                    if rtype == "session_meta" and payload is not None:
+                        sid = str(payload.get("id") or "").strip()
+                        if sid:
+                            result["session_id"] = sid
+                        win = _extract_codex_context_window(payload.get("context_window"))
+                        if win and win > 0:
+                            result["window_size"] = win
+                    elif rtype == "event_msg" and payload is not None and str(payload.get("type") or "").lower() == "task_started":
+                        win = _safe_int(payload.get("model_context_window"))
+                        if win and win > 0:
+                            result["window_size"] = win
+                    else:
+                        ckind = _codex_compaction_kind(obj)
+                        if ckind is not None:
+                            if pending_compact is not None and pending_compact != ckind:
+                                pending_compact = None
+                            else:
+                                compactions += 1
+                                event_post_turns = 0
+                                resp_post_turns = 0
+                                pending_compact = ckind
+                        elif _is_codex_event_user_message(obj):
+                            event_turns += 1
+                            event_post_turns += 1
+                            pending_compact = None
+                        elif _is_codex_response_user_message(obj):
+                            resp_turns += 1
+                            resp_post_turns += 1
+                            pending_compact = None
+
+            if complete_line:
+                ckpt_offset = fh.tell()
+                ckpt_state = _snapshot_state()
+
+    result["event_turns"] = event_turns
+    result["event_post_turns"] = event_post_turns
+    result["resp_turns"] = resp_turns
+    result["resp_post_turns"] = resp_post_turns
+    result["compactions"] = compactions
+    result["pending_compact_kind"] = pending_compact
+    result["checkpoint_offset"] = ckpt_offset
+    result["checkpoint_state"] = ckpt_state
+    return result
+
+
+def _extract_codex_usage(rec: Mapping[str, Any]) -> tuple[int | None, int | None, int | None]:
+    """Extract `(active_tokens, cache_hit_pct, window_size)` from a Codex JSONL record."""
+    rtype = str(rec.get("type") or "").lower()
+    payload = rec.get("payload")
+    if not isinstance(payload, Mapping):
+        return None, None, None
+    ptype = str(payload.get("type") or "").lower()
+    if rtype == "event_msg" and ptype == "task_started":
+        window = _safe_int(payload.get("model_context_window"))
+        return None, None, (window if window and window > 0 else None)
+    if rtype == "event_msg" and ptype == "token_count":
+        info = payload.get("info")
+        if not isinstance(info, Mapping):
+            return None, None, None
+        window = _safe_int(info.get("model_context_window"))
+        last = info.get("last_token_usage")
+        if not isinstance(last, Mapping):
+            return None, None, window
+        inp = _safe_int(last.get("input_tokens"))
+        if inp is None or inp <= 0:
+            return None, None, window
+        cached = _safe_int(last.get("cached_input_tokens")) or 0
+        return inp, min(100, round(cached * 100 / inp)), window
+    if rtype == "token_usage_record":
+        usage = payload.get("usage")
+        if not isinstance(usage, Mapping):
+            return None, None, None
+        inp = _safe_int(usage.get("input_tokens"))
+        if inp is None or inp <= 0:
+            return None, None, None
+        cached = _safe_int(usage.get("cached_input_tokens")) or 0
+        return inp, min(100, round(cached * 100 / inp)), None
+    return None, None, None
+
+
+def _parse_codex_jsonl(
+    transcript_path: Path,
+    *,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    """Parse a Codex rollout JSONL transcript from its last compaction boundary."""
+    error_template = {
+        "events": [],
+        "turns": 0,
+        "total_turns": 0,
+        "compactions": 0,
+        "transcript_bytes": 0,
+        "active_tokens": None,
+        "window_size": None,
+        "session_id": "",
+        "cache_hit_pct": None,
+        "latest_usage_ts": None,
+        "just_compacted": False,
+        "pre_compact_tokens": 0,
+    }
+    try:
+        st = transcript_path.stat()
+    except OSError as exc:
+        return {**error_template, "error": f"cannot stat transcript: {exc}"}
+
+    max_bytes = MAX_TRANSCRIPT_BYTES
+    cached = _cache_lookup("codex", transcript_path, st, max_bytes)
+    if cached is not None:
+        return cached
+
+    try:
+        raw_bytes, prefix_end, read_st = _read_tail_window(transcript_path, max_bytes)
+        file_size = max(0, int(read_st.st_size))
+        ckpt = _load_prefix_checkpoint("codex", transcript_path, read_st, prefix_end, home=home)
+        start_offset = int(ckpt["prefix_end"]) if ckpt is not None else 0
+        prefix = _scan_codex_prefix(
+            transcript_path,
+            prefix_end,
+            start_offset=start_offset,
+            initial_state=ckpt,
+        )
+        ckpt_offset = int(prefix["checkpoint_offset"])
+        if ckpt_offset > 0 and (ckpt is None or start_offset < ckpt_offset):
+            cs = prefix["checkpoint_state"]
+            use_event = int(cs["event_turns"]) > 0
+            _save_prefix_checkpoint(
+                "codex",
+                transcript_path,
+                read_st,
+                ckpt_offset,
+                {
+                    "total_turns": int(cs["event_turns"] if use_event else cs["resp_turns"]),
+                    "prefix_post_turns": int(cs["event_post_turns"] if use_event else cs["resp_post_turns"]),
+                    "compactions": int(cs["compactions"]),
+                    "event_turns": int(cs["event_turns"]),
+                    "event_post_turns": int(cs["event_post_turns"]),
+                    "resp_turns": int(cs["resp_turns"]),
+                    "resp_post_turns": int(cs["resp_post_turns"]),
+                    "pending_compact_kind": cs["pending_compact_kind"],
+                    "session_id": str(cs["session_id"] or ""),
+                    "window_size": cs["window_size"],
+                },
+                home=home,
+            )
+    except OSError as exc:
+        return {**error_template, "error": f"cannot read transcript: {exc}"}
+
+    records: list[dict[str, Any]] = []
+    for line in raw_bytes.splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+
+    # Prefer canonical event_msg/user_message whenever present; fall back to non-bootstrap
+    # response_item(role=user) only when no event_msg/user_message exists in the rollout.
+    has_event_user_msg = prefix["event_turns"] > 0 or any(_is_codex_event_user_message(r) for r in records)
+    is_codex_turn = _is_codex_event_user_message if has_event_user_msg else _is_codex_response_user_message
+    prefix_turns = int(prefix["event_turns"] if has_event_user_msg else prefix["resp_turns"])
+    prefix_post_turns = int(prefix["event_post_turns"] if has_event_user_msg else prefix["resp_post_turns"])
+    prefix_compactions = int(prefix["compactions"])
+
+    last_compact_idx = -1
+    tail_compactions = 0
+    tail_total_turns = 0
+    running_usage = 0
+    pre_compact_usage = 0
+    detected_sid = str(prefix["session_id"] or "")
+    detected_window: int | None = prefix["window_size"]
+    pending_compact: str | None = prefix["pending_compact_kind"]
+    for idx, rec in enumerate(records):
+        rtype = str(rec.get("type") or "").lower()
+        payload = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else {}
+        if rtype == "session_meta":
+            sid = str(payload.get("id") or "").strip()
+            if sid:
+                detected_sid = sid
+            win = _extract_codex_context_window(payload.get("context_window"))
+            if win and win > 0:
+                detected_window = win
+        ckind = _codex_compaction_kind(rec)
+        if ckind is not None:
+            last_compact_idx = idx
+            meta_pre = _safe_int(payload.get("pre_tokens")) or _safe_int(payload.get("preTokens"))
+            if pending_compact is not None and pending_compact != ckind:
+                pending_compact = None
+                if meta_pre and meta_pre > 0:
+                    pre_compact_usage = meta_pre
+            else:
+                tail_compactions += 1
+                pending_compact = ckind
+                pre_compact_usage = meta_pre if (meta_pre and meta_pre > 0) else running_usage
+        elif is_codex_turn(rec):
+            tail_total_turns += 1
+            pending_compact = None
+        else:
+            tot, _, win = _extract_codex_usage(rec)
+            if win and win > 0:
+                detected_window = win
+            if tot and tot > 0:
+                running_usage = tot
+
+    compactions = prefix_compactions + tail_compactions
+    active_records = records[last_compact_idx + 1:] if last_compact_idx >= 0 else records
+    events: list[dict[str, Any]] = []
+    turns = prefix_post_turns if last_compact_idx < 0 else 0
+    latest_tokens: int | None = None
+    latest_cache_hit_pct: int | None = None
+    latest_usage_ts: float | None = None
+
+    for rec in active_records:
+        rtype = str(rec.get("type") or "").lower()
+        payload = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else {}
+        ptype = str(payload.get("type") or "").lower()
+        bsize = max(_json_byte_len(payload or rec), 64)
+        if rtype == "session_meta":
+            base = payload.get("base_instructions")
+            if base:
+                events.append({
+                    "category": "system",
+                    "name": "System prompt",
+                    "bytes": max(_json_byte_len(base), 256),
+                    "turn": 0,
+                    "startup": True,
+                    "guidance": False,
+                    "item_key": "system:base_instructions",
+                })
+        elif is_codex_turn(rec):
+            turns += 1
+            events.append({
+                "category": "chat",
+                "name": "User messages",
+                "bytes": bsize,
+                "turn": turns,
+                "startup": False,
+                "guidance": False,
+                "item_key": "chat:user_turns",
+            })
+        elif rtype == "response_item":
+            role = str(payload.get("role") or "").lower()
+            if role in ("developer", "system"):
+                events.append({
+                    "category": "system",
+                    "name": "Developer instructions",
+                    "bytes": bsize,
+                    "turn": 0,
+                    "startup": True,
+                    "guidance": False,
+                    "item_key": "system:developer",
+                })
+            elif role == "user":
+                if ptype == "message" and _is_codex_bootstrap_user_text(_codex_response_user_text(payload)):
+                    events.append({
+                        "category": "system",
+                        "name": "Bootstrap context",
+                        "bytes": bsize,
+                        "turn": 0,
+                        "startup": True,
+                        "guidance": False,
+                        "item_key": "system:bootstrap",
+                    })
+            elif role == "assistant" or ptype == "reasoning":
+                events.append({
+                    "category": "chat",
+                    "name": "Assistant replies & reasoning",
+                    "bytes": bsize,
+                    "turn": turns,
+                    "startup": False,
+                    "guidance": False,
+                    "item_key": "chat:assistant",
+                })
+            elif ptype in ("function_call_output", "custom_tool_call_output"):
+                events.append({
+                    "category": "chat",
+                    "name": "Tool outputs & file reads",
+                    "bytes": bsize,
+                    "turn": turns,
+                    "startup": False,
+                    "guidance": False,
+                    "item_key": "chat:tool_outputs",
+                })
+        else:
+            tot, hit_pct, win = _extract_codex_usage(rec)
+            if win and win > 0:
+                detected_window = win
+            if tot and tot > 0:
+                latest_tokens = tot
+                latest_cache_hit_pct = hit_pct
+                ts = _parse_epoch_seconds(rec.get("timestamp") or payload.get("timestamp"))
+                if ts is not None:
+                    latest_usage_ts = ts
+
+    just_compacted = compactions > 0 and latest_tokens is None
+    total_turns = max(turns, prefix_turns + tail_total_turns)
+    parsed = {
+        "events": events,
+        "turns": turns,
+        "total_turns": total_turns,
+        "compactions": compactions,
+        "transcript_bytes": file_size,
+        "active_tokens": latest_tokens,
+        "window_size": detected_window,
+        "session_id": detected_sid,
+        "cache_hit_pct": latest_cache_hit_pct,
+        "latest_usage_ts": latest_usage_ts,
+        "just_compacted": just_compacted,
+        "pre_compact_tokens": pre_compact_usage if just_compacted else 0,
+    }
+    _cache_store("codex", transcript_path, read_st, max_bytes, parsed)
+    return parsed
+
+
+def find_codex_rollout(
+    config: Mapping[str, Any],
+    *,
+    session_id: str = "",
+) -> Path | None:
+    """Locate the Codex rollout JSONL matching `session_id` under `sources.statusline.codexSessions`."""
+    sid = (session_id or "").strip()
+    if not _is_valid_session_id(sid):
+        return None
+    sources = config.get("sources") if isinstance(config, Mapping) else {}
+    statusline = sources.get("statusline") if isinstance(sources, Mapping) else {}
+    raw_dir = statusline.get("codexSessions") if isinstance(statusline, Mapping) else None
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        return None
+    try:
+        root = Path(raw_dir).expanduser().resolve(strict=True)
+    except OSError:
+        return None
+    if not root.is_dir():
+        return None
+    problems: set[str] = set()
+    suffix = f"-{sid}"
+    for cand in rollout_files(root, 256, problems):
+        stem = cand.stem
+        if stem != sid and not stem.endswith(suffix):
+            continue
+        try:
+            with cand.open("rb") as fh:
+                line = fh.readline(_CODEX_HEADER_MAX_BYTES + 1)
+            if len(line) <= _CODEX_HEADER_MAX_BYTES and line.strip():
+                hdr = json.loads(line)
+                if isinstance(hdr, dict) and str(hdr.get("type") or "").lower() == "session_meta":
+                    pl = hdr.get("payload")
+                    if isinstance(pl, Mapping):
+                        hdr_sid = str(pl.get("id") or "").strip()
+                        if hdr_sid and hdr_sid != sid:
+                            continue
+        except (OSError, ValueError):
+            pass
+        return cand
+    return None
+
+
+def read_codex_context(
+    *,
+    transcript_path: Path | None = None,
+    session_id: str = "",
+    active_tokens: int | None = None,
+    window_size: int | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+    primacy_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Read live Codex rollout JSONL session context breakdown and age advisory."""
+    clock = float(now) if now is not None else time.time()
+    home_dir = _home_path(home)
+    raw_sid = (session_id or "").strip()
+    if transcript_path is None or not transcript_path.is_file():
+        return _empty_result(
+            state=STATE_UNAVAILABLE if raw_sid else STATE_EMPTY,
+            harness="codex",
+            session_id=raw_sid,
+        )
+    parsed = _parse_codex_jsonl(transcript_path, home=home_dir)
+    if parsed.get("error"):
+        return _empty_result(
+            state=STATE_FAILED,
+            harness="codex",
+            reason=str(parsed["error"]),
+            session_id=raw_sid or transcript_path.stem,
+        )
+    resolved_tokens = (
+        parsed["active_tokens"]
+        if (parsed["active_tokens"] is not None and parsed["active_tokens"] > 0)
+        else (active_tokens if (active_tokens is not None and active_tokens > 0) else None)
+    )
+    resolved_window = (
+        window_size
+        if (window_size is not None and window_size > 0)
+        else parsed.get("window_size")
+    )
+    latest_usage_ts = parsed.get("latest_usage_ts")
+    warm: bool | None = (
+        (clock - float(latest_usage_ts)) < WARM_WINDOW_SEC
+        if isinstance(latest_usage_ts, (int, float))
+        else None
+    )
+    resolved_sid = raw_sid or str(parsed.get("session_id") or transcript_path.stem)
+    return summarize_context(
+        parsed["events"],
+        harness="codex",
+        session_id=resolved_sid,
+        active_tokens=resolved_tokens,
+        window_size=resolved_window,
+        turns=parsed["turns"],
+        total_turns=parsed["total_turns"],
+        compactions=parsed["compactions"],
+        transcript_bytes=parsed["transcript_bytes"],
+        home=home_dir,
+        primacy_tokens=primacy_tokens,
+        cache_hit_pct=parsed.get("cache_hit_pct"),
+        warm=warm,
+        just_compacted=bool(parsed.get("just_compacted", False)),
+        pre_compact_tokens=int(parsed.get("pre_compact_tokens") or 0),
     )
 
 
@@ -2133,6 +3291,25 @@ def build_actionable_warnings(
                 "action_kind": "compact",
                 "action_label": "/compact",
                 "action_prompt": "/compact",
+            })
+
+    if isinstance(context, Mapping) and context.get("state") in (STATE_READY, STATE_EMPTY):
+        age_severity = str(context.get("session_age_severity") or "").lower()
+        if age_severity in ("warn", "critical"):
+            age_reason = str(context.get("session_age_reason") or "").strip()
+            alerts.append({
+                "id": "context:age",
+                "source": "Context",
+                "level": "error" if age_severity == "critical" else "warning",
+                "title": (
+                    "Session aging (critical)"
+                    if age_severity == "critical"
+                    else "Session aging"
+                ),
+                "detail": cut(age_reason, 96) or "Start a fresh session via /handoff to keep responses crisp",
+                "action_kind": "handoff",
+                "action_label": "/handoff",
+                "action_prompt": "/handoff",
             })
 
     # Own skill security findings only (skip .system / synced / installed noise).

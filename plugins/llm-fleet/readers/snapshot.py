@@ -41,6 +41,7 @@ from readers.session import read_session
 from readers.skills import read_skills
 from readers.worktrees import read_worktrees
 
+
 READERS: dict[str, Callable[..., dict[str, Any]]] = {
     "roster": read_providers,
     "prs": read_prs,

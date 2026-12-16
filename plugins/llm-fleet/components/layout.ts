@@ -59,6 +59,8 @@ export type Slot = {
   color?: Color;
   dim?: boolean;
   bold?: boolean;
+  /** Draw flush against the previous slot without inserting an automatic space separator. */
+  tight?: boolean;
   /**
    * The column this slot is drawn in, in cells, and which end it sits at.
    *
@@ -496,7 +498,7 @@ export function line(slots: Slot[], props: TextProps = {}): Node {
   return box({ flexDirection: "row", gap: 0 },
              slots.map((slot, index) => text(
                { wrap: "truncate-end", ...props, ...slotProps(slot) },
-               index === 0 || slot.text.startsWith(" ") ? slot.text : " " + slot.text)));
+               index === 0 || slot.tight || slot.text.startsWith(" ") ? slot.text : " " + slot.text)));
 }
 
 export function slotProps(slot: Slot): TextProps {
@@ -1107,13 +1109,13 @@ function titleNode(row: Row, name: string, fill: Color | null): Node {
 function inlineTexts(slots: Slot[], props: TextProps = {}): Node[] {
   return slots.map((slot, index) => text(
     { ...props, ...slotProps(slot) },
-    index === 0 || slot.text.startsWith(" ") ? slot.text : " " + slot.text));
+    index === 0 || slot.tight || slot.text.startsWith(" ") ? slot.text : " " + slot.text));
 }
 
 /** How many cells a run of slots draws, with the spaces `line` puts between them. */
 function slotsWidth(slots: Slot[]): number {
   return slots.reduce((sum, slot, index) =>
-    sum + cells(slot.text) + (index === 0 || slot.text.startsWith(" ") ? 0 : 1), 0);
+    sum + cells(slot.text) + (index === 0 || slot.tight || slot.text.startsWith(" ") ? 0 : 1), 0);
 }
 
 /**
@@ -1566,10 +1568,12 @@ export function fitSlots(slots: Slot[], room: number, chips = false): Slot[] {
   };
   for (const [index, slot] of slots.entries()) {
     const column = placed(slot).text;
-    const shown = index === 0 || column.startsWith(" ") ? column : " " + column;
+    const shown = index === 0 || slot.tight || column.startsWith(" ") ? column : " " + column;
     const chipped = isChip(slot);
     // A chip is drawn as its trimmed word with a cell of fill at each side.
-    const drawn = chipped ? cells(slot.text.trim()) + 2 + (index === 0 ? 0 : 1) : cells(shown);
+    const drawn = chipped
+      ? cells(slot.text.trim()) + 2 + (index === 0 || slot.tight ? 0 : 1)
+      : cells(shown);
     if (used + drawn <= room) {
       out.push(placed(slot));
       used += drawn;
@@ -1669,11 +1673,11 @@ const CHIP_TONES = new Set<Color>(["success", "warning", "error", "merged"]);
 function summaryLine(slots: Slot[]): Node {
   return box({ flexDirection: "row", gap: 0 }, slots.map((slot, index) => {
     if (slot.color && !slot.dim && CHIP_TONES.has(slot.color)) {
-      const parts = index === 0 ? [] : [text({}, " ")];
+      const parts = index === 0 || slot.tight ? [] : [text({}, " ")];
       return box({ flexDirection: "row", gap: 0 }, [...parts, tag(slot.text.trim(), slot.color)]);
     }
     return text(slotProps(slot),
-                index === 0 || slot.text.startsWith(" ") ? slot.text : " " + slot.text);
+                index === 0 || slot.tight || slot.text.startsWith(" ") ? slot.text : " " + slot.text);
   }));
 }
 

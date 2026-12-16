@@ -13,7 +13,7 @@ import type {
   AgentFigures, ContextCategory, ContextDriftItem, ContextItem, ContextRotZone,
   ContextValleyZone, ContextZone, ContextZones, FanEntry, Job, ModelSpend, RateAccount, JobReply,
   Load, LoadProcess, LoadSystem,
-  PullRequest, PullRequests, ReaderState, Roster, SessionContext, SkillItem, SkillScope, Skills,
+  PullRequest, PullRequests, ReaderState, Roster, SessionAgeSeverity, SessionContext, SkillItem, SkillScope, Skills,
   SessionFigures, Snapshot, SourceState, Worktree,
   Worktrees, Custom, CustomRow, CustomSection, CheckRun, SpendSeries,
   ProviderLimits, ProviderWindow,
@@ -1073,6 +1073,10 @@ function nextZoneFrom(value: unknown): "DRIFT" | "DECAY" | "CRIT" | null | undef
   return value === "DRIFT" || value === "DECAY" || value === "CRIT" ? value : undefined;
 }
 
+function sessionAgeSeverityFrom(value: unknown): SessionAgeSeverity | undefined {
+  return value === "ok" || value === "warn" || value === "critical" ? value : undefined;
+}
+
 /**
  * Live Session Context breakdown, read as untrusted input like every other document.
  *
@@ -1083,6 +1087,13 @@ function nextZoneFrom(value: unknown): "DRIFT" | "DECAY" | "CRIT" | null | undef
 function contextFrom(document: unknown): SessionContext {
   const source = isObject(document) ? document : {};
   const windowSize = wholeCount(source.window_size);
+  const turns = wholeCount(source.turns) ?? 0;
+  const rawTotalTurns = wholeCount(source.total_turns);
+  const totalTurns = rawTotalTurns !== null ? Math.max(turns, rawTotalTurns) : null;
+  const transcriptBytes = wholeCount(source.transcript_bytes);
+  const sessionAgeSeverity = sessionAgeSeverityFrom(source.session_age_severity);
+  const sessionAgeReason = typeof source.session_age_reason === "string"
+    ? source.session_age_reason : undefined;
   const rotLevel = source.rot_level === "error" || source.rot_level === "warning"
     ? source.rot_level : "ok";
   const rotZone = rotZoneFrom(source.rot_zone);
@@ -1104,8 +1115,12 @@ function contextFrom(document: unknown): SessionContext {
     window_size: windowSize !== null && windowSize > 0 ? windowSize : null,
     used_percent: sourcePercent(source.used_percent),
     tokens_exact: source.tokens_exact === true,
-    turns: wholeCount(source.turns) ?? 0,
+    turns,
+    ...(totalTurns !== null ? { total_turns: totalTurns } : {}),
     compactions: wholeCount(source.compactions) ?? 0,
+    ...(transcriptBytes !== null ? { transcript_bytes: transcriptBytes } : {}),
+    ...(sessionAgeSeverity !== undefined ? { session_age_severity: sessionAgeSeverity } : {}),
+    ...(sessionAgeReason !== undefined ? { session_age_reason: sessionAgeReason } : {}),
     overhead_tokens: wholeCount(source.overhead_tokens) ?? 0,
     overhead_percent: sourcePercent(source.overhead_percent) ?? 0,
     chat_tokens: wholeCount(source.chat_tokens) ?? 0,
