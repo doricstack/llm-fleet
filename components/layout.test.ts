@@ -800,6 +800,32 @@ test("a count on a chip is dropped whole rather than cut", () => {
   assert.equal(fitSlots(slots, 25, true).length, 2);
 });
 
+test("fitSlots honors slot.tight in both chipped and non-chip measurement branches", () => {
+  // Chip 0 ("2 waiting"): 9 + 2 = 11 cells.
+  // Chip 1 ("1 failed", tight: true): 8 + 2 + 0 = 10 cells -> total 21 cells.
+  const tightChips = [
+    { text: "2 waiting", color: "warning" as const },
+    { text: "1 failed", color: "error" as const, tight: true },
+  ];
+  assert.deepEqual(fitSlots(tightChips, 21, true).map((slot) => slot.text), ["2 waiting", "1 failed"]);
+  assert.deepEqual(fitSlots(tightChips, 20, true).map((slot) => slot.text), ["2 waiting", " ..."]);
+
+  // Without tight, chip 1 adds a 1-cell space separator -> requires 22 cells.
+  const spacedChips = [
+    { text: "2 waiting", color: "warning" as const },
+    { text: "1 failed", color: "error" as const },
+  ];
+  assert.deepEqual(fitSlots(spacedChips, 21, true).map((slot) => slot.text), ["2 waiting", " ..."]);
+  assert.deepEqual(fitSlots(spacedChips, 22, true).map((slot) => slot.text), ["2 waiting", "1 failed"]);
+
+  // Non-chip branch also honors tight (no automatic space separator).
+  const tightPlain = [{ text: "abcdef" }, { text: "ghij", tight: true }];
+  assert.deepEqual(fitSlots(tightPlain, 10, false).map((slot) => slot.text), ["abcdef", "ghij"]);
+  const spacedPlain = [{ text: "abcdef" }, { text: "ghij" }];
+  assert.deepEqual(fitSlots(spacedPlain, 10, false).map((slot) => slot.text), ["abcdef", " ..."]);
+  assert.deepEqual(fitSlots(spacedPlain, 11, false).map((slot) => slot.text), ["abcdef", "ghij"]);
+});
+
 test("a row carries its whole line in a card its own hover draws", () => {
   const titled = "A title long enough that the row has to cut it somewhere";
   const tree = renderRow(row({ title: titled, meta: [{ text: "owner/example-repository" }],

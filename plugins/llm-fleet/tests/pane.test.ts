@@ -1143,12 +1143,17 @@ test("Session Context renders folded summary, expands 6 categories + subgroup to
   expect(foldedText).toContain("ROT 42%");
   expect(foldedText).not.toContain("System & Instructions");
 
-  // Open Session Context -> 6 categories, Attention Map, and [ Refresh drifted (1) ] appear.
+  // Open Session Context -> 6 categories, unified 3-row Attention Map, and [ Refresh drifted (1) ] appear.
   await pane.press({ key: "fleet.section.context" });
-  const openText = texts(await pane.drawn()).join("\n");
+  const openDrawn = await pane.drawn();
+  const openText = texts(openDrawn).join("\n");
   expect(openText).toContain("System & Instructions");
   expect(openText).toContain("Overhead ~94k (35% ctx)");
-  expect(openText).toContain("Primacy 0-20%");
+  expect(openText).toContain("Primacy 18%");
+  expect(openText).not.toContain("0-20%");
+  expect(openText).not.toContain("20-80%");
+  expect(openText).not.toContain("80-100%");
+  expect(openText).toContain("1 rule buried");
   expect(openText).toContain("[ Refresh drifted (1) ]");
 
   // Toggle Rules category subgroup -> child item parallel-worker.md appears.
@@ -1163,5 +1168,417 @@ test("Session Context renders folded summary, expands 6 categories + subgroup to
   expect(warnText).toContain("own-alert: flagged");
   expect(warnText).toContain("gh auth expired");
   expect(warnText).not.toContain("builtin-skip");
+});
+
+/** Extract the 3 boxed Attention Map ribbon row Boxes (header, bar, footer) from a drawn tree. */
+function ribbonRowsFrom(drawn: unknown): { header: Drawn; bar: Drawn; footer: Drawn } {
+  const boxes = ofType(drawn, "Box").filter((node) => {
+    const kids = Array.isArray(node.children) ? node.children : [];
+    return kids.length === 7 && kids.every((child) => (child as Drawn)?.type === "Text");
+  });
+  const lineOf = (node: Drawn) => texts(node).join("");
+  const header = boxes.find((node) => {
+    const line = lineOf(node);
+    return line.startsWith("\u256d") && line.endsWith("\u256e");
+  });
+  const bar = boxes.find((node) => {
+    const line = lineOf(node);
+    return line.startsWith("\u2502") && line.endsWith("\u2502");
+  });
+  const footer = boxes.find((node) => {
+    const line = lineOf(node);
+    return line.startsWith("\u2570") && line.endsWith("\u256f");
+  });
+  expect(header).toBeDefined();
+  expect(bar).toBeDefined();
+  expect(footer).toBeDefined();
+  return { header: header!, bar: bar!, footer: footer! };
+}
+
+/** Base Session Context reading for Attention Map responsive, proportion, and color checks. */
+function contextReading(overrides: Record<string, unknown> = {}) {
+  return {
+    ...READING,
+    pane: {
+      state: "ready",
+      order: ["context"],
+      sections: { context: { visible: true, collapsed: false, maxRows: 12 } },
+      repliedLimit: 5,
+    },
+    context: {
+      state: "ready",
+      harness: "claude",
+      session_id: "host-ses",
+      active_tokens: 157000,
+      window_size: 1000000,
+      used_percent: 16,
+      tokens_exact: true,
+      turns: 22,
+      compactions: 0,
+      overhead_tokens: 70000,
+      overhead_percent: 45,
+      chat_tokens: 87000,
+      chat_percent: 55,
+      rot_score: 28,
+      rot_level: "warning",
+      rot_zone: "DRIFT",
+      recall_pct: 78,
+      zones: {
+        primacy: { tokens: 70000, percent: 45, items: 13, codes: ["SYS", "R"] },
+        valley: { tokens: 67000, percent: 43, items: 5, codes: ["H"],
+                  drifted_rules: 0, drifted_skills: 0, drifted_hooks: 1 },
+        recency: { tokens: 20000, percent: 12, items: 34, codes: ["NOW"] },
+      },
+      drifted: [
+        { category: "hooks", name: "context-autoload", path: null, pos_pct: 44, turn: 6, tokens: 3000 },
+      ],
+      categories: [],
+      errors: [],
+      ...overrides,
+    },
+  };
+}
+
+for (const width of [44, 76, 120] as const) {
+  test("Attention Map ribbon scales edge-to-edge at " + width
+       + " cols with real percentages and aligned borders", HOST_CASE, async ($, on) => {
+    mock.clock(on, { now: AT * 1000 });
+    const doc = contextReading();
+    mock.store(on, {});
+    const beneath = on as Beneath;
+    beneath("session.id", () => ({ value: "host-ses" }) as never);
+    beneath("command.register", () => ({ value: undefined }) as never);
+    beneath("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(doc), stderr: "" } }) as never);
+    await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
+
+    const pane = await $.ui.mount({
+      plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
+      props: { ...PANE_PROPS, bodyColumns: width } as never,
+    });
+    const drawn = await pane.drawn();
+    const { header, bar, footer } = ribbonRowsFrom(drawn);
+    const hdrLine = texts(header).join("");
+    const barLine = texts(bar).join("");
+    const ftrLine = texts(footer).join("");
+    const expectedWidth = Math.max(8, width - 6) + 4;
+    expect(hdrLine.length).toBe(expectedWidth);
+    expect(barLine.length).toBe(expectedWidth);
+    expect(ftrLine.length).toBe(expectedWidth);
+    // All vertical dividers align column-for-column across all 3 rows.
+    const topT1 = hdrLine.indexOf("\u252c");
+    const topT2 = hdrLine.lastIndexOf("\u252c");
+    expect(barLine[topT1]).toBe("\u2502");
+    expect(barLine[topT2]).toBe("\u2502");
+    expect(ftrLine[topT1]).toBe("\u2534");
+    expect(ftrLine[topT2]).toBe("\u2534");
+    // Real canonical percentages only, never hardcoded 0-20% / 20-80% / 80-100%.
+    expect(hdrLine).not.toContain("0-20%");
+    expect(hdrLine).not.toContain("20-80%");
+    expect(hdrLine).not.toContain("80-100%");
+    expect(hdrLine).toContain("45%");
+    expect(hdrLine).toContain("12%");
+    if (width === 120) {
+      expect(hdrLine).toContain("Primacy 45% (<=15%)");
+      expect(hdrLine).toContain("Valley 43% \u00b7 DRIFT");
+      expect(hdrLine).toContain("12% (~5%)");
+      expect(hdrLine).toContain("(~5%)");
+      expect(barLine).toContain("1H \u00b7 67k");
+      expect(ftrLine).toContain("P 70k \u00b7 13i");
+      expect(ftrLine).toContain("1 hook buried");
+      expect(ftrLine).toContain("34i \u00b7 20k R");
+    }
+  });
+}
+
+test("Attention Map ribbon never overflows on narrow <28 col panes (bodyColumns = 22)", HOST_CASE, async ($, on) => {
+  mock.clock(on, { now: AT * 1000 });
+  const doc = contextReading();
+  mock.store(on, {});
+  const beneath = on as Beneath;
+  beneath("session.id", () => ({ value: "host-ses" }) as never);
+  beneath("command.register", () => ({ value: undefined }) as never);
+  beneath("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(doc), stderr: "" } }) as never);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
+
+  const pane = await $.ui.mount({
+    plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
+    props: { ...PANE_PROPS, bodyColumns: 22 } as never,
+  });
+  const drawn = await pane.drawn();
+  const { header, bar, footer } = ribbonRowsFrom(drawn);
+  const hdrLine = texts(header).join("");
+  const barLine = texts(bar).join("");
+  const ftrLine = texts(footer).join("");
+  expect(hdrLine.length).toBe(20);
+  expect(barLine.length).toBe(20);
+  expect(ftrLine.length).toBe(20);
+  expect(hdrLine.length).toBeLessThanOrEqual(22);
+  const topT1 = hdrLine.indexOf("\u252c");
+  const topT2 = hdrLine.lastIndexOf("\u252c");
+  expect(barLine[topT1]).toBe("\u2502");
+  expect(barLine[topT2]).toBe("\u2502");
+  expect(ftrLine[topT1]).toBe("\u2534");
+  expect(ftrLine[topT2]).toBe("\u2534");
+});
+
+test("Attention Map ribbon updates live when the same mounted pane resizes across 44 -> 120 -> 50 cols", HOST_CASE, async ($, on) => {
+  mock.clock(on, { now: AT * 1000 });
+  const doc = contextReading();
+  mock.store(on, {});
+  const beneath = on as Beneath;
+  beneath("session.id", () => ({ value: "host-ses" }) as never);
+  beneath("command.register", () => ({ value: undefined }) as never);
+  beneath("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(doc), stderr: "" } }) as never);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
+
+  const pane = await $.ui.mount({
+    plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
+    props: { ...PANE_PROPS, bodyColumns: 44 } as never,
+  });
+  const readRibbon = async () => {
+    const drawn = await pane.drawn();
+    const { header, bar, footer } = ribbonRowsFrom(drawn);
+    return {
+      hdr: texts(header).join(""),
+      bar: texts(bar).join(""),
+      ftr: texts(footer).join(""),
+    };
+  };
+
+  const at44 = await readRibbon();
+  expect(at44.hdr.length).toBe(42);
+  expect(at44.bar.length).toBe(42);
+  expect(at44.ftr.length).toBe(42);
+  expect(at44.bar[at44.hdr.indexOf("\u252c")]).toBe("\u2502");
+  expect(at44.ftr[at44.hdr.lastIndexOf("\u252c")]).toBe("\u2534");
+
+  await pane.redraw({ ...PANE_PROPS, bodyColumns: 120 } as never);
+  const at120 = await readRibbon();
+  expect(at120.hdr.length).toBe(118);
+  expect(at120.bar.length).toBe(118);
+  expect(at120.ftr.length).toBe(118);
+  expect(at120.hdr).toContain("(<=15%)");
+  expect(at120.hdr).toContain("(~5%)");
+  expect(at120.bar[at120.hdr.indexOf("\u252c")]).toBe("\u2502");
+  expect(at120.ftr[at120.hdr.lastIndexOf("\u252c")]).toBe("\u2534");
+
+  await pane.redraw({ ...PANE_PROPS, bodyColumns: 50 } as never);
+  const at50 = await readRibbon();
+  expect(at50.hdr.length).toBe(48);
+  expect(at50.bar.length).toBe(48);
+  expect(at50.ftr.length).toBe(48);
+  expect(at50.bar[at50.hdr.indexOf("\u252c")]).toBe("\u2502");
+  expect(at50.ftr[at50.hdr.lastIndexOf("\u252c")]).toBe("\u2534");
+});
+
+test("Attention Map bar proportions shift dynamically when zone token shares change", HOST_CASE, async ($, on) => {
+  const clock = mock.clock(on, { now: AT * 1000 });
+  mock.store(on, {});
+  const heavyValley = contextReading({
+    rot_zone: "DECAY",
+    rot_level: "error",
+    drifted: [],
+    zones: {
+      primacy: { tokens: 10000, percent: 8, items: 2, codes: ["SYS"] },
+      valley: { tokens: 105000, percent: 84, items: 18, codes: ["R"],
+                drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+      recency: { tokens: 10000, percent: 8, items: 3, codes: ["NOW"] },
+    },
+  });
+  const heavyEdges = contextReading({
+    rot_zone: "SAFE",
+    rot_level: "ok",
+    drifted: [],
+    zones: {
+      primacy: { tokens: 60000, percent: 50, items: 10, codes: ["SYS"] },
+      valley: { tokens: 12000, percent: 10, items: 2, codes: [],
+                drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+      recency: { tokens: 48000, percent: 40, items: 12, codes: ["NOW"] },
+    },
+  });
+
+  let activeDoc = heavyValley;
+  const beneath = on as Beneath;
+  beneath("session.id", () => ({ value: "host-ses" }) as never);
+  beneath("command.register", () => ({ value: undefined }) as never);
+  beneath("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(activeDoc), stderr: "" } }) as never);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
+
+  const pane = await $.ui.mount({
+    plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
+    props: { ...PANE_PROPS, bodyColumns: 120 } as never,
+  });
+  const readSegmentWidths = async (expectedToken: string) => {
+    let drawn: unknown = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      drawn = await pane.drawn();
+      if (texts(drawn).join("").includes(expectedToken)) {
+        break;
+      }
+      await clock.advance(3000);
+    }
+    const { header } = ribbonRowsFrom(drawn);
+    const segs = (header.children as Drawn[]).map((child) => texts(child).join(""));
+    return { primacy: segs[1]!.length, valley: segs[3]!.length, recency: segs[5]!.length };
+  };
+
+  const wValley = await readSegmentWidths("84%");
+  activeDoc = heavyEdges;
+  await clock.advance(35_000);
+  const wEdges = await readSegmentWidths("50%");
+
+  expect(wValley.primacy + wValley.valley + wValley.recency).toBe(114);
+  expect(wEdges.primacy + wEdges.valley + wEdges.recency).toBe(114);
+  expect(wValley.valley).toBeGreaterThan(wEdges.valley + 60);
+  expect(wEdges.primacy).toBeGreaterThan(wValley.primacy + 30);
+  expect(wEdges.recency).toBeGreaterThan(wValley.recency + 20);
+});
+
+test("Attention Map uses accurate realtime zone colors for SAFE, DRIFT, DECAY, CRIT and distinct Recency color", HOST_CASE, async ($, on) => {
+  const clock = mock.clock(on, { now: AT * 1000 });
+  mock.store(on, {});
+  const cleanZones = {
+    primacy: { tokens: 20000, percent: 25, items: 3, codes: ["SYS"] },
+    valley: { tokens: 40000, percent: 50, items: 4, codes: [],
+              drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+    recency: { tokens: 20000, percent: 25, items: 5, codes: ["NOW"] },
+  };
+  const cases: { name: string; marker: string; doc: ReturnType<typeof contextReading>; expectedValley: string }[] = [
+    {
+      name: "SAFE clean",
+      marker: "clear (40k)",
+      doc: contextReading({ rot_zone: "SAFE", rot_level: "ok", drifted: [], zones: cleanZones }),
+      expectedValley: "success",
+    },
+    {
+      name: "SAFE zero tokens",
+      marker: "clear (0)",
+      doc: contextReading({
+        rot_zone: "SAFE", rot_level: "ok", drifted: [],
+        zones: { ...cleanZones, valley: { ...cleanZones.valley, tokens: 0, percent: 0, items: 0 } },
+      }),
+      expectedValley: "subtle",
+    },
+    {
+      name: "SAFE drifted",
+      marker: "1 hook buried",
+      doc: contextReading({ rot_zone: "SAFE", rot_level: "ok" }),
+      expectedValley: "warning",
+    },
+    {
+      name: "DRIFT",
+      marker: "Valley 50% \u00b7 DRIFT",
+      doc: contextReading({ rot_zone: "DRIFT", rot_level: "warning", drifted: [], zones: cleanZones }),
+      expectedValley: "warning",
+    },
+    {
+      name: "DECAY",
+      marker: "Valley 50% \u00b7 DECAY",
+      doc: contextReading({ rot_zone: "DECAY", rot_level: "error", drifted: [], zones: cleanZones }),
+      expectedValley: "error",
+    },
+    {
+      name: "CRIT",
+      marker: "Valley 50% \u00b7 CRIT",
+      doc: contextReading({ rot_zone: "CRIT", rot_level: "error", drifted: [], zones: cleanZones }),
+      expectedValley: "error",
+    },
+  ];
+
+  let activeDoc = cases[0]!.doc;
+  const beneath = on as Beneath;
+  beneath("session.id", () => ({ value: "host-ses" }) as never);
+  beneath("command.register", () => ({ value: undefined }) as never);
+  beneath("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(activeDoc), stderr: "" } }) as never);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
+
+  const pane = await $.ui.mount({
+    plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
+    props: { ...PANE_PROPS, bodyColumns: 120 } as never,
+  });
+
+  for (const scenario of cases) {
+    activeDoc = scenario.doc;
+    await clock.advance(35_000);
+    let drawn: unknown = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      drawn = await pane.drawn();
+      if (texts(drawn).join("").includes(scenario.marker)) {
+        break;
+      }
+      await clock.advance(3000);
+    }
+    const { header, bar, footer } = ribbonRowsFrom(drawn);
+    const hdrKids = header.children as Drawn[];
+    const barKids = bar.children as Drawn[];
+    const ftrKids = footer.children as Drawn[];
+    // Primacy is always green ("success"); Recency is cyan/teal ("planMode"), distinct from Primacy.
+    expect(hdrKids[1]?.props?.color).toBe("success");
+    expect(barKids[1]?.props?.color).toBe("success");
+    expect(hdrKids[5]?.props?.color).toBe("planMode");
+    expect(barKids[5]?.props?.color).toBe("planMode");
+    expect(hdrKids[5]?.props?.color).not.toBe(hdrKids[1]?.props?.color);
+    // Valley color tracks realtime zone accurately across header, bar, and footer.
+    expect(hdrKids[3]?.props?.color).toBe(scenario.expectedValley);
+    expect(barKids[3]?.props?.color).toBe(scenario.expectedValley);
+    expect(ftrKids[3]?.props?.color).toBe(scenario.expectedValley);
+  }
+});
+
+test("Session Context draws Turn <post>/<total> (c<N>) and amber/red session-age advisories cleanly across narrow and wide widths", HOST_CASE, async ($, on) => {
+  const clock = mock.clock(on, { now: AT * 1000 });
+  mock.store(on, {});
+  const warnDoc = contextReading({
+    turns: 5,
+    total_turns: 145,
+    compactions: 11,
+    transcript_bytes: 36 * 1024 * 1024,
+    session_age_severity: "warn",
+    session_age_reason: "11 compactions \u00b7 145 turns \u00b7 36 MB - consider /handoff + new session",
+  });
+  const critDoc = contextReading({
+    turns: 2,
+    total_turns: 180,
+    compactions: 14,
+    transcript_bytes: 55 * 1024 * 1024,
+    session_age_severity: "critical",
+    session_age_reason: "14 compactions \u00b7 180 turns \u00b7 55 MB - recommend /handoff + new session",
+  });
+  let activeDoc = warnDoc;
+  const beneath = on as Beneath;
+  beneath("session.id", () => ({ value: "host-ses" }) as never);
+  beneath("command.register", () => ({ value: undefined }) as never);
+  beneath("process.run", () => ({ value: { exitCode: 0, stdout: JSON.stringify(activeDoc), stderr: "" } }) as never);
+  await $.session.start({ surface: "terminal", cwd: "/tmp" } as never).catch(() => undefined);
+
+  const pane = await $.ui.mount({
+    plugin: "llm-fleet", surface: "terminal", component: "Pane", requestId: "fleet",
+    props: { ...PANE_PROPS, bodyColumns: 90 } as never,
+  });
+  const wideDrawn = await pane.drawn();
+  const wideText = texts(wideDrawn).join("\n");
+  expect(wideText).toContain("Turn 5/145 (c11)");
+  expect(wideText).toContain("\u25b2 Session aging (36 MB \u00b7 c11 \u00b7 145t) - /handoff recommended");
+
+  await pane.redraw({ ...PANE_PROPS, bodyColumns: 44 } as never);
+  const narrowDrawn = await pane.drawn();
+  const narrowText = texts(narrowDrawn).join("\n");
+  expect(narrowText).toContain("Turn 5/145 (c11)");
+  expect(narrowText).toContain("\u25b2 Session aging (36 MB \u00b7 c11) - /handoff");
+
+  activeDoc = critDoc;
+  await pane.redraw({ ...PANE_PROPS, bodyColumns: 90 } as never);
+  await clock.advance(35_000);
+  let critDrawn: unknown = null;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    critDrawn = await pane.drawn();
+    if (texts(critDrawn).join("\n").includes("Turn 2/180 (c14)")) {
+      break;
+    }
+    await clock.advance(3000);
+  }
+  const critText = texts(critDrawn).join("\n");
+  expect(critText).toContain("Turn 2/180 (c14)");
+  expect(critText).toContain("\u25b2 Session aging (55 MB \u00b7 c14 \u00b7 180t) - /handoff now");
 });
 

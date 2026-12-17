@@ -19,9 +19,9 @@ import { snapshotFrom, type ReaderDocuments } from "../plugins/llm-fleet/compone
 import { withSession } from "../plugins/llm-fleet/components/session.ts";
 import { test } from "node:test";
 
-import { DEFAULT_KEYS, HIDE_PREFIX, PANE_HEADING, SHOW_ALL_PREFIX, TMUX_HEADING, allErrors,
-         paneFrom, prUrl, replyKey,
-         replyText, sectionFolded, shortCommand, unreadableSources,
+import { DEFAULT_KEYS, HIDE_PREFIX, PANE_HEADING, SHOW_ALL_PREFIX, TMUX_HEADING, actionableWarnings,
+         allErrors, buildAttentionRibbon, buildSessionAgeNote, formatContextTurns, paneFrom, prUrl,
+         replyKey, replyText, sectionFolded, shortCommand, unreadableSources,
          worktreeNextStep, worktreeOwnerNote, type PaneOptions }
   from "../plugins/llm-fleet/components/pane.ts";
 import { GEOMETRY } from "../plugins/llm-fleet/components/options.ts";
@@ -4028,9 +4028,10 @@ test("Session Context shows summary while folded, spacious Attention Map and 6 t
   const noteLines = (openCtx.notes ?? []).map((slots) => slots.map((s) => s.text).join(""));
   assert.equal(noteLines.length, 4);
   assert.match(noteLines[0]!, /Overhead ~94k \(35% ctx\) · Chat & Tools ~174k \(65%\) · Turn 34/);
-  assert.match(noteLines[1]!, /Primacy 0-20%.*Valley 20-80% \(rot\).*Recency 80-100%/);
-  assert.match(noteLines[2]!, /CORE.*NOW/);
-  assert.match(noteLines[3]!, /1 rule, 1 skill drifted in Valley/);
+  assert.match(noteLines[1]!, /^\u256d.*Primacy 18%.*\u252c.*Valley 60%.*\u252c.*Recency 22%.*\u256e$/);
+  assert.doesNotMatch(noteLines[1]!, /0-20%|20-80%|80-100%/);
+  assert.match(noteLines[2]!, /^\u2502.*CORE.*\u2502.*1R \u00b7 1S \u00b7 161k.*\u2502.*NOW.*\u2502$/);
+  assert.match(noteLines[3]!, /^\u2570.*P 48k.*\u2534.*1 rule, 1 skill buried.*\u2534.*59k R.*\u256f$/);
 
   // Pressing [ Refresh drifted (2) ] copies the exact drifted paths prompt.
   openCtx.rows[6]?.press?.onPress();
@@ -4152,23 +4153,576 @@ test("Session Context shows summary while folded, spacious Attention Map and 6 t
   const nullWarnSummary = nullWarnGrp.summary.map((s) => s.text).join("");
   assert.equal(nullWarnSummary, "450k / 1.0M (45%)  \u00b7  \u25b2 ROT 42%");
   assert.doesNotMatch(nullWarnSummary, /null/);
-  // Compact header used on narrow pane widths (< 70) and valley slot color tracks warning tone
+  // Narrow pane width (48 -> innerCols 42, rendered 46) degrades labels cleanly with warning valley color.
   const narrowHdrSlots = nullWarnGrp.notes?.[1] ?? [];
   const narrowHdr = narrowHdrSlots.map((s) => s.text).join("");
-  assert.match(narrowHdr, /\u25cf Primacy/);
-  assert.doesNotMatch(narrowHdr, /0-20%/);
-  assert.equal(narrowHdrSlots.find((s) => s.text.includes("Valley"))?.color, "warning");
-  // Width 70 uses full 65-cell header cleanly
+  assert.equal(narrowHdr.length, 46);
+  assert.match(narrowHdr, /^\u256d.*P 18%.*\u252c.*Valley 60%.*\u252c.*R 22%.*\u256e$/);
+  assert.doesNotMatch(narrowHdr, /0-20%|20-80%|80-100%/);
+  assert.equal(narrowHdrSlots[1]?.color, "success");
+  assert.equal(narrowHdrSlots[3]?.color, "warning");
+  assert.equal(narrowHdrSlots[5]?.color, "planMode");
+  assert.notEqual(narrowHdrSlots[5]?.color, narrowHdrSlots[1]?.color);
+  // Width 70 uses real percentages + canonical zone label and DECAY error color matching header.
   const wideHdrPane = paneFrom(snapshot({ context: {
     ...ctxData,
     active_tokens: 450000, used_percent: 45,
     rot_score: 42, rot_level: "ok", rot_zone: "DECAY", recall_pct: 58, warm: true,
     next_zone: "CRIT", next_delta: 40000, turns_to_next: 2,
     drifted: [],
+    zones: {
+      primacy: { tokens: 48000, percent: 18, items: 3, codes: ["SYS", "R"] },
+      valley: { tokens: 161000, percent: 60, items: 8, codes: ["R"],
+                drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+      recency: { tokens: 59000, percent: 22, items: 4, codes: ["NOW"] },
+    },
   } }), { ...openOpts, width: 70 });
-  const wideHdrSlots = group(wideHdrPane, "Session Context").notes?.[1] ?? [];
-  assert.match(wideHdrSlots.map((s) => s.text).join(""), /0-20%/);
-  assert.equal(wideHdrSlots.find((s) => s.text.includes("Valley"))?.color, "error");
+  const wideHdrGroup = group(wideHdrPane, "Session Context");
+  const wideHdrSlots = wideHdrGroup.notes?.[1] ?? [];
+  const wideHdr = wideHdrSlots.map((s) => s.text).join("");
+  assert.equal(wideHdr.length, 68);
+  assert.match(wideHdr, /Valley 60% \u00b7 DECAY/);
+  assert.doesNotMatch(wideHdr, /0-20%|20-80%|80-100%/);
+  assert.equal(wideHdrSlots[3]?.color, "error");
+  assert.equal(wideHdrSlots[3]?.color, wideHdrGroup.summary.at(-1)?.color);
+});
+
+test("Session Context renders <post>/<total> turns and responsive warn/critical session-age advisories", () => {
+  // Direct turn formatter checks across compaction states.
+  assert.equal(formatContextTurns({ turns: 18, total_turns: 18, compactions: 0 }), "Turn 18");
+  assert.equal(formatContextTurns({ turns: 18, compactions: 0 }), "Turn 18");
+  assert.equal(formatContextTurns({ turns: 5, total_turns: 145, compactions: 11 }), "Turn 5/145 (c11)");
+  assert.equal(formatContextTurns({ turns: 0, total_turns: 145, compactions: 11 }), "Turn 0/145 (c11)");
+  assert.equal(formatContextTurns({ turns: 9, total_turns: 9, compactions: 2 }), "Turn 9 (c2)");
+  assert.equal(formatContextTurns({ turns: 9, compactions: 2 }), "Turn 9 (c2)");
+
+  const baseCtx: Snapshot["context"] = {
+    state: "ready",
+    harness: "claude",
+    session_id: "age-ses",
+    active_tokens: 120000,
+    window_size: 1000000,
+    used_percent: 12,
+    tokens_exact: true,
+    turns: 18,
+    total_turns: 18,
+    compactions: 0,
+    transcript_bytes: 512 * 1024,
+    session_age_severity: "ok",
+    session_age_reason: "",
+    overhead_tokens: 40000,
+    overhead_percent: 33,
+    chat_tokens: 80000,
+    chat_percent: 67,
+    rot_score: 8,
+    rot_level: "ok",
+    rot_zone: "SAFE",
+    recall_pct: 92,
+    zones: {
+      primacy: { tokens: 24000, percent: 20, items: 3, codes: ["SYS"] },
+      valley: { tokens: 60000, percent: 50, items: 4, codes: [],
+                drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+      recency: { tokens: 36000, percent: 30, items: 5, codes: ["NOW"] },
+    },
+    drifted: [],
+    categories: [],
+    errors: [],
+  };
+
+  const baseOpts = options({
+    sectionOrder: ["context"],
+    sections: { context: { visible: true, collapsed: false } },
+  });
+
+  // No compactions & severity ok -> plain `Turn 18`, 4 note lines, no advisory pill, attention false.
+  const okPane = paneFrom(snapshot({ context: baseCtx }), { ...baseOpts, width: 76 });
+  const okGroup = group(okPane, "Session Context");
+  assert.equal(okGroup.notes?.length, 4);
+  const okSummary = (okGroup.notes?.[0] ?? []).map((s) => s.text).join("");
+  assert.match(okSummary, /\u00b7 Turn 18$/);
+  assert.doesNotMatch(okSummary, /\(c/);
+  assert.equal(okGroup.attention, false);
+  assert.equal(buildSessionAgeNote(baseCtx, 76), null);
+
+  // Warn state (11 compactions, 5/145 turns, 36 MB) renders amber advisory adapting to wide/medium/narrow widths.
+  const warnCtx: Snapshot["context"] = {
+    ...baseCtx,
+    turns: 5,
+    total_turns: 145,
+    compactions: 11,
+    transcript_bytes: 36 * 1024 * 1024,
+    session_age_severity: "warn",
+    session_age_reason: "11 compactions \u00b7 145 turns \u00b7 36 MB - consider /handoff + new session",
+  };
+  const warnWidePane = paneFrom(snapshot({ context: warnCtx }), { ...baseOpts, width: 84 });
+  const warnWideGroup = group(warnWidePane, "Session Context");
+  assert.equal(warnWideGroup.notes?.length, 5);
+  assert.equal(warnWideGroup.attention, true);
+  assert.match((warnWideGroup.notes?.[0] ?? []).map((s) => s.text).join(""), /\u00b7 Turn 5\/145 \(c11\)$/);
+  const warnWideSlot = warnWideGroup.notes?.[4]?.[0];
+  assert.equal(warnWideSlot?.color, "warning");
+  assert.equal(warnWideSlot?.bold, undefined);
+  assert.equal(warnWideSlot?.text, "\u25b2 Session aging (36 MB \u00b7 c11 \u00b7 145t) - /handoff recommended");
+
+  // Medium width (56 -> maxCols 54) drops turns token to stay single-line and non-squished.
+  const warnMed = buildSessionAgeNote(warnCtx, 56)?.[0];
+  assert.equal(warnMed?.text, "\u25b2 Session aging (36 MB \u00b7 c11) - /handoff recommended");
+  assert.ok((warnMed?.text.length ?? 0) <= 54);
+
+  // Narrow width (44 -> maxCols 42) shortens suffix to `- /handoff` without squishing.
+  const warnNarrowPane = paneFrom(snapshot({ context: warnCtx }), { ...baseOpts, width: 44 });
+  const warnNarrowSlot = group(warnNarrowPane, "Session Context").notes?.[4]?.[0];
+  assert.equal(warnNarrowSlot?.color, "warning");
+  assert.equal(warnNarrowSlot?.text, "\u25b2 Session aging (36 MB \u00b7 c11) - /handoff");
+  assert.ok((warnNarrowSlot?.text.length ?? 0) <= 42);
+
+  // Ultra-narrow width (30 -> maxCols 28) degrades to compact `▲ Aging (36 MB) - /handoff`.
+  const warnTiny = buildSessionAgeNote(warnCtx, 30)?.[0];
+  assert.equal(warnTiny?.text, "\u25b2 Aging (36 MB) - /handoff");
+  assert.ok((warnTiny?.text.length ?? 0) <= 28);
+
+  // Critical state (14 compactions, 2/180 turns, 55 MB) renders bold red advisory with `/handoff now`.
+  const critCtx: Snapshot["context"] = {
+    ...baseCtx,
+    turns: 2,
+    total_turns: 180,
+    compactions: 14,
+    transcript_bytes: 55 * 1024 * 1024,
+    session_age_severity: "critical",
+    session_age_reason: "14 compactions \u00b7 180 turns \u00b7 55 MB - recommend /handoff + new session",
+  };
+  const critWidePane = paneFrom(snapshot({ context: critCtx }), { ...baseOpts, width: 90 });
+  const critWideGroup = group(critWidePane, "Session Context");
+  assert.equal(critWideGroup.notes?.length, 5);
+  assert.equal(critWideGroup.attention, true);
+  assert.match((critWideGroup.notes?.[0] ?? []).map((s) => s.text).join(""), /\u00b7 Turn 2\/180 \(c14\)$/);
+  const critWideSlot = critWideGroup.notes?.[4]?.[0];
+  assert.equal(critWideSlot?.color, "error");
+  assert.equal(critWideSlot?.bold, true);
+  assert.equal(critWideSlot?.text, "\u25b2 Session aging (55 MB \u00b7 c14 \u00b7 180t) - /handoff now");
+
+  const critNarrow = buildSessionAgeNote(critCtx, 42)?.[0];
+  assert.equal(critNarrow?.color, "error");
+  assert.equal(critNarrow?.bold, true);
+  assert.equal(critNarrow?.text, "\u25b2 Session aging (55 MB \u00b7 c14) - /handoff");
+
+  // Sub-10MB, KB, B, turns-only, and zero-metric fallbacks.
+  assert.equal(
+    buildSessionAgeNote({ ...baseCtx, turns: 0, total_turns: 120, compactions: 0, transcript_bytes: 0, session_age_severity: "warn" }, 76)?.[0]?.text,
+    "\u25b2 Session aging (120t) - /handoff recommended",
+  );
+  assert.equal(
+    buildSessionAgeNote({ ...baseCtx, turns: 0, total_turns: 0, compactions: 8, transcript_bytes: Math.round(1.5 * 1024 * 1024), session_age_severity: "warn" }, 76)?.[0]?.text,
+    "\u25b2 Session aging (1.5 MB \u00b7 c8) - /handoff recommended",
+  );
+  assert.equal(
+    buildSessionAgeNote({ ...baseCtx, turns: 0, total_turns: 0, compactions: 8, transcript_bytes: 2048, session_age_severity: "warn" }, 76)?.[0]?.text,
+    "\u25b2 Session aging (2 KB \u00b7 c8) - /handoff recommended",
+  );
+  assert.equal(
+    buildSessionAgeNote({ ...baseCtx, turns: 0, total_turns: 0, compactions: 8, transcript_bytes: 400, session_age_severity: "warn" }, 76)?.[0]?.text,
+    "\u25b2 Session aging (400 B \u00b7 c8) - /handoff recommended",
+  );
+  assert.equal(
+    buildSessionAgeNote({ ...baseCtx, turns: 0, total_turns: 0, compactions: 0, transcript_bytes: 0, session_age_severity: "warn" }, 76)?.[0]?.text,
+    "\u25b2 Session aging - /handoff recommended",
+  );
+  assert.equal(
+    buildSessionAgeNote({ ...baseCtx, turns: 0, total_turns: 0, compactions: 0, transcript_bytes: 0, session_age_severity: "warn" }, 24)?.[0]?.text,
+    "\u25b2 Aging - /handoff",
+  );
+  // 24-col pane (22-col interior budget): `▲ Aging (c11) - /handoff` is 24 cols and must fall back to 18-col `▲ Aging - /handoff`.
+  const narrow24Ctx: Snapshot["context"] = {
+    ...baseCtx,
+    turns: 5,
+    total_turns: 145,
+    compactions: 11,
+    transcript_bytes: 0,
+    session_age_severity: "warn",
+    session_age_reason: "11 compactions \u00b7 145 turns - consider /handoff + new session",
+  };
+  const narrow24Slots = buildSessionAgeNote(narrow24Ctx, 24);
+  assert.ok(narrow24Slots !== null && narrow24Slots.length > 0);
+  const narrow24Line = narrow24Slots.map((slot) => slot.text).join("");
+  assert.equal(narrow24Line, "\u25b2 Aging - /handoff");
+  for (const line of narrow24Line.split("\n")) {
+    assert.ok(line.length <= 22, `expected <= 22 visible columns, got ${line.length}: ${line}`);
+  }
+  const narrow24Pane = paneFrom(snapshot({ context: narrow24Ctx }), { ...baseOpts, width: 24 });
+  const narrow24Note = group(narrow24Pane, "Session Context").notes?.[4] ?? [];
+  const narrow24Rendered = narrow24Note.map((slot) => slot.text).join("");
+  for (const line of narrow24Rendered.split("\n")) {
+    assert.ok(line.length <= 22, `expected <= 22 visible columns in pane note, got ${line.length}: ${line}`);
+  }
+  assert.equal(
+    buildSessionAgeNote(warnCtx, Number.NaN)?.[0]?.text,
+    "\u25b2 Session aging (36 MB \u00b7 c11 \u00b7 145t) - /handoff recommended",
+  );
+
+  // Trigger-prioritized compaction: a 150-turn / 2.0 MB critical session must display `150t` (NOT `2.0 MB`)
+  // when compacted for medium and narrow widths.
+  const turnsCritCtx: Snapshot["context"] = {
+    ...baseCtx,
+    turns: 150,
+    total_turns: 150,
+    compactions: 0,
+    transcript_bytes: 2 * 1024 * 1024,
+    session_age_severity: "critical",
+    session_age_reason: "150 turns \u00b7 2.0 MB - recommend /handoff + new session",
+  };
+  assert.equal(
+    buildSessionAgeNote(turnsCritCtx, 42)?.[0]?.text,
+    "\u25b2 Session aging (150t) - /handoff now",
+  );
+  assert.equal(
+    buildSessionAgeNote(turnsCritCtx, 30)?.[0]?.text,
+    "\u25b2 Aging (150t) - /handoff",
+  );
+
+  // Zero-metric fallback with session_age_reason displays the upstream reason when it fits.
+  assert.equal(
+    buildSessionAgeNote({
+      ...baseCtx,
+      turns: 0,
+      total_turns: 0,
+      compactions: 0,
+      transcript_bytes: 0,
+      session_age_severity: "warn",
+      session_age_reason: "120 turns - consider /handoff",
+    }, 76)?.[0]?.text,
+    "\u25b2 120 turns - consider /handoff",
+  );
+
+  // Folded Session Context header puts the age badge (`▲ aging` / `▲ age!`) FIRST in summarySlots
+  // so fitSlots never drops it even on narrow panes (56 and 44 cols).
+  const foldedOpts = options({
+    sectionOrder: ["context", "warnings"],
+    sections: {
+      context: { visible: true, collapsed: true },
+      warnings: { visible: true, collapsed: false },
+    },
+  });
+  const foldedWarnPane = paneFrom(snapshot({ context: warnCtx }), { ...foldedOpts, width: 84 });
+  const foldedWarnCtx = group(foldedWarnPane, "Session Context");
+  assert.equal(foldedWarnCtx.collapsed, true);
+  assert.equal(foldedWarnCtx.summary[0]?.text, "\u25b2 aging");
+  assert.equal(foldedWarnCtx.summary[0]?.color, "warning");
+  const foldedWarnText = renderedText(renderPane(foldedWarnPane, 84)).join("\n");
+  assert.match(foldedWarnText, /\u25b2 aging/);
+  assert.match(foldedWarnText, /11 compactions \u00b7 145 turns \u00b7 36 MB/);
+
+  const foldedCritPane = paneFrom(snapshot({ context: critCtx }), { ...foldedOpts, width: 84 });
+  const foldedCritCtx = group(foldedCritPane, "Session Context");
+  assert.equal(foldedCritCtx.collapsed, true);
+  assert.equal(foldedCritCtx.summary[0]?.text, "\u25b2 age!");
+  assert.equal(foldedCritCtx.summary[0]?.color, "error");
+  assert.equal(foldedCritCtx.summary[0]?.bold, true);
+  for (const narrowWidth of [56, 44]) {
+    const narrowWarnPane = paneFrom(snapshot({ context: warnCtx }), { ...foldedOpts, width: narrowWidth });
+    const narrowWarnText = renderedText(renderPane(narrowWarnPane, narrowWidth)).join("\n");
+    assert.match(narrowWarnText, /\u25b2 aging/);
+
+    const narrowCritPane = paneFrom(snapshot({ context: critCtx }), { ...foldedOpts, width: narrowWidth });
+    const narrowCritText = renderedText(renderPane(narrowCritPane, narrowWidth)).join("\n");
+    assert.match(narrowCritText, /\u25b2 age!/);
+  }
+  const foldedCritAlerts = actionableWarnings(snapshot({ context: critCtx }));
+  const ageAlert = foldedCritAlerts.find((alert) => alert.id === "context:age");
+  assert.equal(ageAlert?.level, "error");
+  assert.equal(ageAlert?.action_kind, "handoff");
+  assert.equal(ageAlert?.action_label, "/handoff");
+  assert.equal(ageAlert?.detail, critCtx.session_age_reason);
+
+  // Empty context (e.g., right after compaction boundary or oversized final line) still renders
+  // folded age badge, expanded age note, and context:age alert when warn or critical.
+  const emptyWarnCtx = {
+    ...warnCtx,
+    state: "empty" as const,
+    active_tokens: null,
+    window_size: null,
+    used_percent: null,
+    turns: 0,
+    total_turns: 145,
+    compactions: 11,
+    transcript_bytes: 36 * 1024 * 1024,
+    rot_score: 0,
+    rot_level: "ok" as const,
+    rot_zone: null,
+    recall_pct: null,
+    drifted: [],
+    categories: [],
+  };
+  const emptyCritCtx = {
+    ...emptyWarnCtx,
+    compactions: 14,
+    total_turns: 180,
+    transcript_bytes: 55 * 1024 * 1024,
+    session_age_severity: "critical" as const,
+    session_age_reason: critCtx.session_age_reason,
+  };
+  const emptyFoldedWarnPane = paneFrom(snapshot({ context: emptyWarnCtx }), { ...foldedOpts, width: 56 });
+  const emptyFoldedWarnCtx = group(emptyFoldedWarnPane, "Session Context");
+  assert.equal(emptyFoldedWarnCtx.state, "empty");
+  assert.equal(emptyFoldedWarnCtx.attention, true);
+  assert.equal(emptyFoldedWarnCtx.summary[0]?.text, "\u25b2 aging");
+  assert.equal(emptyFoldedWarnCtx.summary[0]?.color, "warning");
+  assert.match(renderedText(renderPane(emptyFoldedWarnPane, 56)).join("\n"), /\u25b2 aging/);
+
+  const emptyOpenCritPane = paneFrom(snapshot({ context: emptyCritCtx }), { ...baseOpts, width: 76 });
+  const emptyOpenCritCtx = group(emptyOpenCritPane, "Session Context");
+  assert.equal(emptyOpenCritCtx.state, "empty");
+  assert.equal(emptyOpenCritCtx.attention, true);
+  assert.equal(emptyOpenCritCtx.summary[0]?.text, "\u25b2 age!");
+  assert.equal(emptyOpenCritCtx.summary[0]?.color, "error");
+  assert.equal(emptyOpenCritCtx.summary[0]?.bold, true);
+  assert.equal(
+    emptyOpenCritCtx.notes?.[0]?.[0]?.text,
+    "\u25b2 Session aging (55 MB \u00b7 c14 \u00b7 180t) - /handoff now",
+  );
+  const emptyOpenCritText = renderedText(renderPane(emptyOpenCritPane, 76)).join("\n");
+  assert.match(emptyOpenCritText, /\u25b2 age!/);
+  assert.match(emptyOpenCritText, /\u25b2 Session aging \(55 MB \u00b7 c14 \u00b7 180t\) - \/handoff now/);
+
+  const emptyWarnAlerts = actionableWarnings(snapshot({ context: emptyWarnCtx }));
+  assert.deepEqual(emptyWarnAlerts.map((a) => a.id), ["context:age"]);
+  assert.equal(emptyWarnAlerts[0]?.level, "warning");
+  const emptyCritAlerts = actionableWarnings(snapshot({ context: emptyCritCtx }));
+  assert.deepEqual(emptyCritAlerts.map((a) => a.id), ["context:age"]);
+  assert.equal(emptyCritAlerts[0]?.level, "error");
+  assert.deepEqual(
+    actionableWarnings(snapshot({ context: { ...emptyCritCtx, state: "disabled" } })),
+    [],
+  );
+  assert.deepEqual(
+    actionableWarnings(snapshot({ context: { ...emptyCritCtx, state: "unavailable" } })),
+    [],
+  );
+});
+
+test("Attention Map ribbon scales edge-to-edge, shifts proportions dynamically, and colors every zone accurately", () => {
+  const baseContext = snapshot({
+    context: {
+      state: "ready", harness: "claude", session_id: "ribbon-ses",
+      active_tokens: 157000, window_size: 1000000, used_percent: 16, tokens_exact: true,
+      turns: 22, compactions: 0, overhead_tokens: 70000, overhead_percent: 45,
+      chat_tokens: 87000, chat_percent: 55, rot_score: 28, rot_level: "warning",
+      rot_zone: "DRIFT", recall_pct: 78,
+      zones: {
+        primacy: { tokens: 70000, percent: 45, items: 13, codes: ["SYS", "R"] },
+        valley: { tokens: 67000, percent: 43, items: 5, codes: ["H"],
+                  drifted_rules: 0, drifted_skills: 0, drifted_hooks: 1 },
+        recency: { tokens: 20000, percent: 12, items: 34, codes: ["NOW"] },
+      },
+      drifted: [{ category: "hooks", name: "context-autoload", path: null, pos_pct: 44, turn: 6, tokens: 3000 }],
+      categories: [], errors: [],
+    },
+  }).context;
+
+  // Edge-to-edge scaling across narrow (44), default (76), wide (120), and ultra-wide (160), with no 72-col cap.
+  for (const width of [44, 76, 120, 160]) {
+    const ribbon = buildAttentionRibbon(baseContext, width);
+    const expectedInner = Math.max(8, width - 6);
+    assert.equal(ribbon.innerCols, expectedInner);
+    assert.equal(ribbon.primacyWidth + ribbon.valleyWidth + ribbon.recencyWidth, expectedInner);
+    assert.equal(ribbon.totalRenderedWidth, expectedInner + 4);
+    const hdr = ribbon.headerRow.map((s) => s.text).join("");
+    const bar = ribbon.barRow.map((s) => s.text).join("");
+    const ftr = ribbon.footerRow.map((s) => s.text).join("");
+    assert.equal(hdr.length, expectedInner + 4);
+    assert.equal(bar.length, expectedInner + 4);
+    assert.equal(ftr.length, expectedInner + 4);
+    // Column dividers align vertically across all 3 rows.
+    const d1 = 1 + ribbon.primacyWidth;
+    const d2 = d1 + 1 + ribbon.valleyWidth;
+    assert.equal(hdr[d1], "\u252c");
+    assert.equal(bar[d1], "\u2502");
+    assert.equal(ftr[d1], "\u2534");
+    assert.equal(hdr[d2], "\u252c");
+    assert.equal(bar[d2], "\u2502");
+    assert.equal(ftr[d2], "\u2534");
+    assert.doesNotMatch(hdr, /0-20%|20-80%|80-100%/);
+    assert.match(hdr, /45%/);
+    assert.match(hdr, /12%/);
+  }
+
+  // Wide 120-col shows canonical bounds (<=15%) AND (~5%) and full footers with 1:1 OpenCode parity.
+  const wide = buildAttentionRibbon(baseContext, 120);
+  assert.match(wide.headerPrimacy, /Primacy 45% \(<=15%\)/);
+  assert.match(wide.headerValley, /Valley 43% \u00b7 DRIFT/);
+  assert.match(wide.headerRecency, /12% \(~5%\)/);
+  assert.equal(wide.recencyColor, "planMode");
+  assert.match(wide.valleyBar, /1H \u00b7 67k/);
+  assert.match(wide.valleyBar, /\u2593/);
+  assert.match(wide.footerPrimacy, /P 70k \u00b7 13i/);
+  assert.match(wide.footerValley, /1 hook buried/);
+  assert.match(wide.footerRecency, /34i \u00b7 20k R/);
+
+  // Helper to extract the 3 boxed ribbon rows rendered through layout.ts (`renderPane`).
+  const renderRibbonAt = (width: number) => {
+    const pane = paneFrom(snapshot({ context: baseContext }), options({
+      width,
+      sectionOrder: ["context"],
+      sections: { context: { visible: true, collapsed: false } },
+    }));
+    const tree = renderPane(pane, "terminal");
+    const rowLines: string[] = [];
+    const walkBoxes = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      const rec = node as { type?: string; children?: unknown[] };
+      if (rec.type === "Box" && Array.isArray(rec.children) && rec.children.length === 7
+          && rec.children.every((c) => typeof c === "object" && c !== null && (c as { type?: string }).type === "Text")) {
+        rowLines.push(rec.children.map((c) => ((c as { children?: unknown[] }).children ?? []).join("")).join(""));
+      }
+      for (const child of rec.children ?? []) {
+        walkBoxes(child);
+      }
+    };
+    walkBoxes(tree);
+    const hdr = rowLines.find((ln) => ln.startsWith("\u256d") && ln.endsWith("\u256e"));
+    const bar = rowLines.find((ln) => ln.startsWith("\u2502") && ln.endsWith("\u2502"));
+    const ftr = rowLines.find((ln) => ln.startsWith("\u2570") && ln.endsWith("\u256f"));
+    assert.ok(hdr && bar && ftr);
+    return { hdr, bar, ftr };
+  };
+
+  // Live resize across 44 -> 120 -> 50 cols updates rendered width and labels with aligned borders.
+  const resized44 = renderRibbonAt(44);
+  assert.equal(resized44.hdr.length, 42);
+  assert.equal(resized44.bar.length, 42);
+  assert.equal(resized44.ftr.length, 42);
+  assert.equal(resized44.bar[resized44.hdr.indexOf("\u252c")], "\u2502");
+  assert.equal(resized44.ftr[resized44.hdr.lastIndexOf("\u252c")], "\u2534");
+
+  const resized120 = renderRibbonAt(120);
+  assert.equal(resized120.hdr.length, 118);
+  assert.equal(resized120.bar.length, 118);
+  assert.equal(resized120.ftr.length, 118);
+  assert.match(resized120.hdr, /\(<=15%\)/);
+  assert.match(resized120.hdr, /\(~5%\)/);
+  assert.equal(resized120.bar[resized120.hdr.indexOf("\u252c")], "\u2502");
+  assert.equal(resized120.ftr[resized120.hdr.lastIndexOf("\u252c")], "\u2534");
+
+  const resized50 = renderRibbonAt(50);
+  assert.equal(resized50.hdr.length, 48);
+  assert.equal(resized50.bar.length, 48);
+  assert.equal(resized50.ftr.length, 48);
+  assert.equal(resized50.bar[resized50.hdr.indexOf("\u252c")], "\u2502");
+  assert.equal(resized50.ftr[resized50.hdr.lastIndexOf("\u252c")], "\u2534");
+
+  // Narrow <28 col panes (e.g. 22 and 20) never overflow `paneWidth` and keep dividers aligned.
+  for (const narrowWidth of [22, 20]) {
+    const narrow = buildAttentionRibbon(baseContext, narrowWidth);
+    assert.equal(narrow.innerCols, Math.max(8, narrowWidth - 6));
+    assert.equal(narrow.primacyWidth + narrow.valleyWidth + narrow.recencyWidth, narrow.innerCols);
+    assert.equal(narrow.totalRenderedWidth, narrow.innerCols + 4);
+    assert.ok(narrow.totalRenderedWidth <= narrowWidth);
+    const hdr = narrow.headerRow.map((s) => s.text).join("");
+    const bar = narrow.barRow.map((s) => s.text).join("");
+    const ftr = narrow.footerRow.map((s) => s.text).join("");
+    assert.equal(hdr.length, narrow.totalRenderedWidth);
+    assert.equal(bar.length, narrow.totalRenderedWidth);
+    assert.equal(ftr.length, narrow.totalRenderedWidth);
+    assert.equal(bar[hdr.indexOf("\u252c")], "\u2502");
+    assert.equal(ftr[hdr.lastIndexOf("\u252c")], "\u2534");
+  }
+
+  // Non-finite percentages and token counts (NaN / Infinity) never yield NaN widths or broken output.
+  const nonFinite = buildAttentionRibbon({
+    ...baseContext,
+    rot_zone: "SAFE",
+    rot_level: "ok",
+    drifted: [],
+    zones: {
+      primacy: { tokens: Number.NaN, percent: Number.NaN, items: Number.NaN, codes: ["SYS"] },
+      valley: { tokens: Number.POSITIVE_INFINITY, percent: Number.POSITIVE_INFINITY, items: Number.POSITIVE_INFINITY,
+                codes: [], drifted_rules: Number.NaN, drifted_skills: Number.POSITIVE_INFINITY, drifted_hooks: 0 },
+      recency: { tokens: Number.NEGATIVE_INFINITY, percent: Number.NEGATIVE_INFINITY, items: -5, codes: ["NOW"] },
+    },
+  }, Number.NaN);
+  assert.equal(Number.isFinite(nonFinite.innerCols), true);
+  assert.equal(nonFinite.primacyWidth + nonFinite.valleyWidth + nonFinite.recencyWidth, nonFinite.innerCols);
+  assert.equal(nonFinite.valleyColor, "subtle");
+  const nfHdr = nonFinite.headerRow.map((s) => s.text).join("");
+  const nfBar = nonFinite.barRow.map((s) => s.text).join("");
+  const nfFtr = nonFinite.footerRow.map((s) => s.text).join("");
+  assert.equal(nfHdr.length, nonFinite.totalRenderedWidth);
+  assert.equal(nfBar.length, nonFinite.totalRenderedWidth);
+  assert.equal(nfFtr.length, nonFinite.totalRenderedWidth);
+  assert.doesNotMatch(nfHdr + nfBar + nfFtr, /NaN|Infinity/);
+
+  // Tight chipped slots in fitSlots do not measure 1 cell wider than rendered.
+  const tightChipped = [
+    { text: "2 waiting", color: "warning" as const },
+    { text: "1 failed", color: "error" as const, tight: true },
+  ];
+  assert.deepEqual(fitSlots(tightChipped, 21, true).map((slot) => slot.text), ["2 waiting", "1 failed"]);
+  assert.deepEqual(fitSlots(tightChipped, 20, true).map((slot) => slot.text), ["2 waiting", " ..."]);
+
+  // Dynamic segment widths shift proportionally when zone percentages change.
+  const heavyValley = buildAttentionRibbon({
+    ...baseContext,
+    zones: {
+      primacy: { tokens: 10000, percent: 8, items: 2, codes: ["SYS"] },
+      valley: { tokens: 105000, percent: 84, items: 20, codes: ["R"],
+                drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+      recency: { tokens: 10000, percent: 8, items: 3, codes: ["NOW"] },
+    },
+    drifted: [],
+  }, 120);
+  const heavyPrimacy = buildAttentionRibbon({
+    ...baseContext,
+    zones: {
+      primacy: { tokens: 60000, percent: 50, items: 10, codes: ["SYS"] },
+      valley: { tokens: 12000, percent: 10, items: 2, codes: [],
+                drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+      recency: { tokens: 48000, percent: 40, items: 12, codes: ["NOW"] },
+    },
+    drifted: [],
+  }, 120);
+  assert.ok(heavyValley.valleyWidth > heavyPrimacy.valleyWidth + 60);
+  assert.ok(heavyPrimacy.primacyWidth > heavyValley.primacyWidth + 30);
+  assert.ok(heavyPrimacy.recencyWidth > heavyValley.recencyWidth + 20);
+  assert.equal(heavyValley.primacyWidth + heavyValley.valleyWidth + heavyValley.recencyWidth, 114);
+  assert.equal(heavyPrimacy.primacyWidth + heavyPrimacy.valleyWidth + heavyPrimacy.recencyWidth, 114);
+
+  // Accurate realtime zone coloring across SAFE (0 tok / clean / drifted), DRIFT, DECAY, CRIT.
+  const cleanZones = {
+    primacy: { tokens: 20000, percent: 25, items: 3, codes: ["SYS"] },
+    valley: { tokens: 40000, percent: 50, items: 4, codes: [],
+              drifted_rules: 0, drifted_skills: 0, drifted_hooks: 0 },
+    recency: { tokens: 20000, percent: 25, items: 5, codes: ["NOW"] },
+  };
+  const safeClean = buildAttentionRibbon({ ...baseContext, rot_zone: "SAFE", rot_level: "ok", drifted: [], zones: cleanZones }, 90);
+  assert.equal(safeClean.primacyColor, "success");
+  assert.equal(safeClean.valleyColor, "success");
+  assert.equal(safeClean.recencyColor, "planMode");
+  assert.match(safeClean.valleyBar, /\u2592/);
+  assert.match(safeClean.footerValley, /clear \(40k\)/);
+
+  const safeZero = buildAttentionRibbon({
+    ...baseContext, rot_zone: "SAFE", rot_level: "ok", drifted: [],
+    zones: { ...cleanZones, valley: { ...cleanZones.valley, tokens: 0, percent: 0, items: 0 } },
+  }, 90);
+  assert.equal(safeZero.valleyColor, "subtle");
+
+  const safeDrifted = buildAttentionRibbon({ ...baseContext, rot_zone: "SAFE", rot_level: "ok" }, 90);
+  assert.equal(safeDrifted.valleyColor, "warning");
+
+  const drift = buildAttentionRibbon({ ...baseContext, rot_zone: "DRIFT", rot_level: "warning", drifted: [], zones: cleanZones }, 90);
+  assert.equal(drift.valleyColor, "warning");
+
+  const decayContext = { ...baseContext, rot_zone: "DECAY" as const, rot_level: "error" as const, drifted: [], zones: cleanZones };
+  const decay = buildAttentionRibbon(decayContext, 90);
+  const decayGroup = group(paneFrom(snapshot({ context: decayContext }), options({
+    width: 90,
+    sectionOrder: ["context"],
+    sections: { context: { visible: true, collapsed: false } },
+  })), "Session Context");
+  assert.equal(decay.valleyColor, "error");
+  assert.equal(decay.valleyColor, decayGroup.summary.at(-1)?.color);
+
+  const crit = buildAttentionRibbon({ ...baseContext, rot_zone: "CRIT", rot_level: "error", drifted: [], zones: cleanZones }, 90);
+  assert.equal(crit.valleyColor, "error");
 });
 
 test("Actionable Warnings combines context rot, own skill alerts only, and source errors with clickable actions", () => {

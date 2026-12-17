@@ -557,7 +557,11 @@ test("a session context document preserves exact flags, zones, drift and never f
     used_percent: 27,
     tokens_exact: true,
     turns: 34,
+    total_turns: 145,
     compactions: 1,
+    transcript_bytes: 37748736,
+    session_age_severity: "warn",
+    session_age_reason: "11 compactions \u00b7 145 turns \u00b7 36 MB - consider /handoff + new session",
     overhead_tokens: 94000,
     overhead_percent: 35,
     chat_tokens: 174000,
@@ -615,6 +619,12 @@ test("a session context document preserves exact flags, zones, drift and never f
   assert.equal(ready.context.warm, true);
   assert.equal(ready.context.just_compacted, false);
   assert.equal(ready.context.pre_compact_tokens, 0);
+  assert.equal(ready.context.turns, 34);
+  assert.equal(ready.context.total_turns, 145);
+  assert.equal(ready.context.transcript_bytes, 37748736);
+  assert.equal(ready.context.session_age_severity, "warn");
+  assert.equal(ready.context.session_age_reason,
+               "11 compactions \u00b7 145 turns \u00b7 36 MB - consider /handoff + new session");
   assert.equal(ready.context.zones.valley.drifted_rules, 1);
   assert.equal(ready.context.zones.valley.drifted_skills, 1);
   assert.equal(ready.context.drifted.length, 1);
@@ -649,6 +659,39 @@ test("a session context document preserves exact flags, zones, drift and never f
   // Absent document (older reading) reads as empty; malformed document reads as failed.
   assert.equal(snapshotFrom({}, NOW).context.state, "empty");
   assert.equal(snapshotFrom({ context: "broken" }, NOW).context.state, "failed");
+
+  // Session-age fields validate untrusted values and enforce total_turns >= turns.
+  const clamped = snapshotFrom({ context: {
+    state: "ready",
+    turns: 12,
+    total_turns: 4,
+    compactions: 2,
+    transcript_bytes: -500,
+    session_age_severity: "bogus",
+    session_age_reason: 42,
+    categories: [],
+  } }, NOW);
+  assert.equal(clamped.context.turns, 12);
+  assert.equal(clamped.context.total_turns, 12);
+  assert.equal(clamped.context.transcript_bytes, undefined);
+  assert.equal(clamped.context.session_age_severity, undefined);
+  assert.equal(clamped.context.session_age_reason, undefined);
+
+  const crit = snapshotFrom({ context: {
+    state: "ready",
+    turns: 3,
+    total_turns: 160,
+    compactions: 12,
+    transcript_bytes: 52428800,
+    session_age_severity: "critical",
+    session_age_reason: "12 compactions \u00b7 160 turns \u00b7 50 MB - recommend /handoff + new session",
+    categories: [],
+  } }, NOW);
+  assert.equal(crit.context.total_turns, 160);
+  assert.equal(crit.context.transcript_bytes, 52428800);
+  assert.equal(crit.context.session_age_severity, "critical");
+  assert.equal(crit.context.session_age_reason,
+               "12 compactions \u00b7 160 turns \u00b7 50 MB - recommend /handoff + new session");
 });
 
 

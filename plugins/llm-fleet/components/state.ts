@@ -589,6 +589,9 @@ export type ContextDriftItem = {
 /** Canonical ROT / attention zone label aligned with statusline_core math. */
 export type ContextRotZone = "SAFE" | "DRIFT" | "DECAY" | "CRIT";
 
+/** Session transcript-age advisory level derived from compactions, total turns, and size. */
+export type SessionAgeSeverity = "ok" | "warn" | "critical";
+
 /** Live Session Context breakdown across Primacy, Valley (rot), and Recency zones. */
 export type SessionContext = {
   state: ReaderState;
@@ -599,7 +602,11 @@ export type SessionContext = {
   used_percent: number | null;
   tokens_exact: boolean;
   turns: number;
+  total_turns?: number;
   compactions: number;
+  transcript_bytes?: number;
+  session_age_severity?: SessionAgeSeverity;
+  session_age_reason?: string;
   overhead_tokens: number;
   overhead_percent: number;
   chat_tokens: number;
@@ -632,7 +639,7 @@ export type ActionableWarning = {
   level: "warning" | "error";
   title: string;
   detail: string;
-  action_kind: "refresh_drifted" | "compact" | "retry" | "ask";
+  action_kind: "refresh_drifted" | "compact" | "handoff" | "retry" | "ask";
   action_label: string;
   action_prompt: string;
 };
